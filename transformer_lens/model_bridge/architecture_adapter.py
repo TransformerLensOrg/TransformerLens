@@ -188,6 +188,10 @@ class ArchitectureAdapter:
             if not hasattr(self.cfg, key):
                 setattr(self.cfg, key, value)
 
+    # Gated MLP class _gated_mlp instantiates; families with bespoke MLP
+    # sub-layers (BitNet) swap in a subclass.
+    _gated_mlp_bridge_cls: type[GatedMLPBridge] = GatedMLPBridge
+
     def _gated_mlp(
         self,
         name: str = "mlp",
@@ -197,9 +201,9 @@ class ArchitectureAdapter:
         down: str = "down_proj",
         optional: bool = False,
     ) -> GatedMLPBridge:
-        """GatedMLPBridge with the standard gate/in/out LinearBridge submodules
-        (up->in, down->out)."""
-        return GatedMLPBridge(
+        """GatedMLPBridge from ``_gated_mlp_bridge_cls`` with the standard
+        gate/in/out LinearBridge submodules (up->in, down->out)."""
+        return self._gated_mlp_bridge_cls(
             name=name,
             config=self.cfg,
             submodules={
