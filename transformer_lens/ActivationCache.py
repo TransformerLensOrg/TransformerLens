@@ -704,9 +704,7 @@ class ActivationCache:
                 add_mixer(l)
             side_labels = self._side_output_labels(l)
             if side_labels:
-                plan.append(
-                    (side_labels, scaled(l, lambda: self._side_outputs(l, Slice(None))[0]))
-                )
+                plan.append((side_labels, scaled(l, lambda: self._side_outputs(l, Slice(None))[0])))
 
         def add_between_block_features(l: int) -> None:
             rows = self._between_block_feature_terms(l) if incl_embeds else []
