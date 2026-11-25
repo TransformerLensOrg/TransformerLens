@@ -248,7 +248,13 @@ def keep_single_column(dataset: Dataset | IterableDataset, col_name: str):
     """
     Acts on a HuggingFace dataset to delete all columns apart from a single column name - useful when we want to tokenize and mix together different strings
     """
-    for key in dataset.features:
+    columns = dataset.column_names
+    if columns is None:
+        # A schema-less IterableDataset (e.g. streamed JSON, from_generator) reports neither
+        # features nor column names until it is read, so take them from the first example.
+        first_example = next(iter(dataset), None)
+        columns = list(first_example) if first_example is not None else []
+    for key in columns:
         if key != col_name:
             dataset = dataset.remove_columns(key)
     return dataset
