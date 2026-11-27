@@ -42,44 +42,43 @@ class AttentionAutoConversion(BaseTensorConversion):
         if not isinstance(input_value, torch.Tensor):
             return input_value
 
-        tensor_id = id(input_value)
         original_shape = input_value.shape
         n_heads = getattr(self.config, "n_heads", None) or getattr(
             self.config, "num_attention_heads", None
         )
 
-        # Store original state for revert
-        self._conversion_state[tensor_id] = {
-            "original_shape": original_shape,
-            "conversion_type": None,
-            "n_heads": n_heads,
-        }
-
+        conversion_type = "no_change"
+        output = input_value
         # Handle 4D attention patterns - ensure (batch, head_index, query_pos, key_pos) format
         if len(original_shape) == 4:
             batch, dim1, dim2, dim3 = original_shape
 
             # Case 1: (batch, query_pos, head_index, key_pos) -> (batch, head_index, query_pos, key_pos)
             if n_heads and dim2 == n_heads and dim1 == dim3:
-                self._conversion_state[tensor_id]["conversion_type"] = "transpose_1_2"
-                return einops.rearrange(
+                conversion_type = "transpose_1_2"
+                output = einops.rearrange(
                     input_value,
                     "batch query_pos head_index key_pos -> batch head_index query_pos key_pos",
                 )
 
             # Case 2: Already correct (batch, head_index, query_pos, key_pos)
             elif n_heads and dim1 == n_heads and dim2 == dim3:
-                self._conversion_state[tensor_id]["conversion_type"] = "no_change"
-                return input_value
+                pass
 
             # Case 3: Simple transpose for square matrices
             elif dim1 == dim3 and dim2 == dim3:
-                self._conversion_state[tensor_id]["conversion_type"] = "transpose_1_2"
-                return input_value.transpose(1, 2)
+                conversion_type = "transpose_1_2"
+                output = input_value.transpose(1, 2)
 
-        # No conversion needed
-        self._conversion_state[tensor_id]["conversion_type"] = "no_change"
-        return input_value
+        # Store original state for revert. torch.compile can't trace id() on a tensor, so
+        # under compile the state is skipped rather than breaking the graph at every hook.
+        if not torch.compiler.is_compiling():
+            self._conversion_state[id(input_value)] = {
+                "original_shape": original_shape,
+                "conversion_type": conversion_type,
+                "n_heads": n_heads,
+            }
+        return output
 
     def revert_conversion(
         self, converted_value: Any, original_tensor_id: Optional[int] = None
