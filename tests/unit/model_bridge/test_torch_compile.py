@@ -24,12 +24,22 @@ ARCHS = {
 }
 
 
-def _bridge(model_type: str) -> TransformerBridge:
-    extra, name = ARCHS[model_type]
-    cfg = AutoConfig.for_model(model_type, **{**TINY, **extra})
+def _hf_model(model_type: str, **config_overrides) -> torch.nn.Module:
+    extra, _ = ARCHS[model_type]
+    cfg = AutoConfig.for_model(model_type, **{**TINY, **extra, **config_overrides})
     torch.manual_seed(0)
-    hf_model = AutoModelForCausalLM.from_config(cfg).eval()
-    return TransformerBridge.boot_transformers(name, hf_model=hf_model, device="cpu")
+    return AutoModelForCausalLM.from_config(cfg).eval()
+
+
+def _bridge(model_type: str, **config_overrides) -> TransformerBridge:
+    hf_model = _hf_model(model_type, **config_overrides)
+    return TransformerBridge.boot_transformers(ARCHS[model_type][1], hf_model=hf_model, device="cpu")
+
+
+def _graph_breaks(model: torch.nn.Module) -> int:
+    torch._dynamo.reset()
+    with torch.no_grad():
+        return torch._dynamo.explain(model)(TOKENS).graph_break_count
 
 
 @pytest.fixture(autouse=True)
@@ -42,12 +52,19 @@ def _reset_dynamo():
 TOKENS = torch.tensor([[1, 5, 9, 2, 7, 3]])
 
 
+# Compared against the same model unbridged rather than against 0, so a graph break that a
+# transformers release adds to the HF model itself doesn't fail this test.
 @pytest.mark.parametrize("model_type", list(ARCHS))
-def test_first_forward_compiles_without_graph_breaks(model_type):
+def test_first_forward_has_no_more_graph_breaks_than_hf(model_type):
     bridge = _bridge(model_type)
-    with torch.no_grad():
-        explanation = torch._dynamo.explain(bridge.original_model)(TOKENS)
-    assert explanation.graph_break_count == 0, explanation.break_reasons
+    assert _graph_breaks(bridge.original_model) <= _graph_breaks(_hf_model(model_type))
+
+
+def test_first_forward_with_output_attentions_has_no_more_graph_breaks_than_hf():
+    # Booting by name sets output_attentions, so transformers takes a lock on the first
+    # forward to install its output-capturing hooks unless the bridge installed them already
+    bridge = _bridge("qwen2", output_attentions=True)
+    assert _graph_breaks(bridge.original_model) <= _graph_breaks(_hf_model("qwen2"))
 
 
 def test_compiled_logits_hooks_and_cache_match_eager():
