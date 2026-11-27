@@ -5,7 +5,7 @@ import contextlib
 import inspect
 import warnings
 from collections.abc import Callable
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -94,6 +94,13 @@ def _bump_alias_generation() -> None:
     global _ALIAS_GENERATION
     _ALIAS_GENERATION += 1
 
+
+
+class ForwardParams(NamedTuple):
+    """Parameter names of a wrapped forward, and whether it accepts ``**kwargs``."""
+
+    names: Tuple[str, ...]
+    accepts_var_keyword: bool
 
 class GeneralizedComponent(nn.Module):
     """Base class for generalized transformer components.
@@ -325,6 +332,13 @@ class GeneralizedComponent(nn.Module):
         # exposing None. Components given an explicit config keep it.
         if self.config is None:
             self.config = getattr(original_component, "config", None)
+        # Read the signature now rather than on the first forward, which may be under
+        # torch.compile: building it there graph-breaks.
+        if callable(getattr(original_component, "forward", None)):
+            try:
+                self._original_forward_params()
+            except (TypeError, ValueError):  # forwards inspect can't read (some C extensions)
+                pass
 
     @property
     def original_component(self) -> Optional[nn.Module]:
@@ -342,8 +356,23 @@ class GeneralizedComponent(nn.Module):
         key = getattr(forward, "__func__", forward)
         cached = self.__dict__.get("_forward_signature")
         if cached is None or cached[0] is not key:
-            cached = self._forward_signature = (key, inspect.signature(forward))
+            signature = inspect.signature(forward)
+            params = list(signature.parameters.values())
+            forward_params = ForwardParams(
+                names=tuple(p.name for p in params),
+                accepts_var_keyword=any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params),
+            )
+            cached = self._forward_signature = (key, signature, forward_params)
         return cached[1]
+
+    def _original_forward_params(self) -> ForwardParams:
+        """Cached parameter names of the wrapped forward.
+
+        Callers on the forward path use this instead of ``Signature.parameters``, a
+        mappingproxy that torch.compile graph-breaks on reading.
+        """
+        self._original_forward_signature()
+        return self._forward_signature[2]
 
     def add_hook(self, hook_fn: Callable[..., torch.Tensor], hook_name: str = "output") -> None:
         """Add a hook function (HookedTransformer-compatible interface).

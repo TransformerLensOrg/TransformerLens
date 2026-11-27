@@ -1,10 +1,15 @@
 """torch.compile on a booted bridge: one graph, same outputs, hooks still fire."""
 
+import subprocess
+import sys
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch._dynamo
 from transformers import AutoConfig, AutoModelForCausalLM
 
+from transformer_lens.conversion_utils.conversion_steps import AttentionAutoConversion
 from transformer_lens.model_bridge import TransformerBridge
 
 TINY = dict(
@@ -100,3 +105,50 @@ def test_backward_hook_added_after_compiling_fires():
 
     assert len(grads) == 1
     assert grads[0].shape == (1, TOKENS.shape[1], TINY["hidden_size"])
+
+
+
+def test_attention_auto_conversion_traces_in_one_graph():
+    conversion = AttentionAutoConversion(SimpleNamespace(n_heads=4))
+    pattern = torch.rand(1, 6, 4, 6)  # (batch, query_pos, head_index, key_pos)
+
+    def convert(x):
+        # A pattern computed inside the graph, as at a hook point
+        return conversion.handle_conversion(x * 2)
+
+    compiled = torch.compile(convert, backend="eager", fullgraph=True)
+    torch.testing.assert_close(compiled(pattern), convert(pattern))
+
+
+
+_RUN_WITH_CACHE_BREAKS = """
+import torch
+from torch._dynamo.utils import counters
+from transformers import AutoConfig, AutoModelForCausalLM
+from transformer_lens.model_bridge import TransformerBridge
+
+cfg = AutoConfig.for_model(
+    "gpt2", n_embd=32, n_layer=2, n_head=4, n_positions=64, vocab_size=100
+)
+torch.manual_seed(0)
+hf_model = AutoModelForCausalLM.from_config(cfg).eval()
+bridge = TransformerBridge.boot_transformers("gpt2", hf_model=hf_model, device="cpu")
+bridge.original_model.compile(backend="eager")
+tokens = torch.tensor([[1, 5, 9, 2, 7, 3]])
+with torch.no_grad():
+    bridge(tokens)
+    counters.clear()
+    bridge.run_with_cache(tokens)
+print(sum(counters["graph_break"].values()))
+"""
+
+
+def test_run_with_cache_compiles_without_graph_breaks():
+    # In a fresh interpreter: jaxtyping's runtime checks under pytest add breaks of their own
+    result = subprocess.run(
+        [sys.executable, "-c", _RUN_WITH_CACHE_BREAKS],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip().splitlines()[-1] == "0", result.stdout

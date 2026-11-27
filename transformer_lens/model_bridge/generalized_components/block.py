@@ -5,7 +5,6 @@ This module contains the bridge component for transformer blocks.
 from __future__ import annotations
 
 import functools
-import inspect
 from typing import Any, Callable, Dict, Optional
 
 import torch
@@ -376,15 +375,10 @@ class BlockBridge(GeneralizedComponent):
             return kwargs
 
         try:
-            # Get the signature of the original component's forward method
-            sig = self._original_forward_signature()
-            param_list = list(sig.parameters.keys())
+            # Parameters of the original component's forward, and whether it takes **kwargs
+            param_names, accepts_var_keyword = self._original_forward_params()
+            param_list = list(param_names)
             valid_params = set(param_list)
-
-            # Check if the signature accepts **kwargs (VAR_KEYWORD)
-            accepts_var_keyword = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
 
             # If it accepts **kwargs, pass everything through
             if accepts_var_keyword:

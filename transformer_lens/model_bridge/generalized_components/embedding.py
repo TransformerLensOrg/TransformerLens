@@ -82,8 +82,8 @@ class EmbeddingBridge(GeneralizedComponent):
         except StopIteration:
             pass
         input_ids = self.hook_in(input_ids)
-        sig = self._original_forward_signature()
-        supports_position_ids = "position_ids" in sig.parameters
+        param_names, _ = self._original_forward_params()
+        supports_position_ids = "position_ids" in param_names
         if not hasattr(self.original_component, "forward") or not supports_position_ids:
             kwargs.pop("position_ids", None)
             output = self.original_component(input_ids, **kwargs)
