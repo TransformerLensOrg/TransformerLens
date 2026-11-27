@@ -38,7 +38,9 @@ def _hf_model(model_type: str, **config_overrides) -> torch.nn.Module:
 
 def _bridge(model_type: str, **config_overrides) -> TransformerBridge:
     hf_model = _hf_model(model_type, **config_overrides)
-    return TransformerBridge.boot_transformers(ARCHS[model_type][1], hf_model=hf_model, device="cpu")
+    return TransformerBridge.boot_transformers(
+        ARCHS[model_type][1], hf_model=hf_model, device="cpu"
+    )
 
 
 def _graph_breaks(model: torch.nn.Module) -> int:
@@ -107,7 +109,6 @@ def test_backward_hook_added_after_compiling_fires():
     assert grads[0].shape == (1, TOKENS.shape[1], TINY["hidden_size"])
 
 
-
 def test_attention_auto_conversion_traces_in_one_graph():
     conversion = AttentionAutoConversion(SimpleNamespace(n_heads=4))
     pattern = torch.rand(1, 6, 4, 6)  # (batch, query_pos, head_index, key_pos)
@@ -118,7 +119,6 @@ def test_attention_auto_conversion_traces_in_one_graph():
 
     compiled = torch.compile(convert, backend="eager", fullgraph=True)
     torch.testing.assert_close(compiled(pattern), convert(pattern))
-
 
 
 _RUN_WITH_CACHE_BREAKS = """

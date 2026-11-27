@@ -95,12 +95,12 @@ def _bump_alias_generation() -> None:
     _ALIAS_GENERATION += 1
 
 
-
 class ForwardParams(NamedTuple):
     """Parameter names of a wrapped forward, and whether it accepts ``**kwargs``."""
 
     names: Tuple[str, ...]
     accepts_var_keyword: bool
+
 
 class GeneralizedComponent(nn.Module):
     """Base class for generalized transformer components.
