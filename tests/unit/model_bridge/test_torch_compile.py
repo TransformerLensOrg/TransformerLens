@@ -69,3 +69,17 @@ def test_compiled_logits_hooks_and_cache_match_eager():
     assert set(cache.keys()) == set(eager_cache.keys())
     for name in eager_cache.keys():
         torch.testing.assert_close(cache[name], eager_cache[name])
+
+
+def test_backward_hook_added_after_compiling_fires():
+    bridge = _bridge("qwen2")
+    bridge.original_model.compile(backend="aot_eager")
+    bridge(TOKENS).sum().backward()  # compile with no hooks attached
+
+    grads = []
+    bridge.blocks[0].hook_out.add_hook(lambda g, hook: grads.append(g), dir="bwd")
+    bridge.zero_grad()
+    bridge(TOKENS).sum().backward()
+
+    assert len(grads) == 1
+    assert grads[0].shape == (1, TOKENS.shape[1], TINY["hidden_size"])
