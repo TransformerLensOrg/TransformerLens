@@ -81,6 +81,10 @@ valid index, and fits int32 and int64 position tensors. Other negative indices a
 ``[batch, k]`` positions, so -1, the last position in ``[batch]`` positions, cannot be mistaken
 for padding."""
 
+SourcePositions = Union[Int[torch.Tensor, "batch"], Int[torch.Tensor, "batch k_source"]]
+"""Source positions where they may differ in width from the base's: pooled spans need no
+alignment. Aligned positions still need the same width, checked when the run starts."""
+
 Pool = Optional[Literal["mean"]]
 """``None`` aligns ``[batch, k]`` positions slot by slot; ``"mean"`` treats each row as a span and
 intervenes on its mean."""
@@ -646,7 +650,7 @@ def fit_das(
     *,
     rank: int,
     base_positions: Optional[Positions] = None,
-    source_positions: Optional[Positions] = None,
+    source_positions: Optional[SourcePositions] = None,
     pool: Pool = None,
     epochs: int = 20,
     batch_size: int = 128,
@@ -678,8 +682,8 @@ def fit_das(
         base_positions: For ``[batch, pos, d_model]`` activations, the base positions per pair: one
             index (``[batch]``) or a row of indices (``[batch, k]``, padded with
             :data:`PAD_POSITION`). One subspace is learned for all ``k`` positions.
-        source_positions: Likewise for the sources; padded in the same slots as the bases, unless
-            ``pool`` is set.
+        source_positions: Likewise for the sources. Aligned, they have the bases' width and are
+            padded in the same slots; with ``pool``, each row is a span of any width.
         pool: ``"mean"`` treats each row of positions as a span and interchanges the spans' means,
             as in :func:`run_with_intervention`.
         epochs: Passes over the pairs.
@@ -702,6 +706,19 @@ def fit_das(
     require_eval_mode(model, operation="fit_das")
     if not (len(base_inputs) == len(source_inputs) == len(targets)):
         raise ValueError("base_inputs, source_inputs and targets must have the same length")
+    _check_pool(pool)
+    if (
+        pool is None
+        and base_positions is not None
+        and source_positions is not None
+        and base_positions.ndim == source_positions.ndim == 2
+        and base_positions.shape[1] != source_positions.shape[1]
+    ):
+        raise ValueError(
+            "aligned base_positions and source_positions must have the same width, got "
+            f"{base_positions.shape[1]} and {source_positions.shape[1]}; pass pool='mean' to "
+            "interchange spans of different widths"
+        )
     rng = np.random.default_rng(seed)
     micro = micro_batch_size or batch_size
     source_acts = collect_activations(

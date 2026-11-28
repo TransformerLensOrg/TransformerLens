@@ -746,23 +746,24 @@ def test_aligned_positions_collect_one_row_per_slot_padded_with_nan():
 
 
 def test_aligned_slot_j_of_the_base_takes_slot_j_of_the_source():
-    model = _SumToy()
+    """Each base slot takes the source's activation at the same slot. _Echo returns every
+    position's activation, and the rows list base and source positions in different orders,
+    so taking the source's slots in another order changes the result."""
+    model = _Echo()
     base, source = _seq(seed=0), _seq(seed=1)
     base_at = torch.tensor([[0, 2], [1, P], [2, 1], [0, 1]])
-    source_at = torch.tensor([[1, 0], [2, P], [0, 2], [1, 0]])
+    source_at = torch.tensor([[1, 0], [2, P], [0, 2], [2, 0]])
     full = SubspaceInterchange(torch.eye(D_MODEL))
     source_acts = collect_activations(model, "hook_mid", source, model, positions=source_at)
     out = run_with_intervention(
         model, "hook_mid", full, base, source_acts, model, positions=base_at
-    )
-    with torch.no_grad():
-        expected = model.inp(base)
-        source_h = model.inp(source)
-        for i in range(4):
-            for j in range(2):
-                if base_at[i, j] != P:
-                    expected[i, base_at[i, j]] = source_h[i, source_at[i, j]]
-        assert torch.allclose(out, model.out(expected.sum(1)), atol=1e-5)
+    ).view_as(base)
+    expected = base.clone()
+    for i, (base_row, source_row) in enumerate(zip(base_at.tolist(), source_at.tolist())):
+        for to, frm in zip(base_row, source_row):
+            if to != P:
+                expected[i, to] = source[i, frm]
+    torch.testing.assert_close(out, expected, rtol=0.0, atol=1e-6)
 
 
 def test_one_aligned_slot_is_one_position_per_example():
@@ -1025,3 +1026,42 @@ def test_das_can_train_on_pooled_spans():
         lr=5e-2,
     )
     assert (result.basis[:, 0] @ model.direction).abs() > 0.95
+
+
+def test_das_trains_on_pooled_spans_of_different_widths():
+    """Pooled spans need no alignment, so base and source rows may differ in width."""
+    model, base, source, targets = _two_position_pairs()
+    base_spans = torch.tensor([[0, 1]]).expand(len(base), 2)
+    source_spans = torch.tensor([[0, 1, P]]).expand(len(base), 3)
+    result = fit_das(
+        model,
+        "hook_mid",
+        base,
+        source,
+        targets,
+        model,
+        rank=1,
+        base_positions=base_spans,
+        source_positions=source_spans,
+        pool="mean",
+        epochs=30,
+        lr=5e-2,
+    )
+    assert (result.basis[:, 0] @ model.direction).abs() > 0.95
+
+
+def test_aligned_das_needs_matching_widths():
+    model, base, source, targets = _two_position_pairs(n=16)
+    with pytest.raises(ValueError, match="same width, got 2 and 3; pass pool='mean'"):
+        fit_das(
+            model,
+            "hook_mid",
+            base,
+            source,
+            targets,
+            model,
+            rank=1,
+            base_positions=torch.tensor([[0, 1]]).expand(len(base), 2),
+            source_positions=torch.tensor([[0, 1, P]]).expand(len(base), 3),
+            epochs=1,
+        )
