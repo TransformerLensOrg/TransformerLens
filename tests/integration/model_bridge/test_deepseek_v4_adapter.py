@@ -1,11 +1,13 @@
 """Download-free integration tests for the DeepSeek V4 architecture adapter."""
 
+import copy
 from typing import NamedTuple
 
 import pytest
 import torch
 from transformers import DeepseekV4Config, DeepseekV4ForCausalLM
 
+from transformer_lens.benchmarks.component_outputs import ComponentBenchmarker
 from transformer_lens.model_bridge.bridge import TransformerBridge
 from transformer_lens.model_bridge.sources import build_bridge_from_module
 
@@ -14,6 +16,7 @@ class DeepseekV4Case(NamedTuple):
     bridge: TransformerBridge
     tokens: torch.Tensor
     hf_logits: torch.Tensor
+    hf_twin: DeepseekV4ForCausalLM
 
 
 @pytest.fixture(scope="module")
@@ -62,6 +65,8 @@ def deepseek_v4_case() -> DeepseekV4Case:
 
     with torch.no_grad():
         hf_logits = hf_model(tokens, use_cache=False).logits
+    # Bridging wraps hf_model in place; isolation tests need an unbridged copy.
+    hf_twin = copy.deepcopy(hf_model)
 
     bridge = build_bridge_from_module(
         hf_model,
@@ -71,7 +76,7 @@ def deepseek_v4_case() -> DeepseekV4Case:
         model_name="tiny-random-deepseek-v4",
     )
     bridge.eval()
-    return DeepseekV4Case(bridge=bridge, tokens=tokens, hf_logits=hf_logits)
+    return DeepseekV4Case(bridge=bridge, tokens=tokens, hf_logits=hf_logits, hf_twin=hf_twin)
 
 
 def test_forward_matches_hugging_face_exactly(deepseek_v4_case: DeepseekV4Case) -> None:
@@ -173,3 +178,18 @@ def test_collapsed_stream_hook_is_patchable(deepseek_v4_case: DeepseekV4Case) ->
         )
 
     assert not torch.allclose(baseline, patched)
+
+
+def test_stream_stack_and_hash_routed_components_pass_isolation(
+    deepseek_v4_case: DeepseekV4Case,
+) -> None:
+    """The mHC modules read a 4-D stream stack and hash-routed MoE layers need token ids."""
+    bridge = deepseek_v4_case.bridge
+    report = ComponentBenchmarker(
+        bridge, deepseek_v4_case.hf_twin, bridge.adapter, bridge.cfg
+    ).benchmark_all_components()
+
+    tested = {r.component_path for r in report.component_results}
+    assert {"hc_head", "blocks.0.attn_hc", "blocks.0.mlp_hc", "blocks.0.mlp"} <= tested
+    failed = [(r.component_path, r.error_message) for r in report.component_results if not r.passed]
+    assert not failed, failed

@@ -157,10 +157,12 @@ class NormalizationBridge(GeneralizedComponent):
         self, hidden_states: torch.Tensor, input_dtype: torch.dtype
     ) -> torch.Tensor:
         """Apply weight/bias in float32 before casting back (matches HF precision)."""
-        # Gemma RMSNorm and LayerNorm1P store affine weight as an offset from 1.
-        weight = (1.0 + self.weight) if self.uses_weight_offset else self.weight
-        hidden_states = hidden_states * weight
         component = self.original_component
+        # Parameterless norms (HRM-Text, NanoChat, elementwise_affine=False) have no gain.
+        weight = getattr(component, "weight", None)
+        if weight is not None:
+            # Gemma RMSNorm and LayerNorm1P store affine weight as an offset from 1.
+            hidden_states = hidden_states * ((1.0 + weight) if self.uses_weight_offset else weight)
         if (
             not self.uses_rms_norm
             and component is not None

@@ -60,7 +60,7 @@ class TestBD3LMForwardPass:
 
     @pytest.fixture(scope="class")
     def tokens(self) -> torch.Tensor:
-        # Sequence length must be model_length * 2 = 8
+        # Any length but 2 * model_length (2048) runs through the model's sampling path.
         return torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
 
     def test_forward_matches_hf_exactly(
@@ -92,7 +92,7 @@ class TestBD3LMHookCoverage:
 
     @pytest.fixture(scope="class")
     def cache(self, bd3lm_bridge: TransformerBridge):
-        # Sequence length must be model_length * 2 = 8
+        # Any length but 2 * model_length (2048) runs through the model's sampling path.
         tokens = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]]).to(_device())
         timesteps = torch.tensor([10.0]).to(_device())
         with torch.no_grad():

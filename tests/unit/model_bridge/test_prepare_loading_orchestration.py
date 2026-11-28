@@ -117,6 +117,25 @@ def test_prepare_loading_applies_both_v5_patches(planted_module, monkeypatch):
     assert causal_cls._tied_weights_keys == planted_module._expected_tied_mapping
 
 
+# Adapters that validate their config at construction need the fields they check.
+_CFG_OVERRIDES = {
+    "LLaDAModelLM": dict(
+        block_type="llama",
+        block_group_size=1,
+        rope=True,
+        rope_full_precision=True,
+        alibi=False,
+        attention_layer_norm=False,
+        include_bias=False,
+        include_qkv_bias=False,
+        scale_logits=False,
+        input_emb_norm=False,
+        layer_norm_type="rms",
+        act_fn="silu",
+    ),
+}
+
+
 def _force_imported_revisions(architecture, monkeypatch, model_kwargs):
     """Run one adapter's prepare_loading and capture every force-imported revision."""
     import transformers.dynamic_module_utils as dmu
@@ -135,7 +154,10 @@ def _force_imported_revisions(architecture, monkeypatch, model_kwargs):
     monkeypatch.setitem(sys.modules, "fla", None)
     monkeypatch.setattr(dmu, "get_class_from_dynamic_module", fake_import)
 
-    adapter = SUPPORTED_ARCHITECTURES[architecture](make_bridge_cfg(architecture))
+    cfg = make_bridge_cfg(architecture)
+    for name, value in _CFG_OVERRIDES.get(architecture, {}).items():
+        setattr(cfg, name, value)
+    adapter = SUPPORTED_ARCHITECTURES[architecture](cfg)
     adapter.prepare_loading("fake/model", model_kwargs)
     return revisions
 

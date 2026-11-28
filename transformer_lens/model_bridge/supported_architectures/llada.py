@@ -34,6 +34,11 @@ from transformer_lens.model_bridge.generalized_components import (
 from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
 )
+from transformer_lens.model_bridge.supported_architectures._remote_code_compat import (
+    accept_tie_weights_kwargs,
+    disable_tied_weights_lookup,
+    force_import_remote_class,
+)
 
 
 class _LLaDAAttentionBridge(AttentionBridge):
@@ -259,7 +264,8 @@ class LLaDAArchitectureAdapter(ArchitectureAdapter):
     ``trust_remote_code=True``.
     """
 
-    applicable_phases: list[int] = []
+    # No phase 4: generation is an external denoising loop, not a bridge API.
+    applicable_phases: list[int] = [1, 2, 3]
     supports_generation: bool = False
     supports_hf_output_attentions: bool = False
     supports_causal_loss: bool = False
@@ -359,11 +365,22 @@ class LLaDAArchitectureAdapter(ArchitectureAdapter):
 
     def prepare_loading(self, model_name: str, model_kwargs: dict) -> None:
         """Disable remote branches incompatible with single-pass hook support."""
-        del model_name
         config = model_kwargs.get("config")
         if config is not None:
             config.output_attentions = False
             config.use_cache = False
+        # The remote class targets transformers 4: it never calls post_init(), where v5
+        # sets all_tied_weights_keys, and its tie_weights() takes no arguments, so
+        # from_pretrained raised twice over. Tied embeddings are rejected by
+        # _validate_config, so no tied keys is the right answer.
+        model_class = force_import_remote_class(
+            model_name,
+            "modeling_llada.LLaDAModelLM",
+            revision=model_kwargs.get("code_revision") or model_kwargs.get("revision"),
+        )
+        if model_class is not None:
+            disable_tied_weights_lookup(model_class)
+            accept_tie_weights_kwargs(model_class)
 
     def prepare_model(self, hf_model: Any) -> None:
         """Keep the wrapper and underlying model on the no-cache path."""

@@ -41,6 +41,12 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
     # BD3LM uses diffusion sampling, not autoregressive generation.
     supports_generation: bool = False
 
+    # adaLN sits between every norm and its reader (norm(x) * (1 + scale) + shift), so a
+    # folded gain would also rescale the shift; and each residual write is gated per
+    # dimension, so a centered write does not stay centered.
+    supports_fold_ln: bool = False
+    supports_center_writing_weights: bool = False
+
     def __init__(self, cfg: Any) -> None:
         super().__init__(cfg)
 
@@ -165,6 +171,9 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
         3. The HF ``forward()`` does not accept ``output_attentions`` and other
            kwargs the bridge unconditionally injects; patch at runtime because
            no other hook point allows filtering them before HF's forward call.
+           The same patch supplies ``timesteps`` when the checkpoint ignores them
+           and routes a prompt of any length other than ``2 * model_length``
+           through ``sample_mode``, the only forward that accepts it.
         """
         # Patch vocab_embed to have a weight attribute for EmbeddingBridge
         if hasattr(hf_model, "backbone") and hasattr(hf_model.backbone, "vocab_embed"):
@@ -177,6 +186,9 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
             if not torch.cuda.is_available():
                 backend = "sdpa"
                 setattr(self.cfg, "attn_backend", "sdpa")
+                # forward() asserts on the config's backend before sampling.
+                if getattr(hf_model, "config", None) is not None:
+                    hf_model.config.attn_backend = "sdpa"
                 for b in hf_model.backbone.blocks:
                     b.attn_backend = "sdpa"
             else:
@@ -192,6 +204,14 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
 
         # Patch the model's forward method to filter out unsupported kwargs (like output_attentions)
         original_forward = hf_model.forward
+        hf_config = getattr(hf_model, "config", None)
+        time_conditioned = bool(getattr(hf_config, "time_conditioning", False))
+        model_length = getattr(hf_config, "model_length", None)
+        paired_length = (
+            2 * model_length
+            if isinstance(model_length, int) and getattr(hf_config, "cross_attn", False)
+            else None
+        )
         import inspect
 
         def patched_forward(*args, **kwargs):
@@ -205,6 +225,21 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
 
             if not accepts_var_keyword:
                 kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
+            input_ids = args[0] if args else kwargs.get("input_ids")
+            if isinstance(input_ids, torch.Tensor):
+                # With time conditioning off the backbone zeroes sigma, but it still
+                # dereferences it first, so a call without timesteps raised instead of running.
+                if not time_conditioned and len(args) < 2 and kwargs.get("timesteps") is None:
+                    kwargs["timesteps"] = torch.zeros(input_ids.shape[0], device=input_ids.device)
+                # The paired [x_t; x_0] training forward takes exactly 2 * model_length
+                # tokens; any other length only runs through the sampling path.
+                if (
+                    paired_length is not None
+                    and len(args) < 3
+                    and kwargs.get("sample_mode") is None
+                    and input_ids.shape[-1] != paired_length
+                ):
+                    kwargs["sample_mode"] = True
             return original_forward(*args, **kwargs)
 
         hf_model.forward = patched_forward

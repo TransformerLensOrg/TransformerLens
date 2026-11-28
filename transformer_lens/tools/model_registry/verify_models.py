@@ -748,7 +748,10 @@ def _build_verified_note(
     quality metric, not a pass/fail comparison. It only contributes a "low
     text quality" flag when below threshold.
     """
-    from transformer_lens.benchmarks.utils import BenchmarkSeverity
+    from transformer_lens.benchmarks.utils import (
+        SEEDED_FORWARD_RESULT,
+        BenchmarkSeverity,
+    )
 
     issue_parts: list[str] = []
     low_text_quality = False
@@ -791,6 +794,9 @@ def _build_verified_note(
         # Keep the gap visible in the registry until prompt coverage is added.
         reason = p4_uncovered.split("—")[0].replace("P4 skipped:", "").strip()
         suffix = f"; P4 skipped (uncovered: {reason} — file a coverage issue)"
+    if any(r.name == SEEDED_FORWARD_RESULT for r in all_results):
+        # Parity here is conditional on the seed, which a reader of the scores cannot see.
+        suffix += "; stochastic forward, compared under a fixed seed"
 
     if issue_parts and low_text_quality:
         return (

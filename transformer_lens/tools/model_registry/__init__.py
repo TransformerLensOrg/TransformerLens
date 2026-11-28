@@ -453,6 +453,7 @@ REMOTE_CODE_MODEL_PREFIXES: tuple[str, ...] = (
     "swiss-ai/Apertus-",
     "internlm/",  # InternLM2ForCausalLM — ships own modeling_internlm2.py
     "GSAI-ML/LLaDA",  # LLaDAModelLM — ships configuration_llada.py/modeling_llada.py
+    "tomg-group-umd/huginn-",  # RavenForCausalLM — ships own raven_modeling_minimal.py
 )
 
 __all__ = [

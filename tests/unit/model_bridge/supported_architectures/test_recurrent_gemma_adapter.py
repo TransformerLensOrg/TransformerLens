@@ -29,6 +29,7 @@ from transformer_lens.model_bridge.generalized_components.base import (
 from transformer_lens.model_bridge.supported_architectures.recurrent_gemma import (
     RecurrentGemmaArchitectureAdapter,
     RecurrentGemmaBlockBridge,
+    RecurrentGemmaTemporalBridge,
 )
 
 
@@ -44,7 +45,8 @@ def cfg() -> TransformerBridgeConfig:
         n_key_value_heads=1,
         d_vocab=256,
         d_mlp=128,
-        default_prepend_bos=True,
+        # The adapter must override this: the checkpoints need <bos>.
+        default_prepend_bos=False,
     )
     # Mirror the real pipeline: the builder passes through HF's expanded
     # layers_block_type property, not the raw block_types pattern.
@@ -94,8 +96,10 @@ class TestRecurrentGemmaAdapterConfig:
     def test_final_logit_soft_cap(self, adapter: RecurrentGemmaArchitectureAdapter) -> None:
         assert adapter.cfg.output_logits_soft_cap == 30.0
 
-    def test_default_prepend_bos_is_false(self, adapter: RecurrentGemmaArchitectureAdapter) -> None:
-        assert adapter.cfg.default_prepend_bos is False
+    def test_adapter_forces_bos_prepending(
+        self, adapter: RecurrentGemmaArchitectureAdapter
+    ) -> None:
+        assert adapter.cfg.default_prepend_bos is True
 
     def test_layer_types_exposed_for_analysis(
         self, adapter: RecurrentGemmaArchitectureAdapter
@@ -105,10 +109,10 @@ class TestRecurrentGemmaAdapterConfig:
         # "attention" normalizes to the canonical name; "recurrent" passes through.
         assert adapter.cfg.layers_block_type == ["recurrent", "recurrent", "full_attention"]
 
-    def test_applicable_phases_is_generation_only(
+    def test_applicable_phases_include_hf_parity(
         self, adapter: RecurrentGemmaArchitectureAdapter
     ) -> None:
-        assert adapter.applicable_phases == [4]
+        assert adapter.applicable_phases == [1, 2, 3, 4]
 
 
 class TestRecurrentGemmaComponentMapping:
@@ -153,7 +157,9 @@ class TestRecurrentGemmaComponentMapping:
         assert isinstance(submodules["ln1"], RMSNormalizationBridge)
         assert submodules["ln1"].name == "temporal_pre_norm"
         # The temporal block is RG-LRU or local attention depending on the layer.
-        assert type(submodules["mixer"]) is GeneralizedComponent
+        # A passthrough that only adds its own isolation probe, not an attention bridge.
+        assert type(submodules["mixer"]) is RecurrentGemmaTemporalBridge
+        assert RecurrentGemmaTemporalBridge.forward is GeneralizedComponent.forward
         assert submodules["mixer"].name == "temporal_block"
         assert isinstance(submodules["ln2"], RMSNormalizationBridge)
         assert submodules["ln2"].name == "channel_pre_norm"
