@@ -42,6 +42,7 @@ REVISION_FORWARDING_ARCHITECTURES: frozenset[str] = frozenset(
         "GiddForDiffusionLM",
         "InternLM2ForCausalLM",
         "LLaDA2MoeModelLM",
+        "LLaDAModelLM",
         "MiniCPMForCausalLM",
         "OpenELMForCausalLM",
         "OuroForCausalLM",
@@ -227,6 +228,32 @@ def disable_tied_weights_lookup(cls: type[Any]) -> None:
     the affected checkpoints are untied anyway.
     """
     setattr(cls, "all_tied_weights_keys", {})
+
+
+def accept_tie_weights_kwargs(cls: type[Any]) -> None:
+    """Let a 4.x zero-argument ``tie_weights`` override take v5's keyword arguments.
+
+    v5's loader calls ``tie_weights(missing_keys=..., recompute_mapping=...)``; a
+    remote override declared as ``tie_weights(self)`` raises TypeError there. The
+    override ties by its own config check, so the extra arguments are dropped.
+    Idempotent via the ``_tl_tie_weights_patched`` sentinel.
+    """
+    if cls.__dict__.get("_tl_tie_weights_patched", False):
+        return
+    original_tie_weights = getattr(cls, "tie_weights", None)
+    if original_tie_weights is None or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in inspect.signature(original_tie_weights).parameters.values()
+    ):
+        return
+
+    @functools.wraps(original_tie_weights)
+    def tie_weights(self: Any, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return original_tie_weights(self)
+
+    setattr(cls, "tie_weights", tie_weights)
+    setattr(cls, "_tl_tie_weights_patched", True)
 
 
 def compute_default_rope_inv_freq(

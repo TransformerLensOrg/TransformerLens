@@ -31,6 +31,35 @@ from transformer_lens.model_bridge.generalized_components.base import (
 from transformer_lens.utilities.attn_implementation import force_eager_attention
 
 
+def _stream_stack_probe(
+    component: GeneralizedComponent,
+    batch_size: int,
+    seq_len: int,
+    device: Optional[torch.device],
+    dtype: Optional[torch.dtype],
+) -> Dict[str, Any]:
+    """Random ``[batch, pos, hc_mult, d_model]`` input for a module that reads the mHC stack."""
+    module = component.original_component
+    hc_mult = int(getattr(module, "hc_mult", 1))
+    d_model = int(getattr(component.config, "d_model", 0)) if component.config else 0
+    if not d_model:
+        # hc_head has no bridge config; its mix weight is [hc_mult, hc_mult * d_model].
+        fn = getattr(module, "hc_fn", None)
+        d_model = int(fn.shape[-1]) // hc_mult if isinstance(fn, torch.Tensor) else 768
+    return {
+        "args": (
+            torch.randn(
+                batch_size,
+                seq_len,
+                hc_mult,
+                d_model,
+                device=device or torch.device("cpu"),
+                dtype=dtype or torch.float32,
+            ),
+        )
+    }
+
+
 class DeepseekV4HyperConnectionBridge(GeneralizedComponent):
     """Bridge an mHC module without discarding its three distinct outputs.
 
@@ -70,6 +99,50 @@ class DeepseekV4HyperConnectionBridge(GeneralizedComponent):
 
         post, comb, collapsed = output
         return self.hook_post(post), self.hook_comb(comb), self.hook_out(collapsed)
+
+    def get_random_inputs(
+        self,
+        batch_size: int = 2,
+        seq_len: int = 8,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> Dict[str, Any]:
+        """Random stream-stack input for isolated component testing."""
+        return _stream_stack_probe(self, batch_size, seq_len, device, dtype)
+
+
+class DeepseekV4HyperHeadBridge(GeneralizedComponent):
+    """Bridge the final stream collapse that feeds ``ln_final``."""
+
+    def get_random_inputs(
+        self,
+        batch_size: int = 2,
+        seq_len: int = 8,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> Dict[str, Any]:
+        """Random stream-stack input for isolated component testing."""
+        return _stream_stack_probe(self, batch_size, seq_len, device, dtype)
+
+
+class DeepseekV4MoEBridge(MoEBridge):
+    """MoE bridge whose first layers route by token id instead of by hidden state."""
+
+    def get_random_inputs(
+        self,
+        batch_size: int = 2,
+        seq_len: int = 8,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> Dict[str, Any]:
+        """Random inputs for isolated testing; hash-routed layers also need ``input_ids``."""
+        inputs = super().get_random_inputs(batch_size, seq_len, device, dtype)
+        gate = getattr(self.original_component, "gate", None)
+        table = getattr(gate, "tid2eid", None)
+        if not getattr(self.original_component, "is_hash", False) or table is None:
+            return inputs
+        input_ids = torch.randint(0, int(table.shape[0]), (batch_size, seq_len), device=device)
+        return {"hidden_states": inputs["args"][0], "input_ids": input_ids}
 
 
 class DeepseekV4CompressorBridge(GeneralizedComponent):
@@ -163,10 +236,7 @@ def _compressor_bridge(cfg: Any) -> DeepseekV4CompressorBridge:
 class DeepSeekV4ArchitectureAdapter(ArchitectureAdapter):
     """Adapter for ``DeepseekV4ForCausalLM`` (Flash and Pro variants)."""
 
-    # The isolated component harness assumes a three-dimensional residual. V4's
-    # mHC stack is four-dimensional, so parity is covered by integration tests and
-    # verify_models' whole-model hook/text phases instead of isolated Phase 1.
-    applicable_phases: list[int] = [2, 4]
+    applicable_phases: list[int] = [1, 2, 3, 4]
 
     def __init__(self, cfg: Any) -> None:
         super().__init__(cfg)
@@ -209,7 +279,7 @@ class DeepSeekV4ArchitectureAdapter(ArchitectureAdapter):
             },
         )
 
-        mlp = MoEBridge(
+        mlp = DeepseekV4MoEBridge(
             name="mlp",
             config=self.cfg,
             submodules={
@@ -242,7 +312,7 @@ class DeepSeekV4ArchitectureAdapter(ArchitectureAdapter):
                     "mlp": mlp,
                 },
             ),
-            "hc_head": GeneralizedComponent(
+            "hc_head": DeepseekV4HyperHeadBridge(
                 name="model.hc_head",
                 submodules={
                     "input_norm": GeneralizedComponent(name="input_norm"),

@@ -13,6 +13,7 @@ from transformer_lens.model_bridge import TransformerBridge
 from transformer_lens.model_bridge.generalized_components.attention import (
     PerLayerGeometryError,
 )
+from transformer_lens.utilities.activation_functions import softcap_enabled
 
 
 def benchmark_weight_modification(
@@ -137,6 +138,8 @@ def benchmark_weight_modification(
             "cannot be multiplied" in str(e)
             or "shape" in str(e).lower()
             or "has no attribute" in str(e)
+            # MLA declares W_V unavailable with NotImplementedError rather than AttributeError.
+            or isinstance(e, NotImplementedError)
         ):
             return BenchmarkResult(
                 name="weight_modification",
@@ -284,6 +287,15 @@ def benchmark_attention_output_centering(
                 message="Skipped for tiny/test model (random weights don't center meaningfully)",
             )
 
+        if not getattr(getattr(bridge, "adapter", None), "supports_center_writing_weights", True):
+            # Nothing was centered, so an uncentered weight is the expected state.
+            return BenchmarkResult(
+                name="attention_output_centering",
+                severity=BenchmarkSeverity.SKIPPED,
+                message="Skipped (architecture does not support center_writing_weights)",
+                passed=True,
+            )
+
         attn_blocks = bridge.blocks_with("attn")
         if not attn_blocks:
             # Attention-less (pure SSM) or hybrids whose attention lives inside a
@@ -341,7 +353,7 @@ def benchmark_attention_output_centering(
             worst_mean = max(worst_mean, mean_abs)
 
         n_attn = len(attn_blocks)
-        n_total = len(bridge.blocks)
+        n_total = len(bridge._enumerate_blocks())
         block_info = f" ({n_attn}/{n_total} blocks have attention)" if n_attn < n_total else ""
 
         if worst_mean < tolerance:
@@ -392,11 +404,21 @@ def benchmark_mlp_output_centering(
                 message="Skipped for tiny/test model (random weights don't center meaningfully)",
             )
 
+        if not getattr(getattr(bridge, "adapter", None), "supports_center_writing_weights", True):
+            # Nothing was centered, so an uncentered weight is the expected state.
+            return BenchmarkResult(
+                name="mlp_output_centering",
+                severity=BenchmarkSeverity.SKIPPED,
+                message="Skipped (architecture does not support center_writing_weights)",
+                passed=True,
+            )
+
         # Find an MLP-like submodule (may be "mlp", "shared_mlp", etc.)
         from transformer_lens.model_bridge.generalized_components.moe import MoEBridge
 
         mlp_module = None
-        for block in bridge.blocks:
+        # Not bridge.blocks: Huginn and HRM-Text register their stacks under other names.
+        for _, block in bridge._enumerate_blocks():
             for name in ("mlp", "shared_mlp"):
                 if name in block._modules:
                     mlp_module = block._modules[name]
@@ -484,6 +506,15 @@ def benchmark_unembed_centering(
         BenchmarkResult with unembed centering verification details
     """
     try:
+        # process_weights refuses to center under a logit soft cap (tanh is not
+        # translation-invariant), so an uncentered unembed is the correct result.
+        if softcap_enabled(getattr(bridge.cfg, "output_logits_soft_cap", None)):
+            return BenchmarkResult(
+                name="unembed_centering",
+                severity=BenchmarkSeverity.SKIPPED,
+                message="Skipped (logit soft cap: centering the unembed would change the output)",
+            )
+
         # Get state dict from bridge (should return TransformerLens format keys)
         state_dict = bridge.state_dict()
 
@@ -585,8 +616,12 @@ def benchmark_value_bias_folding(
 
         first_idx, first_attn_block = attn_blocks[0]
 
-        # Check if b_V exists
-        if not hasattr(first_attn_block.attn, "b_V"):
+        # hasattr only absorbs AttributeError; MLA raises NotImplementedError for b_V.
+        try:
+            has_value_bias = hasattr(first_attn_block.attn, "b_V")
+        except NotImplementedError:
+            has_value_bias = False
+        if not has_value_bias:
             return BenchmarkResult(
                 name="value_bias_folding",
                 severity=BenchmarkSeverity.INFO,

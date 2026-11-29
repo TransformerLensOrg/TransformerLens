@@ -33,12 +33,11 @@ an attention bridge; ``cfg.layers_block_type`` says which one a layer has.
 Per-head attention hooks and RG-LRU state hooks (``hook_ssm_write`` /
 ``hook_ssm_state`` style) are a natural follow-up.
 
-``applicable_phases = [4]``: the temporal blocks are not decomposed into
-components, so the component-level comparisons in phases 1-3 do not apply;
-phase 4 (generation + text quality) does.
+``applicable_phases = [1, 2, 3, 4]``: the full forward is exact against HF, and
+the temporal block is compared in isolation as one passthrough node.
 """
 
-from typing import Any
+from typing import Any, Dict, Optional
 
 import torch
 
@@ -72,6 +71,31 @@ class RecurrentGemmaBlockBridge(BlockBridge):
     }
 
 
+class RecurrentGemmaTemporalBridge(GeneralizedComponent):
+    """Passthrough temporal block: RG-LRU recurrence or local attention."""
+
+    def get_random_inputs(
+        self,
+        batch_size: int = 2,
+        seq_len: int = 8,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> Dict[str, Any]:
+        """Isolation probe: both block types take ``(hidden, position_ids, attention_mask)``.
+
+        Positions start at 0, which resets the RG-LRU state, so a state left by an
+        earlier call cannot leak into the comparison. The causal mask is explicit
+        because eager attention treats a missing mask as bidirectional.
+        """
+        d_model = self.config.d_model if self.config is not None else 768
+        hidden = torch.randn(batch_size, seq_len, d_model, device=device, dtype=dtype)
+        position_ids = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, -1)
+        causal_mask = torch.full(
+            (seq_len, seq_len), torch.finfo(hidden.dtype).min, device=device, dtype=hidden.dtype
+        ).triu(diagonal=1)[None, None]
+        return {"args": (hidden, position_ids, causal_mask.expand(batch_size, 1, -1, -1))}
+
+
 def _embedding_normalizer(d_model: int) -> float:
     """HF's ``RecurrentGemmaModel.normalizer``: ``sqrt(hidden_size)`` stored in bfloat16."""
     return float(torch.tensor(d_model**0.5, dtype=torch.bfloat16))
@@ -84,9 +108,8 @@ class RecurrentGemmaArchitectureAdapter(ArchitectureAdapter):
     type per layer is determined by ``config.block_types[layer_idx % len(block_types)]``.
     """
 
-    # Whole-layer residual hooks only; phases 1-3 compare component substructure
-    # this adapter intentionally does not expose. Phase 4 (generation) applies.
-    applicable_phases: list[int] = [4]
+    # The temporal block is one passthrough node, so P1 compares it whole against HF.
+    applicable_phases: list[int] = [1, 2, 3, 4]
 
     def __init__(self, cfg: Any) -> None:
         """Initialize the RecurrentGemma architecture adapter."""
@@ -104,8 +127,9 @@ class RecurrentGemmaArchitectureAdapter(ArchitectureAdapter):
         # https://github.com/huggingface/transformers/pull/29402
         self.cfg.rmsnorm_uses_offset = True
 
-        # Gemma models were not trained with BOS tokens prepended.
-        self.cfg.default_prepend_bos = False
+        # The tokenizer prepends <bos> and the checkpoints depend on it: without it,
+        # greedy decoding on recurrentgemma-2b collapses into one repeated phrase.
+        self.cfg.default_prepend_bos = True
 
         # RecurrentGemmaMlp is intermediate_size // 2 wide (gate_proj / up_proj outputs).
         intermediate_size = getattr(cfg, "intermediate_size", None)
@@ -138,7 +162,7 @@ class RecurrentGemmaArchitectureAdapter(ArchitectureAdapter):
                 submodules={
                     "ln1": RMSNormalizationBridge(name="temporal_pre_norm", config=self.cfg),
                     # RG-LRU recurrent block or local attention, per cfg.layers_block_type.
-                    "mixer": GeneralizedComponent(name="temporal_block"),
+                    "mixer": RecurrentGemmaTemporalBridge(name="temporal_block", config=self.cfg),
                     "ln2": RMSNormalizationBridge(name="channel_pre_norm", config=self.cfg),
                     "mlp": self._gated_mlp(name="mlp_block"),
                 },

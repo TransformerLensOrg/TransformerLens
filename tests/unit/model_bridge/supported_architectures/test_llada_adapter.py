@@ -323,3 +323,22 @@ def test_existing_causal_attention_default_remains_triangular() -> None:
     pattern = cache["blocks.0.attn.hook_pattern"]
     assert pattern.shape == (1, 4, 5, 5)
     assert torch.count_nonzero(torch.triu(pattern, diagonal=1)) == 0
+
+
+def test_prepare_loading_patches_the_remote_class_for_transformers_5(
+    adapter: LLaDAArchitectureAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The remote class skips post_init() and declares tie_weights(self); both broke loading."""
+    from transformer_lens.model_bridge.supported_architectures import llada
+
+    class RemoteLLaDA:
+        def tie_weights(self) -> None:
+            self.tied = True
+
+    monkeypatch.setattr(llada, "force_import_remote_class", lambda *a, **k: RemoteLLaDA)
+    adapter.prepare_loading("some/llada", {})
+
+    model = RemoteLLaDA()
+    assert getattr(model, "all_tied_weights_keys") == {}
+    getattr(model, "tie_weights")(missing_keys=set(), recompute_mapping=False)
+    assert getattr(model, "tied") is True

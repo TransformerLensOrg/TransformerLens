@@ -1,5 +1,6 @@
 """Hook registration and behavior benchmarks for TransformerBridge."""
 
+import re
 from typing import Dict, Iterable, Optional
 
 import torch
@@ -15,6 +16,27 @@ from transformer_lens.benchmarks.utils import (
 )
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge import TransformerBridge
+
+_PREFERRED_ABLATION_TARGETS = (
+    "blocks.0.attn.hook_v",
+    "encoder_blocks.0.attn.hook_v",
+    "decoder_blocks.0.attn.hook_v",
+)
+_HOOK_V_TARGET_RE = re.compile(r"^\w+\.\d+\.attn\.hook_v$")
+_HOOK_Z_TARGET_RE = re.compile(r"^\w+\.\d+\.attn\.hook_z$")
+
+
+def select_ablation_target(hook_names: Iterable[str]) -> Optional[str]:
+    """Pick the per-head attention hook that hook_functionality ablates, or None."""
+    names = list(hook_names)
+    for name in _PREFERRED_ABLATION_TARGETS:
+        if name in names:
+            return name
+    for pattern in (_HOOK_V_TARGET_RE, _HOOK_Z_TARGET_RE):
+        match = next((name for name in names if pattern.match(name)), None)
+        if match is not None:
+            return match
+    return None
 
 
 def benchmark_hook_registry(
@@ -661,29 +683,35 @@ def benchmark_hook_functionality(
                 activation[:, :, start:end] = 0
             return activation
 
-        # Test bridge
-        # Encoder-decoder bridges name their stacks; a bare blocks.* hook would
-        # silently no-op and make the ablation vacuous.
-        ablation_target = next(
-            (
-                name
-                for name in (
-                    "blocks.0.attn.hook_v",
-                    "encoder_blocks.0.attn.hook_v",
-                    "decoder_blocks.0.attn.hook_v",
+        # Take the first attention hook_v on any stack and layer: hybrids start
+        # with non-attention layers (LFM2's conv), and HRM names its stacks
+        # H_blocks/L_blocks. Fused-KV attention (JetMoE) has only per-head hook_z.
+        ablation_target = select_ablation_target(bridge.hook_dict)
+        if ablation_target is None:
+            return BenchmarkResult(
+                name="hook_functionality",
+                severity=BenchmarkSeverity.SKIPPED,
+                message="Skipped: no per-head attention hook (attn.hook_v or attn.hook_z)",
+            )
+        if getattr(bridge.adapter, "supports_causal_loss", True):
+            bridge_original = bridge_self_target_loss(bridge, test_text)
+            bridge_ablated = bridge.run_with_hooks(
+                test_text,
+                return_type="loss",
+                labels=bridge.to_tokens(test_text),
+                fwd_hooks=[(ablation_target, ablation_hook)],
+            )
+            bridge_effect = bridge_ablated - bridge_original
+        else:
+            # Masked-diffusion LMs have no shifted-token loss; read the ablation off the logits.
+            with torch.no_grad():
+                original_logits = bridge(test_text, return_type="logits")
+                ablated_logits = bridge.run_with_hooks(
+                    test_text,
+                    return_type="logits",
+                    fwd_hooks=[(ablation_target, ablation_hook)],
                 )
-                if name in bridge.hook_dict
-            ),
-            "blocks.0.attn.hook_v",
-        )
-        bridge_original = bridge_self_target_loss(bridge, test_text)
-        bridge_ablated = bridge.run_with_hooks(
-            test_text,
-            return_type="loss",
-            labels=bridge.to_tokens(test_text),
-            fwd_hooks=[(ablation_target, ablation_hook)],
-        )
-        bridge_effect = bridge_ablated - bridge_original
+            bridge_effect = (ablated_logits - original_logits).abs().max()
 
         if reference_effect is None:
             # No reference - just verify ablation had an effect
@@ -700,7 +728,7 @@ def benchmark_hook_functionality(
                 name="hook_functionality",
                 severity=BenchmarkSeverity.INFO,
                 message=f"Ablation hook functional with effect: {effect_magnitude:.6f}",
-                details={"effect": effect_magnitude},
+                details={"effect": effect_magnitude, "target": ablation_target},
             )
 
         return compare_scalars(

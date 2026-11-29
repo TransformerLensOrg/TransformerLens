@@ -220,3 +220,33 @@ def test_layernorm_with_none_bias_matches_torch():
     out = bridge(x)
     assert torch.isfinite(out).all()
     torch.testing.assert_close(out, layer(x), rtol=1e-5, atol=1e-5)
+
+
+class _ParameterlessRMSNorm(nn.Module):
+    """HRM-Text / NanoChat style: no learnable gain at all."""
+
+    eps = 1e-6
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+
+
+def test_parameterless_rmsnorm_survives_a_backward_hook():
+    # A backward hook moves the norm onto the from-scratch path, which multiplied by
+    # a weight the wrapped norm does not have and raised AttributeError.
+    layer = _ParameterlessRMSNorm()
+    bridge = _make_bridge(layer, _Cfg(uses_rms_norm=True, eps=1e-6), uses_rms_norm=True)
+    grads = []
+    bridge.hook_normalized.add_hook(lambda grad, hook: grads.append(grad), dir="bwd")
+    x = torch.randn(2, 4, 16, requires_grad=True)
+    out = bridge(x)
+    torch.testing.assert_close(out, layer(x), rtol=1e-5, atol=1e-6)
+    out.sum().backward()
+    assert len(grads) == 1 and torch.isfinite(grads[0]).all()
+
+
+def test_affine_free_layernorm_matches_torch_on_the_python_path():
+    layer = nn.LayerNorm(16, eps=1e-5, elementwise_affine=False).eval()
+    bridge = _make_bridge(layer, _Cfg(uses_rms_norm=False))
+    x = torch.randn(2, 4, 16)
+    torch.testing.assert_close(bridge(x), layer(x), rtol=1e-5, atol=1e-5)

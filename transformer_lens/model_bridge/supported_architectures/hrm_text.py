@@ -65,7 +65,7 @@ class HrmTextArchitectureAdapter(ArchitectureAdapter):
 
     supports_fold_ln = False
     supports_center_writing_weights = False
-    applicable_phases = [1, 2, 3]
+    applicable_phases = [1, 2, 3, 4]
 
     def __init__(self, cfg: Any) -> None:
         """Initialize the HRM-Text architecture adapter."""

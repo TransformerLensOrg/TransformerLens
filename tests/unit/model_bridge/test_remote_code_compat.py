@@ -15,6 +15,7 @@ import torch
 import torch.nn as nn
 
 from transformer_lens.model_bridge.supported_architectures._remote_code_compat import (
+    accept_tie_weights_kwargs,
     backfill_is_torch_fx_available,
     compute_default_rope_inv_freq,
     create_dynamic_cache_when_missing,
@@ -317,6 +318,44 @@ class TestDisableTiedWeightsLookup:
 
         disable_tied_weights_lookup(Model)
         assert Model.all_tied_weights_keys == {}  # type: ignore[attr-defined]
+
+
+class TestAcceptTieWeightsKwargs:
+    def _remote_class(self) -> type:
+        class Remote:
+            tied = 0
+
+            def tie_weights(self) -> None:
+                self.tied += 1
+
+        return Remote
+
+    def test_v5_keywords_reach_a_zero_argument_override(self) -> None:
+        cls = self._remote_class()
+        with pytest.raises(TypeError):
+            getattr(cls(), "tie_weights")(missing_keys=set(), recompute_mapping=False)
+
+        accept_tie_weights_kwargs(cls)
+        model = cls()
+        model.tie_weights(missing_keys=set(), recompute_mapping=False)
+        model.tie_weights()
+        assert model.tied == 2
+
+    def test_patch_is_idempotent(self) -> None:
+        cls = self._remote_class()
+        accept_tie_weights_kwargs(cls)
+        patched = cls.tie_weights
+        accept_tie_weights_kwargs(cls)
+        assert cls.tie_weights is patched
+
+    def test_override_that_already_takes_kwargs_is_left_alone(self) -> None:
+        class Remote:
+            def tie_weights(self, **kwargs: Any) -> None:
+                self.seen = kwargs
+
+        original = Remote.tie_weights
+        accept_tie_weights_kwargs(Remote)
+        assert Remote.tie_weights is original
 
 
 class TestIterRemoteModelingModules:
