@@ -68,6 +68,10 @@ can change tokenization. A complete component decomposition accounts for the
 residual contribution, so the unembedding bias `b_U` is excluded. Removing a component
 can change downstream computation, so its DLA score is not its ablation effect.
 
+If the model applies an output-logit soft cap (for example, Gemma 2), DLA measures
+contributions before that nonlinear transform. Compare their sum with the pre-soft-cap
+logit or logit difference, not with the final logits returned by the model.
+
 API: {func}`~transformer_lens.tools.analysis.direct_logit_attribution.direct_logit_attribution`.
 
 ### Activation Patching: per-example cells, then intervals
