@@ -186,6 +186,19 @@ class TestFactoredMatrixProperties:
         assert refreshed[1] is not first[1]
         assert m.svd()[1] is refreshed[1]
 
+    def test_svd_with_inference_mode_factors(self):
+        # Inference tensors have no version counter, so in-place edits can't be tracked;
+        # svd() must still work, inside the block and after it.
+        with torch.inference_mode():
+            a, b = randn(4, 3), randn(3, 5)
+            m = FactoredMatrix(a, b)
+            U, S, V = m.svd()
+            assert torch.allclose(S, torch.linalg.svdvals(a @ b)[:3], atol=1e-5)
+            assert torch.allclose(U @ torch.diag(S) @ V.T, a @ b, atol=1e-5)
+            assert m.svd()[1] is S
+            assert torch.allclose(m.norm(), torch.linalg.norm(a @ b), atol=1e-5)
+        assert m.S is S
+
     def test_svd_does_not_prevent_gc(self):
         """svd's cache must not hold a strong reference that prevents the instance from being GC'd"""
         import gc
