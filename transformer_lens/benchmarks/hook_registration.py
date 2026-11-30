@@ -1,7 +1,7 @@
 """Hook registration and behavior benchmarks for TransformerBridge."""
 
 import re
-from typing import Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, Optional, Union
 
 import torch
 
@@ -130,24 +130,28 @@ def benchmark_hook_registry(
 
 def benchmark_forward_hooks(
     bridge: TransformerBridge,
-    test_text: str,
+    test_text: Union[str, torch.Tensor],
     reference_activations: Optional[Dict[str, torch.Tensor]] = None,
     tolerance: float = 0.5,
     prepend_bos: Optional[bool] = None,
+    forward_kwargs: Optional[Dict[str, Any]] = None,
 ) -> BenchmarkResult:
     """Benchmark all forward hooks for activation matching.
 
     Args:
         bridge: TransformerBridge model to test
-        test_text: Input text for testing (must match the snapshot's prompt)
+        test_text: Input text for testing (must match the snapshot's prompt), or a
+            model-ready tensor (token ids, pixels, audio) for models that take no text
         reference_activations: Optional reference activations keyed by hook name
             (e.g. a golden fixture snapshot). Fire-only self-check if None.
         tolerance: Tolerance for activation matching (fraction of mismatches allowed)
         prepend_bos: Whether to prepend BOS token. If None, uses model default.
+        forward_kwargs: Extra forward arguments (decoder input, pixel values)
 
     Returns:
         BenchmarkResult with hook activation comparison details
     """
+    forward_kwargs = dict(forward_kwargs or {})
     try:
         bridge_activations: Dict[str, torch.Tensor] = {}
 
@@ -171,9 +175,9 @@ def benchmark_forward_hooks(
         # Run bridge forward pass
         with torch.no_grad():
             if prepend_bos is not None:
-                _ = bridge(test_text, prepend_bos=prepend_bos)
+                _ = bridge(test_text, prepend_bos=prepend_bos, **forward_kwargs)
             else:
-                _ = bridge(test_text)
+                _ = bridge(test_text, **forward_kwargs)
 
         # Clean up bridge hooks
         for _, hook_point in bridge_hook_points:
@@ -313,8 +317,9 @@ _GATED_HOOK_CONFIGS: list[tuple[str, tuple[str, ...]]] = [
 
 def benchmark_gated_hooks_fire(
     bridge: TransformerBridge,
-    test_text: str = "The quick brown fox",
+    test_text: Union[str, torch.Tensor] = "The quick brown fox",
     prepend_bos: Optional[bool] = None,
+    forward_kwargs: Optional[Dict[str, Any]] = None,
 ) -> BenchmarkResult:
     """Verify each cfg-gated attention hook fires when its flag is enabled.
 
@@ -329,6 +334,7 @@ def benchmark_gated_hooks_fire(
     adapters raise `NotImplementedError` from the setter — recorded as skipped
     rather than failed, since the applicability gate is intentional.
     """
+    forward_kwargs = dict(forward_kwargs or {})
     try:
         if not hasattr(bridge, "blocks") or not len(bridge.blocks):
             return BenchmarkResult(
@@ -383,9 +389,9 @@ def benchmark_gated_hooks_fire(
 
                 with torch.no_grad():
                     if prepend_bos is not None:
-                        _ = bridge(test_text, prepend_bos=prepend_bos)
+                        _ = bridge(test_text, prepend_bos=prepend_bos, **forward_kwargs)
                     else:
-                        _ = bridge(test_text)
+                        _ = bridge(test_text, **forward_kwargs)
 
                 for hp in bridge_hook_points:
                     hp.remove_hooks()
@@ -460,22 +466,26 @@ def benchmark_gated_hooks_fire(
 
 def benchmark_critical_forward_hooks(
     bridge: TransformerBridge,
-    test_text: str,
+    test_text: Union[str, torch.Tensor],
     reference_activations: Optional[Dict[str, torch.Tensor]] = None,
     tolerance: float = 2e-2,
+    forward_kwargs: Optional[Dict[str, Any]] = None,
 ) -> BenchmarkResult:
     """Benchmark critical forward hooks commonly used in interpretability research.
 
     Args:
         bridge: TransformerBridge model to test
-        test_text: Input text for testing (must match the snapshot's prompt)
+        test_text: Input text for testing (must match the snapshot's prompt), or a
+            model-ready tensor for models that take no text
         reference_activations: Optional reference activations keyed by hook name
             (e.g. a golden fixture snapshot). Capture-only self-check if None.
         tolerance: Tolerance for activation comparison
+        forward_kwargs: Extra forward arguments (decoder input, pixel values)
 
     Returns:
         BenchmarkResult with critical hook comparison details
     """
+    forward_kwargs = dict(forward_kwargs or {})
     # Scale tolerance for deep models — numerical precision differences
     # accumulate through layers, especially for ln_final.hook_normalized
     # which passes through the entire model. Cap at 3x base to avoid
@@ -515,7 +525,7 @@ def benchmark_critical_forward_hooks(
 
         # Run bridge forward pass
         with torch.no_grad():
-            _ = bridge(test_text)
+            _ = bridge(test_text, **forward_kwargs)
 
         # Clean up hooks
         for hook_point in bridge_hook_points:
@@ -638,22 +648,26 @@ def benchmark_critical_forward_hooks(
 
 def benchmark_hook_functionality(
     bridge: TransformerBridge,
-    test_text: str,
+    test_text: Union[str, torch.Tensor],
     reference_effect: Optional[float] = None,
     atol: float = 2e-3,
+    forward_kwargs: Optional[Dict[str, Any]] = None,
 ) -> BenchmarkResult:
     """Benchmark hook system functionality through ablation effects.
 
     Args:
         bridge: TransformerBridge model to test
-        test_text: Input text for testing (must match the reference's prompt)
+        test_text: Input text for testing (must match the reference's prompt), or a
+            model-ready tensor for models that take no text
         reference_effect: Optional reference ablation loss-delta (e.g. from a
             golden fixture). Effect-only self-check if None.
         atol: Absolute tolerance for effect comparison
+        forward_kwargs: Extra forward arguments (decoder input, pixel values)
 
     Returns:
         BenchmarkResult with hook functionality comparison details
     """
+    forward_kwargs = dict(forward_kwargs or {})
     try:
         # For GQA models, V/K tensors have fewer heads than Q
         # Use head 0 which always exists, or last head if we want to test a later one
@@ -693,7 +707,7 @@ def benchmark_hook_functionality(
                 severity=BenchmarkSeverity.SKIPPED,
                 message="Skipped: no per-head attention hook (attn.hook_v or attn.hook_z)",
             )
-        if getattr(bridge.adapter, "supports_causal_loss", True):
+        if isinstance(test_text, str) and getattr(bridge.adapter, "supports_causal_loss", True):
             bridge_original = bridge_self_target_loss(bridge, test_text)
             bridge_ablated = bridge.run_with_hooks(
                 test_text,
@@ -703,13 +717,15 @@ def benchmark_hook_functionality(
             )
             bridge_effect = bridge_ablated - bridge_original
         else:
-            # Masked-diffusion LMs have no shifted-token loss; read the ablation off the logits.
+            # Masked-diffusion LMs have no shifted-token loss, and pixels or audio have no
+            # token labels; read the ablation off the logits.
             with torch.no_grad():
-                original_logits = bridge(test_text, return_type="logits")
+                original_logits = bridge(test_text, return_type="logits", **forward_kwargs)
                 ablated_logits = bridge.run_with_hooks(
                     test_text,
                     return_type="logits",
                     fwd_hooks=[(ablation_target, ablation_hook)],
+                    **forward_kwargs,
                 )
             bridge_effect = (ablated_logits - original_logits).abs().max()
 

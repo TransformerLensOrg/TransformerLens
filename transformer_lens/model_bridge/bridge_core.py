@@ -1949,6 +1949,9 @@ class BridgeCore:
         )
         if return_cache_object:
             activation_cache = ActivationCache(cache, self, has_batch_dim=True)
+            fed = filtered_kwargs.get("input_ids", processed_args[0] if processed_args else None)
+            if isinstance(fed, torch.Tensor) and not fed.is_floating_point():
+                activation_cache.input_ids = fed
             if remove_batch_dim:
                 activation_cache.remove_batch_dim(batch_size=batch_size)
             return (output, activation_cache)
