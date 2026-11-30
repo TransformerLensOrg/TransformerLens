@@ -77,10 +77,10 @@ class GraniteArchitectureAdapter(ArchitectureAdapter):
     def _build_moe_bridge(self) -> MoEBridge:
         """Sparse MoE block with a hookable router.
 
-        Before transformers 5.22, GraniteMoe-family routers return
+        Before transformers 5.21, GraniteMoe-family routers return
         (top_k_index, top_k_weights, router_logits) — index 0 is an int64
         index tensor, so the default positions would hook the wrong element.
-        From 5.22 they return (router_logits, top_k_weights, top_k_index),
+        From 5.21 they return (router_logits, top_k_weights, top_k_index),
         the default.
         """
         if hf_routers_return_logits_weights_indices():

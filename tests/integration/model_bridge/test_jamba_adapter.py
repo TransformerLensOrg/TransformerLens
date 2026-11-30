@@ -214,7 +214,7 @@ class TestJambaMoEDenseMix:
         assert isinstance(moe, JambaSparseMoeBlock)
 
     def test_router_hook_out_is_the_logits(self, cache) -> None:
-        # transformers >= 5.22 routes through a JambaTopKRouter that returns
+        # transformers >= 5.21 routes through a JambaTopKRouter that returns
         # (router_logits, top_k_weights, top_k_index); hook_out stays the logits.
         for i in ATTN_LAYERS:  # the MoE layers of this config
             logits = cache[f"blocks.{i}.mlp.router.hook_out"]
@@ -222,7 +222,7 @@ class TestJambaMoEDenseMix:
 
     def test_router_routing_hooks_on_topk_routers(self, cache) -> None:
         if not hf_routers_return_logits_weights_indices():
-            # transformers < 5.22: the router is an nn.Linear with no top-k to hook.
+            # transformers < 5.21: the router is an nn.Linear with no top-k to hook.
             for i in ATTN_LAYERS:
                 assert f"blocks.{i}.mlp.router.hook_expert_indices" not in cache
             return

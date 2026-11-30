@@ -198,8 +198,8 @@ class JambaArchitectureAdapter(ArchitectureAdapter):
     def _build_router_bridge(self) -> LinearBridge:
         """The sparse layers' router.
 
-        Up to transformers 5.21 it is an ``nn.Linear`` that returns the logits.
-        From 5.22 it is a ``JambaTopKRouter`` returning
+        Up to transformers 5.20 it is an ``nn.Linear`` that returns the logits.
+        From 5.21 it is a ``JambaTopKRouter`` returning
         ``(router_logits, top_k_weights, top_k_index)``, which MoERouterBridge
         unpacks (a plain LinearBridge would hand the tuple to its hook).
         """

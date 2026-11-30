@@ -234,7 +234,7 @@ def test_moe_router_is_hookable(adapter: GraniteMoeArchitectureAdapter) -> None:
     assert isinstance(router, MoERouterBridge)
     assert router.name == "router"
     if hf_routers_return_logits_weights_indices():
-        # transformers >= 5.22: (router_logits, top_k_weights, top_k_index).
+        # transformers >= 5.21: (router_logits, top_k_weights, top_k_index).
         assert (router.logits_index, router.weights_index, router.indices_index) == (0, 1, 2)
     else:
         # (top_k_index, top_k_weights, router_logits) — index 0 is int64 indices.
