@@ -27,7 +27,12 @@ def lm_cross_entropy_loss(
         tokens (torch.Tensor[int64]): Input tokens. Shape [batch, pos]
         attention_mask (torch.Tensor[int64 or bool], optional): Attention mask. Shape [batch, pos].
             Used to mask out padding tokens. Defaults to None.
-        per_token (bool, optional): Whether to return the log probs predicted for the correct token, or the loss (ie mean of the predicted log probs). Note that the returned array has shape [batch, seq-1] as we cannot predict the first token (alternately, we ignore the final logit). Defaults to False.
+        per_token (bool, optional): If True, return one loss per next-token prediction with
+            shape ``[batch, seq - 1]``. By default, return the mean over valid predictions.
+
+    Returns:
+        The per-token losses or their mean. The sum used for the mean is computed in at
+        least float32 to avoid float16 overflow. The result has the same dtype as the per-token losses.
     """
     log_probs = F.log_softmax(logits, dim=-1)
     # Use torch.gather to find the log probs of the correct tokens
