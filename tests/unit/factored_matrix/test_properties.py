@@ -122,6 +122,37 @@ class TestFactoredMatrixProperties:
         assert first_S is second_S
         assert first_V is second_V
 
+    def test_svd_invalidates_after_inplace_factor_mutation(self):
+        """In-place mutations to original or broadcast factors must invalidate cached SVD."""
+        a = torch.eye(2)
+        b = torch.eye(2)
+        m = FactoredMatrix(a, b)
+        assert torch.allclose(m.S, torch.tensor([1.0, 1.0]))
+
+        a.mul_(3)
+        assert torch.allclose(m.S, torch.linalg.svdvals(m.AB), atol=1e-5)
+        assert torch.allclose(m.S, torch.tensor([3.0, 3.0]), atol=1e-5)
+        assert torch.allclose(m.norm(), m.AB.norm(), atol=1e-5)
+
+        b.mul_(2)
+        assert torch.allclose(m.S, torch.linalg.svdvals(m.AB), atol=1e-5)
+        assert torch.allclose(m.U @ torch.diag_embed(m.S) @ m.V.T, m.AB, atol=1e-5)
+
+        # Broadcast factors share storage version with the caller's input tensor.
+        lead_a = torch.eye(2)
+        lead_b = torch.eye(2).unsqueeze(0).expand(2, 2, 2).clone()
+        broadcast_m = FactoredMatrix(lead_a, lead_b)
+        _ = broadcast_m.S
+        lead_a.mul_(4)
+        assert torch.allclose(broadcast_m.S, torch.linalg.svdvals(broadcast_m.AB), atol=1e-5)
+
+    def test_svd_invalidates_after_factor_reassignment(self):
+        """Rebinding m.A or m.B to a different tensor must invalidate cached SVD."""
+        m = FactoredMatrix(torch.eye(2), torch.eye(2))
+        _ = m.S
+        m.A = torch.eye(2) * 5.0
+        assert torch.allclose(m.S, torch.tensor([5.0, 5.0]), atol=1e-5)
+
     def test_svd_does_not_prevent_gc(self):
         """svd's cache must not hold a strong reference that prevents the instance from being GC'd"""
         import gc

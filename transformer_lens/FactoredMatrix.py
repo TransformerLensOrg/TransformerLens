@@ -6,8 +6,17 @@ eigenvalues, norm and SVD.
 
 from __future__ import annotations
 
-from functools import cached_property
-from typing import Any, List, Protocol, Tuple, Union, cast, overload, runtime_checkable
+from typing import (
+    Any,
+    List,
+    Optional,
+    Protocol,
+    Tuple,
+    Union,
+    cast,
+    overload,
+    runtime_checkable,
+)
 
 import numpy as np
 import torch
@@ -102,6 +111,15 @@ class FactoredMatrix:
             raise RuntimeError(
                 f"Shape mismatch: Cannot broadcast tensors. A has shape {self.A.shape}, B has shape {self.B.shape}, expected broadcast shape {self.shape}. {str(e)}"
             ) from e
+        self._svd_cache: Optional[
+            Tuple[
+                Float[torch.Tensor, "*leading_dims ldim mdim"],
+                Float[torch.Tensor, "*leading_dims mdim"],
+                Float[torch.Tensor, "*leading_dims rdim mdim"],
+            ]
+        ] = None
+        self._svd_cache_factors: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self._svd_cache_versions: Optional[Tuple[Optional[int], Optional[int]]] = None
 
     @overload
     def __matmul__(
@@ -223,25 +241,6 @@ class FactoredMatrix:
     def T(self) -> FactoredMatrix:
         return FactoredMatrix(self.B.transpose(-2, -1), self.A.transpose(-2, -1))
 
-    @cached_property
-    def _svd_cached(
-        self,
-    ) -> Tuple[
-        Float[torch.Tensor, "*leading_dims ldim mdim"],
-        Float[torch.Tensor, "*leading_dims mdim"],
-        Float[torch.Tensor, "*leading_dims rdim mdim"],
-    ]:
-        # Cache on the instance (frees with it) rather than class-level — fixes the lru_cache leak.
-        A, B = upcast_for_linalg(self.A), upcast_for_linalg(self.B)
-        Ua, Sa, Vha = torch.linalg.svd(A, full_matrices=False)
-        Ub, Sb, Vhb = torch.linalg.svd(B, full_matrices=False)
-        Va = tensor_utils.transpose(Vha)
-        Vb = tensor_utils.transpose(Vhb)
-        middle = Sa[..., :, None] * tensor_utils.transpose(Va) @ Ub * Sb[..., None, :]
-        Um, Sm, Vhm = torch.linalg.svd(middle, full_matrices=False)
-        Vm = tensor_utils.transpose(Vhm)
-        return Ua @ Um, Sm, Vb @ Vm
-
     def svd(
         self,
     ) -> Tuple[
@@ -250,7 +249,31 @@ class FactoredMatrix:
         Float[torch.Tensor, "*leading_dims rdim mdim"],
     ]:
         """Singular Value Decomposition: returns ``(U, S, V)`` such that ``U @ S.diag() @ V.transpose(-2, -1) == M``."""
-        return self._svd_cached
+        # Invalidate when a factor is mutated in place (_version) or rebound cleanly.
+        versions: Tuple[Optional[int], Optional[int]] = (
+            getattr(self.A, "_version", None),
+            getattr(self.B, "_version", None),
+        )
+        if (
+            self._svd_cache is None
+            or self._svd_cache_factors is None
+            or self._svd_cache_factors[0] is not self.A
+            or self._svd_cache_factors[1] is not self.B
+            or self._svd_cache_versions != versions
+        ):
+            A, B = upcast_for_linalg(self.A), upcast_for_linalg(self.B)
+            Ua, Sa, Vha = torch.linalg.svd(A, full_matrices=False)
+            Ub, Sb, Vhb = torch.linalg.svd(B, full_matrices=False)
+            Va = tensor_utils.transpose(Vha)
+            Vb = tensor_utils.transpose(Vhb)
+            middle = Sa[..., :, None] * tensor_utils.transpose(Va) @ Ub * Sb[..., None, :]
+            Um, Sm, Vhm = torch.linalg.svd(middle, full_matrices=False)
+            Vm = tensor_utils.transpose(Vhm)
+            # Store on the instance (frees with it) rather than class-level — avoids leaks.
+            self._svd_cache = (Ua @ Um, Sm, Vb @ Vm)
+            self._svd_cache_factors = (self.A, self.B)
+            self._svd_cache_versions = versions
+        return self._svd_cache
 
     @property
     def U(self) -> Float[torch.Tensor, "*leading_dims ldim mdim"]:
