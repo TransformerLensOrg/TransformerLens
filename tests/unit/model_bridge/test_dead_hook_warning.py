@@ -111,6 +111,41 @@ def test_a_stopped_run_warns_only_for_hooks_before_the_stop(bridge: Any) -> None
     assert DEAD in message and "blocks.2" not in message
 
 
+@pytest.mark.parametrize("start, stop", [(0, None), (1, None), (1, 2)])
+def test_residual_reentry_does_not_report_embedding_hooks(
+    bridge: Any, start: int, stop: int | None
+) -> None:
+    dead = "blocks.1.hook_off_path"
+    bridge.blocks[1].hook_off_path = HookPoint()
+    bridge.clear_hook_registry()
+    bridge._initialize_hook_registry()
+    with torch.no_grad():
+        _, cache = bridge.run_with_cache(TOKENS)
+        with pytest.warns(UserWarning, match="never fired") as records:
+            with bridge.hooks(fwd_hooks=[("embed.hook_out", _keep), (dead, _keep)]):
+                bridge(cache[f"blocks.{start}.hook_in"], start_at_layer=start, stop_at_layer=stop)
+
+    (message,) = _dead_hook_warnings(records)
+    assert "1 forward hook" in message and dead in message
+    assert "embed.hook_out" not in message
+
+
+def test_residual_reentry_does_not_hide_embedding_hooks_in_a_mixed_context(bridge: Any) -> None:
+    dead_embed = "embed.hook_off_path"
+    bridge.embed.hook_off_path = HookPoint()
+    bridge.clear_hook_registry()
+    bridge._initialize_hook_registry()
+    with torch.no_grad():
+        _, cache = bridge.run_with_cache(TOKENS)
+        with pytest.warns(UserWarning, match="never fired") as records:
+            with bridge.hooks(fwd_hooks=[(dead_embed, _keep)]):
+                bridge(TOKENS)
+                bridge(cache["blocks.0.hook_in"], start_at_layer=0)
+
+    (message,) = _dead_hook_warnings(records)
+    assert dead_embed in message
+
+
 def test_a_filter_is_dead_only_when_none_of_its_matches_fired(bridge: Any) -> None:
     with pytest.warns(UserWarning, match="never fired") as records:
         bridge.run_with_hooks(
