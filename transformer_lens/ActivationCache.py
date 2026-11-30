@@ -39,6 +39,9 @@ from transformer_lens.utilities import Slice, SliceInput, warn_if_mps
 if TYPE_CHECKING:
     from transformer_lens.model_protocol import TransformerLensModelWithWeights
 
+# HF configs name the token a tower's features replace `<modality>_token_id` or `_token_index`.
+_PLACEHOLDER_MODALITIES = ("image", "video", "audio")
+
 
 def _normalize_projection_to_2d(
     project: Optional[torch.Tensor],
@@ -162,6 +165,9 @@ class ActivationCache:
         self.has_batch_dim = has_batch_dim
         self.has_embed = "hook_embed" in self.cache_dict
         self.has_pos_embed = "hook_pos_embed" in self.cache_dict
+        # The prompt's own token ids, set by run_with_cache. Gemma swaps image and audio
+        # placeholders for padding before embedding, so `embed.hook_in` no longer shows them.
+        self.input_ids: Optional[torch.Tensor] = None
 
         # Note: model reference prevents garbage collection. Set cache.model = None if unneeded.
 
@@ -383,7 +389,13 @@ class ActivationCache:
             )
             for name, param in self.cache_dict.items()
         }
-        return ActivationCache(new_cache_dict, self.model, has_batch_dim=still_has_batch_dim)
+        sliced = ActivationCache(new_cache_dict, self.model, has_batch_dim=still_has_batch_dim)
+        if self.input_ids is not None:
+            batched = self.input_ids.ndim > 0 and self.input_ids.size(0) == batch_size
+            sliced.input_ids = (
+                batch_slice.apply(self.input_ids, dim=0) if batched else self.input_ids
+            )
+        return sliced
 
     def _mlp_input_includes_attn(self, layer: int) -> bool:
         """Whether the target block's MLP reads the current attention contribution."""
@@ -538,6 +550,88 @@ class ActivationCache:
             return int(self.model.cfg.n_layers)
         return layer
 
+    def _placeholder_masks(self) -> Dict[str, torch.Tensor]:
+        """Positions of the prompt's image, video and audio placeholder tokens, by modality.
+
+        A multimodal model overwrites the embedding at these positions with tower features
+        (and DeepStack models add more there between early blocks), so the token embedding
+        is not what enters the stream.
+        """
+        tokens = (
+            self.input_ids if self.input_ids is not None else self.cache_dict.get("embed.hook_in")
+        )
+        config = getattr(getattr(self.model, "original_model", None), "config", None)
+        if not isinstance(tokens, torch.Tensor) or tokens.is_floating_point() or config is None:
+            return {}
+        if not self.has_batch_dim and tokens.ndim == 2 and tokens.shape[0] == 1:
+            tokens = tokens[0]
+        masks: Dict[str, torch.Tensor] = {}
+        for modality in _PLACEHOLDER_MODALITIES:
+            for suffix in ("token_id", "token_index"):
+                token_id = getattr(config, f"{modality}_{suffix}", None)
+                if isinstance(token_id, bool) or not isinstance(token_id, int):
+                    continue
+                mask = tokens == token_id
+                if mask.any():
+                    masks[modality] = mask | masks.get(modality, torch.zeros_like(mask))
+        return masks
+
+    def _input_feature_terms(self) -> List[Tuple[str, torch.Tensor]]:
+        """``embed`` and one row per modality whose features replaced it, e.g. ``image_embed``.
+
+        The feature rows hold the stream entering block 0 at the replaced positions and
+        zeros elsewhere; ``embed`` is zeroed there, so the rows still sum to the stream.
+        Without placeholder tokens this is ``hook_embed`` alone.
+        """
+        embed = self["hook_embed"]
+        masks = self._placeholder_masks()
+        entered = self.cache_dict.get("blocks.0.hook_resid_pre")
+        if not masks or entered is None or entered.shape != embed.shape:
+            return [("embed", embed)]
+        if any(mask.shape != embed.shape[:-1] for mask in masks.values()):
+            return [("embed", embed)]
+        masks = {modality: mask.to(embed.device) for modality, mask in masks.items()}
+        features = entered
+        if self.has_pos_embed and self["hook_pos_embed"].shape[-2:] == embed.shape[-2:]:
+            features = entered - self["hook_pos_embed"]
+        # A placeholder the model left alone (no image passed) still carries its token embedding.
+        changed = (features != embed).any(dim=-1)
+        rows: List[Tuple[str, torch.Tensor]] = []
+        replaced = torch.zeros_like(changed)
+        for modality, mask in masks.items():
+            here = mask & changed
+            if here.any():
+                rows.append((f"{modality}_embed", features * here[..., None]))
+                replaced = replaced | here
+        return [("embed", embed * ~replaced[..., None])] + rows
+
+    def _between_block_feature_terms(self, layer: int) -> List[Tuple[str, torch.Tensor]]:
+        """Tower features added to the stream between block ``layer - 1`` and ``layer``.
+
+        Qwen3-VL's DeepStack adds extra vision features at the image positions inside the
+        decoder loop, outside any block, so no block output carries them. Read as the
+        stream's step across that gap, at placeholder positions only. Past the last block
+        the gap ends at the final norm: a checkpoint with fewer blocks than DeepStack
+        levels takes its last features there.
+        """
+        if layer <= 0:
+            return []
+        past_the_stack = layer >= int(self.model.cfg.n_layers)
+        entered = self.cache_dict.get(
+            "ln_final.hook_in" if past_the_stack else f"blocks.{layer}.hook_resid_pre"
+        )
+        left = self.cache_dict.get(f"blocks.{layer - 1}.hook_resid_post")
+        if entered is None or left is None or entered.shape != left.shape:
+            return []
+        rows: List[Tuple[str, torch.Tensor]] = []
+        for modality, mask in self._placeholder_masks().items():
+            if mask.shape != entered.shape[:-1]:
+                continue
+            added = (entered - left) * mask.to(entered.device)[..., None]
+            if added.any():
+                rows.append((f"{layer}_{modality}_embed", added))
+        return rows
+
     def _resid_component_plan(
         self,
         layer: int,
@@ -586,16 +680,24 @@ class ActivationCache:
             elif not self._has_attn(l) and self._mixer_role(l) == "mlp":
                 add_mixer(l)
 
+        def add_between_block_features(l: int) -> None:
+            rows = self._between_block_feature_terms(l) if incl_embeds else []
+            if rows:
+                plan.append(([label for label, _ in rows], lambda: [row for _, row in rows]))
+
         if incl_embeds:
             if self.has_embed:
-                plan.append((["embed"], read("hook_embed")))
+                rows = self._input_feature_terms()
+                plan.append(([label for label, _ in rows], lambda: [row for _, row in rows]))
             if self.has_pos_embed:
                 plan.append((["pos_embed"], read("hook_pos_embed")))
         for l in range(layer):
+            add_between_block_features(l)
             if incl_attn:
                 add_attn_slot(l)
             if incl_mlp:
                 add_mlp_slot(l)
+        add_between_block_features(layer)
         if mlp_input and incl_attn and self._mlp_input_includes_attn(layer):
             add_attn_slot(layer)
         return plan
@@ -987,7 +1089,11 @@ class ActivationCache:
                 Defaults to None, do nothing.
             incl_embeds:
                 Whether to include embed & pos_embed, whose hooks expose their
-                contributions to the residual stream.
+                contributions to the residual stream. On a prompt with an image, video or
+                audio clip the tower features that replace the placeholder tokens get their
+                own row (``image_embed``, ``audio_embed``), and ``embed`` is zero there.
+                Features a model adds between blocks (Qwen3-VL's DeepStack) get a row
+                named for the block they enter, e.g. ``1_image_embed``.
             return_labels:
                 Whether to return a list of labels for the residual stream components.
                 Useful for labelling graphs.
@@ -2117,13 +2223,17 @@ class ActivationCache:
                 components.append(mlp_stack)
 
         if self.has_embed:
-            embed = pos_slice.apply(self["hook_embed"], -2)[None]
-            if ln_folded:
-                embed = _ln_then_project(embed)
-            elif project_2d is not None:
-                embed = _project_onto(embed, project_2d)
-            labels.append("embed")
-            components.append(embed)
+            feature_rows = self._input_feature_terms()
+            for between in range(1, layer + 1):
+                feature_rows += self._between_block_feature_terms(between)
+            for label, row in feature_rows:
+                embed = pos_slice.apply(row, -2)[None]
+                if ln_folded:
+                    embed = _ln_then_project(embed)
+                elif project_2d is not None:
+                    embed = _project_onto(embed, project_2d)
+                labels.append(label)
+                components.append(embed)
         if self.has_pos_embed:
             pos_embed = pos_slice.apply(self["pos_embed"], -2)[None]
             if ln_folded:

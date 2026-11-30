@@ -185,6 +185,13 @@ figure.
 - `benchmark_expected_hooks()` - Which hooks the block classes promise are absent or silent; those are gaps
 - `benchmark_reference_comparison()` - Which of a reference adapter's hook and weight names the adapter lacks; those are gaps
 
+Each check runs on the input the model takes (`model_inputs()`): a text prompt, pixels
+shaped from the config for a vision model, audio for an audio model. A model that reads
+text and also has a vision or audio tower is checked twice, on text and on a prompt the
+checkpoint's processor builds with an image or an audio clip, so the tower and the path
+that merges its features run. Parts from the second input are named for it
+(`image: logit_parity`).
+
 `adapter_coverage_runner.py` runs them on one adapter file in a fresh subprocess; see
 [Checking an Adapter's Coverage](#checking-an-adapters-coverage).
 
@@ -273,7 +280,9 @@ The exit code is 0 when there is no blocking finding and 1 otherwise. The JSON r
 | `blocking_findings` | One entry per finding: `check`, `part`, `message` |
 | `n_blocking_parts`, `n_blocking_failed` | How many blocking parts ran and how many failed, counting variant runs |
 | `coverage`, `coverage_basis` | A figure from 0 to 1 and what it is measured against: `reference` (share of a reference adapter's hook and weight names the adapter has) or `ownership` (share of parameter-bearing module path patterns owned by the component for their kind) |
-| `gaps` | One entry per gap: `kind` (`unmapped`, `generic`, `absent_hook`, `silent_hook`, `missing_from_reference`), `where`, `declared`, `reason` |
+| `gaps` | One entry per gap: `kind` (`unmapped`, `generic`, `absent_hook`, `silent_hook`, `missing_from_reference`, `input_not_built`), `where`, `declared`, `reason` |
+| `inputs` | The inputs the checks ran on: `kind` (`text`, `image` or `audio`) and the shape of each tensor fed |
+| `inputs_not_built` | An input the model takes that could not be built (a checkpoint with no processor), with the reason; it is also a gap. With no input at all the run is a blocking finding |
 | `checks` | One entry per check: `name`, `status` (`pass`, `gaps`, `fail` or `skip`), `message`, `details` |
 
 A check that does not apply is a `skip`; one that could not run is a blocking finding,

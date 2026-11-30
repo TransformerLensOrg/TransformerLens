@@ -36,12 +36,18 @@ from torch.nn.modules.conv import _ConvNd
 from transformers import AutoConfig, PreTrainedConfig
 from transformers.pytorch_utils import Conv1D
 
+from transformer_lens.benchmarks.audio import (
+    _prepare_audio_encoder_input,
+    _prepare_audio_text_inputs,
+)
+from transformer_lens.benchmarks.forward_pass import _get_decoder_input_ids
 from transformer_lens.benchmarks.hook_registration import (
     benchmark_critical_forward_hooks,
     benchmark_forward_hooks,
     benchmark_gated_hooks_fire,
     benchmark_hook_functionality,
 )
+from transformer_lens.benchmarks.multimodal import _prepare_test_inputs
 from transformer_lens.benchmarks.utils import (
     BenchmarkResult,
     BenchmarkSeverity,
@@ -98,8 +104,8 @@ from transformer_lens.tools.analysis.logit_lens import _READOUT_TRANSFORM_COMPON
 
 DEFAULT_TEST_TEXT = "The capital of France is Paris, and the capital of Italy is Rome."
 
-# A prompt as text, or as token ids for a bridge that has no tokenizer.
-PromptInput = Union[str, torch.Tensor]
+# A prompt as text, as token ids for a bridge that has no tokenizer, or an input already built.
+PromptInput = Union[str, torch.Tensor, "_Prompt"]
 
 # HF module kind -> bridge components that may wrap a module of that kind directly.
 # Keyed by kind, not HF class name, so an architecture nobody has seen still has a row.
@@ -221,6 +227,39 @@ def _outcome(
     return BenchmarkResult(name=name, severity=severity, message=summary + note, details=merged)
 
 
+def merge_input_runs(name: str, runs: Sequence[Tuple[str, BenchmarkResult]]) -> BenchmarkResult:
+    """One result for a check that ran once per input.
+
+    Parts from every input after the first carry that input's name, so a finding says
+    which input it came from; the first input's parts keep the names a text-only run gives.
+    """
+    ran = [(kind, result) for kind, result in runs if result.severity != BenchmarkSeverity.SKIPPED]
+    if len(runs) == 1 or not ran:
+        return runs[0][1]
+    blocking: List[Dict[str, str]] = []
+    gaps: List[Dict[str, str]] = []
+    merged = {
+        key: value
+        for key, value in (runs[0][1].details or {}).items()
+        if key not in ("blocking", "gaps")
+    }
+    merged["by_input"] = {}
+    for position, (kind, result) in enumerate(runs):
+        details = result.details or {}
+        prefix = f"{kind}: " if position else ""
+        blocking += [
+            {**entry, "part": prefix + entry["part"]} for entry in details.get("blocking", [])
+        ]
+        gaps += [gap for gap in details.get("gaps", []) if gap not in gaps]
+        if position:
+            merged["by_input"][kind] = {
+                "message": result.message,
+                **{k: v for k, v in details.items() if k not in ("blocking", "gaps")},
+            }
+    summary = "; ".join(f"{kind}: {result.message}" for kind, result in ran)
+    return _outcome(name, summary, merged, blocking, gaps)
+
+
 def _not_applicable(
     name: str, reason: str, details: Optional[Dict[str, Any]] = None
 ) -> BenchmarkResult:
@@ -261,27 +300,45 @@ def _within(error: float, scale: float, rtol: float) -> bool:
 
 @dataclass
 class _Prompt:
-    """One text prompt as token ids, with the extra inputs each side's forward needs."""
+    """One model-ready input: its first argument and the extra ones each side's forward needs.
+
+    ``tokens`` is token ids for anything that reads text and pixels or audio otherwise.
+    ``kind`` names what the input carries beyond that: ``text``, ``image`` or ``audio``.
+    """
 
     tokens: torch.Tensor
     in_vocabulary: bool
     bridge_kwargs: Dict[str, Any]
     reference_kwargs: Dict[str, Any]
+    kind: str = "text"
+    # Config attribute -> id of each placeholder token in ``tokens`` that features replace.
+    placeholders: Optional[Dict[str, int]] = None
+
+    def describe(self) -> Dict[str, Any]:
+        """The report's account of this input: its kind and the shape of each tensor fed."""
+        shapes = {"input": list(self.tokens.shape)}
+        shapes.update(
+            {
+                key: list(value.shape)
+                for key, value in self.bridge_kwargs.items()
+                if hasattr(value, "shape")
+            }
+        )
+        return {"kind": self.kind, "shapes": shapes}
 
 
-def _prompt(bridge: TransformerBridge, test_input: PromptInput) -> Optional[_Prompt]:
-    """Token inputs for a text model, or None when the model takes no text."""
-    takes_text = not any(
-        getattr(bridge.cfg, flag, False)
-        for flag in ("is_audio_model", "is_audio_seq2seq", "is_visual_model")
-    )
-    if not takes_text:
-        return None
+_DECODER_INPUT_KEYS = ("decoder_input", "decoder_input_ids")
+_PLACEHOLDER_FIELD = re.compile(r"^(image|video|audio)_token_(id|index)$")
+
+
+def _text_input(
+    bridge: TransformerBridge, test_input: Union[str, torch.Tensor]
+) -> Union[_Prompt, str]:
     config = bridge.original_model.config
     if isinstance(test_input, torch.Tensor):
         tokens = test_input
     elif getattr(bridge, "tokenizer", None) is None:
-        return None
+        return "the bridge has no tokenizer"
     else:
         tokens = bridge.to_tokens(test_input)
     in_vocabulary = True
@@ -296,18 +353,198 @@ def _prompt(bridge: TransformerBridge, test_input: PromptInput) -> Optional[_Pro
     return _Prompt(tokens, in_vocabulary, {}, {})
 
 
-def _refit(prompt: _Prompt, model: nn.Module) -> _Prompt:
-    """The same prompt with its token ids folded into ``model``'s embedding table."""
-    tokens = _fit_vocabulary(prompt.tokens, model)
+def _pixels(config: Any, device: Any, dtype: Any) -> Optional[torch.Tensor]:
+    """A seeded image shaped from the config, so no processor is needed."""
+    size = getattr(config, "image_size", None)
+    height, width = (size, size) if isinstance(size, int) else tuple(size or (0, 0))[:2]
+    if not height or not width:
+        return None
+    channels = int(getattr(config, "num_channels", 3) or 3)
+    with deterministic_rng(0):
+        return torch.randn(1, channels, int(height), int(width), dtype=dtype, device=device)
+
+
+def _image_input(bridge: TransformerBridge) -> Union[_Prompt, str]:
+    pixels = _pixels(bridge.original_model.config, bridge.cfg.device, bridge.cfg.dtype)
+    if pixels is None:
+        return "the config names no image size"
+    return _Prompt(pixels, True, {}, {}, kind="image")
+
+
+def _audio_features(bridge: TransformerBridge) -> torch.Tensor:
+    """Seeded audio in the form the model reads: a spectrogram shaped from the config, or a waveform."""
+    config: Any = bridge.original_model.config
+    bins = getattr(config, "num_mel_bins", None)
+    frames = getattr(config, "max_length", None)
+    positions = getattr(config, "max_source_positions", None)
+    with deterministic_rng(0):
+        if getattr(bridge, "processor", None) is None and isinstance(bins, int):
+            shape: Optional[Tuple[int, ...]] = None
+            if isinstance(frames, int):
+                shape = (1, frames, bins)
+            elif isinstance(positions, int):
+                # Whisper's two convolutions halve the frames into its source positions.
+                shape = (1, bins, 2 * positions)
+            if shape is not None:
+                return torch.randn(*shape, dtype=bridge.cfg.dtype, device=bridge.cfg.device)
+        return _prepare_audio_encoder_input(bridge)
+
+
+def _audio_input(bridge: TransformerBridge) -> Union[_Prompt, str]:
+    features = _audio_features(bridge)
+    if not getattr(bridge.cfg, "is_audio_seq2seq", False):
+        return _Prompt(features, True, {}, {}, kind="audio")
+    decoder_ids = _get_decoder_input_ids(bridge.original_model).to(features.device)
     return _Prompt(
-        tokens,
-        prompt.in_vocabulary,
-        {key: tokens for key in prompt.bridge_kwargs},
-        {key: tokens for key in prompt.reference_kwargs},
+        features,
+        True,
+        {"decoder_input": decoder_ids},
+        {"decoder_input_ids": decoder_ids},
+        kind="audio",
     )
 
 
-_NEEDS_TEXT = "the model takes no text prompt"
+def _with_features(bridge: TransformerBridge, kind: str) -> Union[_Prompt, str]:
+    """A text prompt carrying an image or an audio clip, built by the checkpoint's processor."""
+    if getattr(bridge, "processor", None) is None:
+        return "the checkpoint ships no processor"
+    if kind == "audio":
+        tokens, extra = _prepare_audio_text_inputs(bridge)
+    else:
+        # One tile is enough to run the tower; a processor that splits its image into a
+        # grid of them (Idefics3) otherwise builds a prompt of a thousand tokens.
+        image_processor = getattr(bridge.processor, "image_processor", None)
+        one_tile = (
+            {"do_image_splitting": False}
+            if getattr(image_processor, "do_image_splitting", False)
+            else {}
+        )
+        tokens, extra, _ = _prepare_test_inputs(bridge, one_tile)
+    if tokens is None or extra is None:
+        return f"the processor could not build a prompt with {kind}"
+    config = bridge.original_model.config
+    embeddings = cast(Any, bridge.original_model).get_input_embeddings()
+    size = getattr(embeddings, "num_embeddings", None)
+    if isinstance(size, int) and int(tokens.max()) >= size:
+        return "the processor's token ids fall outside the checkpoint's embedding table"
+    placeholders = {
+        name: value
+        for name, value in vars(config).items()
+        if _PLACEHOLDER_FIELD.match(name)
+        and isinstance(value, int)
+        and not isinstance(value, bool)
+        and bool((tokens == value).any())
+    }
+    bridge_kwargs, reference_kwargs = dict(extra), dict(extra)
+    if getattr(config, "is_encoder_decoder", False):
+        # Florence-2 reads the image prompt in its encoder; both sides need the same decoder start.
+        decoder_ids = _get_decoder_input_ids(bridge.original_model).to(tokens.device)
+        bridge_kwargs.setdefault("decoder_input", decoder_ids)
+        reference_kwargs.setdefault("decoder_input_ids", decoder_ids)
+    return _Prompt(tokens, True, bridge_kwargs, reference_kwargs, kind, placeholders)
+
+
+def model_inputs(
+    bridge: TransformerBridge, test_input: PromptInput = DEFAULT_TEST_TEXT, first_only: bool = False
+) -> Tuple[List[_Prompt], List[Dict[str, str]]]:
+    """Every input this kind of model takes, and those that could not be built, with why.
+
+    A model that reads text gets the text prompt first; one that also has a vision or
+    audio tower gets a second prompt that feeds it. The kind comes from the flags the
+    bridge already sets and the towers the HF config declares. ``first_only`` stops after
+    the first, sparing the processor call behind the others.
+    """
+    if isinstance(test_input, _Prompt):
+        return [test_input], []
+    cfg = bridge.cfg
+    config = bridge.original_model.config
+    wanted: List[Tuple[str, Callable[[], Union[_Prompt, str]]]] = []
+    if getattr(cfg, "is_visual_model", False):
+        wanted.append(("image", lambda: _image_input(bridge)))
+    elif getattr(cfg, "is_audio_model", False) or getattr(cfg, "is_audio_seq2seq", False):
+        wanted.append(("audio", lambda: _audio_input(bridge)))
+    else:
+        wanted.append(("text", lambda: _text_input(bridge, test_input)))
+        if getattr(cfg, "is_multimodal", False) and not first_only:
+            # The towers the model has, not the tokens its processor knows: Gemma 4's
+            # processor carries an audio token on checkpoints built without an audio tower.
+            has_audio = getattr(config, "audio_config", None) is not None
+            has_vision = getattr(config, "vision_config", None) is not None or not has_audio
+            if has_vision:
+                wanted.append(("image", lambda: _with_features(bridge, "image")))
+            if has_audio:
+                wanted.append(("audio", lambda: _with_features(bridge, "audio")))
+    built: List[_Prompt] = []
+    not_built: List[Dict[str, str]] = []
+    for kind, build in wanted:
+        try:
+            outcome = build()
+        except Exception as error:
+            outcome = f"{type(error).__name__}: {str(error)[:200]}"
+        if isinstance(outcome, _Prompt):
+            built.append(outcome)
+        else:
+            not_built.append({"input": kind, "reason": outcome})
+    return built, not_built
+
+
+def _prompt(bridge: TransformerBridge, test_input: PromptInput) -> Optional[_Prompt]:
+    """The input a check runs on: the caller's, or the first this kind of model takes."""
+    built, _ = model_inputs(bridge, test_input, first_only=True)
+    return built[0] if built else None
+
+
+def _refit_tokens(prompt: _Prompt, model: nn.Module) -> torch.Tensor:
+    """Token ids folded into ``model``'s embedding table, placeholders moved to its own ids."""
+    tokens = _fit_vocabulary(prompt.tokens, model)
+    if not prompt.placeholders:
+        return tokens
+    moved = {old: getattr(model.config, name, old) for name, old in prompt.placeholders.items()}
+    embeddings = cast(Any, model).get_input_embeddings()
+    size = int(getattr(embeddings, "num_embeddings", 0) or 0)
+    taken = set(moved.values())
+    spare = next((i for i in range(size) if i not in taken), None)
+    held = torch.zeros_like(tokens, dtype=torch.bool)
+    for old in moved:
+        held |= prompt.tokens == old
+    # A folded id must not land on a placeholder: HF counts those against the features.
+    if spare is not None:
+        for new in taken:
+            tokens = torch.where((tokens == new) & ~held, torch.full_like(tokens, spare), tokens)
+    for old, new in moved.items():
+        tokens = torch.where(prompt.tokens == old, torch.full_like(tokens, new), tokens)
+    return tokens
+
+
+def _refit(prompt: _Prompt, model: nn.Module) -> _Prompt:
+    """The same input rebuilt for ``model``: ids folded into its table, pixels sized from its config."""
+
+    def decoder_side(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            key: _fit_vocabulary(value, model)
+            if key in _DECODER_INPUT_KEYS and isinstance(value, torch.Tensor)
+            else value
+            for key, value in kwargs.items()
+        }
+
+    first = prompt.tokens
+    if not first.is_floating_point():
+        first = _refit_tokens(prompt, model)
+    elif prompt.kind == "image" and first.ndim == 4:
+        resized = _pixels(model.config, first.device, first.dtype)
+        if resized is not None and resized.shape != first.shape:
+            first = resized
+    return _Prompt(
+        first,
+        prompt.in_vocabulary,
+        decoder_side(prompt.bridge_kwargs),
+        decoder_side(prompt.reference_kwargs),
+        prompt.kind,
+        prompt.placeholders,
+    )
+
+
+_NO_INPUT = "no input could be built for this model"
 _NON_FINITE = "HuggingFace itself returns non-finite logits on this checkpoint"
 
 
@@ -619,17 +856,29 @@ def _classify_reused(
 
 
 def benchmark_expected_hooks(
-    bridge: TransformerBridge, test_input: PromptInput = DEFAULT_TEST_TEXT
+    bridge: TransformerBridge,
+    test_input: PromptInput = DEFAULT_TEST_TEXT,
+    further_inputs: Sequence[_Prompt] = (),
 ) -> BenchmarkResult:
-    """The hooks the bridge classes in use promise exist, and fire on a forward pass."""
+    """The hooks the bridge classes in use promise exist, and fire on a forward pass.
+
+    A hook is silent only when it fires on none of the inputs: a vision tower's hooks
+    never fire on a text prompt, and that is not a gap.
+    """
     name = "expected_hooks"
     try:
         prompt = _prompt(bridge, test_input)
         if prompt is None:
-            return _not_applicable(name, _NEEDS_TEXT)
+            return _not_applicable(name, _NO_INPUT)
         unresolved = _unresolved_aliases(bridge)
         fired = _fired_hook_ids(bridge, prompt)
         fired_flagged, refused_flags = _fired_under_flags(bridge, prompt)
+        fired_by_input = {prompt.kind: set(fired)}
+        for further in further_inputs:
+            also_fired = _fired_hook_ids(bridge, further)
+            fired_by_input[further.kind] = also_fired
+            fired |= also_fired
+            fired_flagged |= _fired_under_flags(bridge, further)[0]
         refused_stems = {stem for flag in refused_flags for stem in _HOOK_FLAGS[flag]}
 
         # A block class promises its residual-stream aliases; one that resolves but
@@ -656,17 +905,27 @@ def benchmark_expected_hooks(
         ]
         gaps += [_gap("silent_hook", hook) for hook in sorted(_collapse_set(silent_promised))]
         reused: Dict[str, Dict[str, str]] = {}
-        # The reused benchmarks tokenize the text themselves, which a truncated vocabulary rejects.
-        if isinstance(test_input, str) and prompt.in_vocabulary and not prompt.bridge_kwargs:
+        # Given text, the reused benchmarks tokenize it themselves, which a truncated
+        # vocabulary rejects; pixels and audio go to them as the tensor the model takes.
+        as_text = isinstance(test_input, str) and prompt.kind == "text"
+        reused_input: Any = test_input if as_text else prompt.tokens
+        forward_kwargs = None if as_text else prompt.bridge_kwargs
+        if prompt.kind != "text" or (as_text and prompt.in_vocabulary and not prompt.bridge_kwargs):
             results = [
-                benchmark_forward_hooks(bridge, test_input),
-                benchmark_critical_forward_hooks(bridge, test_input),
-                benchmark_gated_hooks_fire(bridge, test_input),
+                benchmark_forward_hooks(bridge, reused_input, forward_kwargs=forward_kwargs),
+                benchmark_critical_forward_hooks(
+                    bridge, reused_input, forward_kwargs=forward_kwargs
+                ),
+                benchmark_gated_hooks_fire(bridge, reused_input, forward_kwargs=forward_kwargs),
             ]
             # The ablation benchmark targets block 0's attention value hook, which no block
             # class promises: a state-space block has none, and that is not a gap.
             if "blocks.0.attn.hook_v" in bridge.hook_dict:
-                results.append(benchmark_hook_functionality(bridge, test_input))
+                results.append(
+                    benchmark_hook_functionality(
+                        bridge, reused_input, forward_kwargs=forward_kwargs
+                    )
+                )
             else:
                 reused["hook_functionality"] = {
                     "message": "not run",
@@ -684,6 +943,12 @@ def benchmark_expected_hooks(
                     )
                 ]
                 reused[result.name] = {"message": result.message, "classified": reason}
+        else:
+            reused["not_run"] = {
+                "message": "not run",
+                "classified": "not applicable: they tokenize the prompt themselves, and this "
+                "one needs a truncated vocabulary or a decoder input",
+            }
 
         hook_names = bridge.hook_dict
         silent_other = {
@@ -694,10 +959,14 @@ def benchmark_expected_hooks(
         details: Dict[str, Any] = {
             "registered": len(hook_names),
             "fired": sum(1 for point in hook_names.values() if id(point) in fired),
+            "fired_by_input": {
+                kind: sum(1 for point in hook_names.values() if id(point) in ids)
+                for kind, ids in fired_by_input.items()
+            },
             "unresolved_aliases": sorted(_collapse_set(unresolved)),
             "silent_promised_hooks": sorted(_collapse_set(silent_promised)),
             "refused_flags": refused_flags,
-            "blocks_not_run_by_a_text_prompt": idle_blocks,
+            "blocks_not_run": idle_blocks,
             "other_silent_hooks": sorted(_collapse_set(silent_other))[:60],
             "reused_benchmarks": reused,
         }
@@ -797,6 +1066,14 @@ def _normalised_after_add(
     return normed and _close(stream, cache[f"{prefix}.hook_resid_post"])
 
 
+def _enters_between_blocks(term: str) -> bool:
+    """A decomposition row for tower features added to the stream before a block runs.
+
+    ``resid_pre`` already holds them, so they are no part of what the block itself writes.
+    """
+    return term.endswith("_embed")
+
+
 def _check_residual_sum(bridge: TransformerBridge, cache: Any) -> Dict[str, Any]:
     """The library's own residual decomposition adds up to the stream at every layer."""
     n_layers = int(getattr(bridge.cfg, "n_layers", 0) or 0)
@@ -809,11 +1086,14 @@ def _check_residual_sum(bridge: TransformerBridge, cache: Any) -> Dict[str, Any]
     except KeyError as error:
         return {"status": "fail", "reason": f"decomposition needs a hook that is absent: {error}"}
     by_layer: Dict[int, List[torch.Tensor]] = {}
+    block_terms: Dict[int, List[torch.Tensor]] = {}
     running = torch.zeros_like(components[0])
     for index, label in enumerate(labels):
-        layer = label.split("_", 1)[0]
+        layer, _, term = label.partition("_")
         if layer.isdigit():
             by_layer.setdefault(int(layer), []).append(components[index])
+            if not _enters_between_blocks(term):
+                block_terms.setdefault(int(layer), []).append(components[index])
         else:
             running = running + components[index]
     worst_error, worst_scale = 0.0, 0.0
@@ -830,7 +1110,8 @@ def _check_residual_sum(bridge: TransformerBridge, cache: Any) -> Dict[str, Any]
         if gap / max(scale, 1e-8) >= worst_error / max(worst_scale, 1e-8):
             worst_error, worst_scale = gap, scale
     if failing and all(
-        _normalised_after_add(bridge, cache, layer, by_layer[layer]) for layer in sorted(by_layer)
+        _normalised_after_add(bridge, cache, layer, block_terms.get(layer, []))
+        for layer in sorted(by_layer)
     ):
         return {
             "status": "skip",
@@ -862,14 +1143,29 @@ def _check_logit_readout(
     if mounted:
         return {"status": "skip", "reason": f"the readout passes through {mounted}"}
     residual = cache[key]
+    # Tower features a model adds after its last block are part of what the final norm reads.
+    for _, added in cache._between_block_feature_terms(n_layers):
+        residual = residual + added
     ln_final = getattr(bridge, "ln_final", None)
     with torch.no_grad():
         normalized = ln_final(residual) if ln_final is not None else residual
         rebuilt = bridge.adapter.apply_output_logits_transform(unembed(normalized))
+    spread = (logits - logits.mean(-1, keepdim=True)).abs().max().item()
+    if rebuilt.ndim == logits.ndim + 1 and rebuilt[:, 0].shape == logits.shape:
+        # A classifier reads one position or a pool of them, and no adapter says which.
+        # ViT and DeiT read the first; anything else cannot be rebuilt from the hooks.
+        error = (rebuilt[:, 0] - logits).abs().max().item()
+        if _within(error, spread, _tolerance(logits)):
+            return {
+                "status": "pass",
+                "max_abs_error": error,
+                "reference_scale": spread,
+                "read_at": "the first position",
+            }
+        return {"status": "skip", "reason": "the head pools positions the adapter does not expose"}
     if rebuilt.shape != logits.shape:
         return {"status": "fail", "reason": f"rebuilt logits have shape {tuple(rebuilt.shape)}"}
     error = (rebuilt - logits).abs().max().item()
-    spread = (logits - logits.mean(-1, keepdim=True)).abs().max().item()
     return {
         "status": "pass" if _within(error, spread, _tolerance(logits)) else "fail",
         "max_abs_error": error,
@@ -1069,7 +1365,7 @@ def benchmark_hook_consistency(
     try:
         prompt = _prompt(bridge, test_input)
         if prompt is None:
-            return _not_applicable(name, _NEEDS_TEXT)
+            return _not_applicable(name, _NO_INPUT)
         parts = _consistency_parts(bridge, reference_model, prompt, max_interventions)
         blocking = _blocking_parts(parts)
         if not blocking:
@@ -1093,7 +1389,7 @@ def benchmark_residual_floor(
     try:
         prompt = _prompt(bridge, test_input)
         if prompt is None:
-            return _not_applicable(name, _NEEDS_TEXT)
+            return _not_applicable(name, _NO_INPUT)
         n_layers = int(getattr(bridge.cfg, "n_layers", 0) or 0)
         if not hasattr(bridge, "blocks") or n_layers == 0:
             return _not_applicable(name, "the bridge has no `blocks` residual stream")
@@ -1116,7 +1412,7 @@ def benchmark_residual_floor(
                 continue
             for label, tensor in zip(labels, tensors):
                 layer_text, _, term = label.partition("_")
-                if not layer_text.isdigit():
+                if not layer_text.isdigit() or _enters_between_blocks(term):
                     continue
                 by_layer.setdefault(int(layer_text), []).append(tensor)
                 if term == "mlp_out" and _mlp_term_is_derived(bridge, cache, int(layer_text)):
@@ -1274,6 +1570,8 @@ def _run_variant(
     try:
         variant = _build_variant(reference, edits)
         twin = copy.deepcopy(variant)
+        # An edit can move a size the input depends on (image size, a placeholder id).
+        prompt = _refit(prompt, variant)
         with torch.no_grad():
             twin_logits = _reference_logits(twin, prompt)
         if not torch.isfinite(twin_logits).all():
@@ -1400,10 +1698,10 @@ def benchmark_layer_type_coverage(
         boot = boot_variant or default_variant_booter(bridge)
         prompt = _prompt(bridge, test_input)
         if prompt is None:
-            return _not_applicable(name, _NEEDS_TEXT)
+            return _not_applicable(name, _NO_INPUT)
         if not any(_is_per_layer_field(f) for f in _config_fields(reference_model.config)):
             return _not_applicable(name, "the config has no per-layer type field")
-        reference_model, base_note = _variant_base(reference_model, max_variant_params)
+        reference_model, base_note = _variant_base(reference_model, max_variant_params, prompt)
         # The model variants start from may have a smaller embedding table than the bridge's.
         prompt = _refit(prompt, reference_model)
         config = reference_model.config
@@ -1546,11 +1844,14 @@ def build_shrunken_model(
     device: Optional[torch.device] = None,
     dtype: Optional[torch.dtype] = None,
     max_parameters: float = 5e7,
+    probe: Optional[Callable[[nn.Module], Tuple[torch.Tensor, Dict[str, Any]]]] = None,
 ) -> Tuple[nn.Module, Dict[str, Any]]:
     """A small random-weight model of this architecture, and the config edits that made it small.
 
     Tries the most aggressive shrink first and backs off until HuggingFace builds the
     model and runs a forward pass, so no per-architecture list of size fields is needed.
+    ``probe`` gives that forward's input for a model that takes more than token ids, so a
+    shrink that breaks the image or audio path is passed over too.
     """
     first_error = ""
     for edits in _shrink_plans(config):
@@ -1565,12 +1866,15 @@ def build_shrunken_model(
             with deterministic_rng(0):
                 small = model_class(_edited_config(config, edits))
             small = small.to(device=device, dtype=dtype).eval()
-            tokens = _fit_vocabulary(torch.arange(1, 9, device=device)[None], small)
-            kwargs = (
-                {"decoder_input_ids": tokens}
-                if getattr(small.config, "is_encoder_decoder", False)
-                else {}
-            )
+            if probe is not None:
+                tokens, kwargs = probe(small)
+            else:
+                tokens = _fit_vocabulary(torch.arange(1, 9, device=device)[None], small)
+                kwargs = (
+                    {"decoder_input_ids": tokens}
+                    if getattr(small.config, "is_encoder_decoder", False)
+                    else {}
+                )
             with torch.no_grad():
                 output = small(tokens, **kwargs)
             logits = getattr(output, "logits", None)
@@ -1590,7 +1894,9 @@ def build_shrunken_model(
     raise RuntimeError(f"no shrunken config builds and runs in HuggingFace ({first_error})")
 
 
-def shrunken_reference(reference: nn.Module) -> Tuple[nn.Module, Dict[str, Any]]:
+def shrunken_reference(
+    reference: nn.Module, prompt: Optional[_Prompt] = None
+) -> Tuple[nn.Module, Dict[str, Any]]:
     """The reference architecture rebuilt small with random weights, and how it was shrunk.
 
     A variant is rebuilt whole, so a large checkpoint has to be rebuilt small first.
@@ -1598,7 +1904,17 @@ def shrunken_reference(reference: nn.Module) -> Tuple[nn.Module, Dict[str, Any]]
     compute the same thing, not what they compute.
     """
     first = next(reference.parameters())
-    return build_shrunken_model(type(reference), reference.config, first.device, first.dtype)
+    probe = None
+    # Token ids alone need no probe: the default forward already feeds some.
+    if prompt is not None and (prompt.kind != "text" or prompt.reference_kwargs):
+
+        def probe(small: nn.Module) -> Tuple[torch.Tensor, Dict[str, Any]]:
+            fitted = _refit(prompt, small)
+            return fitted.tokens, fitted.reference_kwargs
+
+    return build_shrunken_model(
+        type(reference), reference.config, first.device, first.dtype, probe=probe
+    )
 
 
 # Above this a model is not rebuilt at full size even when no shrunken config works.
@@ -1606,14 +1922,14 @@ _FULL_SIZE_LIMIT = 2e9
 
 
 def _variant_base(
-    reference: nn.Module, max_variant_params: Optional[float]
+    reference: nn.Module, max_variant_params: Optional[float], prompt: Optional[_Prompt] = None
 ) -> Tuple[nn.Module, Optional[Dict[str, Any]]]:
     """The model variants are rebuilt from: the reference, or a small random rebuild of a large one."""
     n_params = sum(p.numel() for p in reference.parameters())
     if max_variant_params is None or n_params <= max_variant_params:
         return reference, None
     try:
-        return shrunken_reference(reference)
+        return shrunken_reference(reference, prompt)
     except RuntimeError as error:
         if n_params > _FULL_SIZE_LIMIT:
             raise
@@ -1675,10 +1991,10 @@ def benchmark_scaling_factor_coverage(
         boot = boot_variant or default_variant_booter(bridge)
         prompt = _prompt(bridge, test_input)
         if prompt is None:
-            return _not_applicable(name, _NEEDS_TEXT)
+            return _not_applicable(name, _NO_INPUT)
         if not _identity_valued_fields(reference_model.config):
             return _not_applicable(name, "no float config field sits at 1.0")
-        reference_model, base_note = _variant_base(reference_model, max_variant_params)
+        reference_model, base_note = _variant_base(reference_model, max_variant_params, prompt)
         # The model variants start from may have a smaller embedding table than the bridge's.
         prompt = _refit(prompt, reference_model)
         fields = _identity_valued_fields(reference_model.config)

@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -42,6 +42,8 @@ from transformer_lens.benchmarks.adapter_coverage import (
     build_reference_model,
     declared_gaps,
     default_variant_booter,
+    merge_input_runs,
+    model_inputs,
 )
 from transformer_lens.benchmarks.utils import BenchmarkResult, BenchmarkSeverity
 from transformer_lens.factories import architecture_adapter_factory
@@ -53,6 +55,7 @@ from transformer_lens.model_bridge.sources.transformers import (
 
 _DTYPES = {"float32": torch.float32, "float64": torch.float64, "bfloat16": torch.bfloat16}
 _CHECK_ORDER = (
+    "inputs",
     "structural_coverage",
     "expected_hooks",
     "residual_floor",
@@ -216,7 +219,7 @@ def run_coverage_checks(
         max_variant_params: Above this size, variants are rebuilt from a shrunken config.
         **header: Extra fields copied into the report.
     """
-    results = _check_bridge(
+    results, inputs = _check_bridge(
         bridge,
         reference_model,
         boot_variant,
@@ -225,7 +228,23 @@ def run_coverage_checks(
         variant_bridge,
         max_variant_params,
     )
-    return summarize(results, declared_gaps(bridge.adapter), **header)
+    return summarize(results, declared_gaps(bridge.adapter), **header, **inputs)
+
+
+def _inputs_result(built: Sequence[Any], not_built: Sequence[Dict[str, str]]) -> BenchmarkResult:
+    """No input at all blocks, since no check ran; one of several missing is a gap."""
+    listed = "; ".join(f"{entry['input']}: {entry['reason']}" for entry in not_built)
+    if not built:
+        return _blocked("inputs", f"no input could be built ({listed})", part="inputs")
+    return BenchmarkResult(
+        name="inputs",
+        severity=BenchmarkSeverity.WARNING,
+        message=f"not checked on every input the model takes ({listed})",
+        details={
+            "blocking": [],
+            "gaps": [{"kind": "input_not_built", "where": entry["input"]} for entry in not_built],
+        },
+    )
 
 
 def _check_bridge(
@@ -236,40 +255,75 @@ def _check_bridge(
     reference_surface: Optional[Dict[str, set]],
     variant_bridge: Optional[TransformerBridge],
     max_variant_params: float,
-) -> List[BenchmarkResult]:
-    results = [
+) -> Tuple[List[BenchmarkResult], Dict[str, Any]]:
+    built, not_built = model_inputs(bridge, test_input)
+    described = {
+        "inputs": [prompt.describe() for prompt in built],
+        "inputs_not_built": list(not_built),
+    }
+    results: List[BenchmarkResult] = []
+    if not_built:
+        results.append(_inputs_result(built, not_built))
+
+    def on_each_input(
+        name: str, inputs: Sequence[Any], run: Callable[[PromptInput], BenchmarkResult]
+    ) -> BenchmarkResult:
+        # The first input goes in as the caller gave it, so each check builds it as it
+        # always has; the image or audio prompts after it are passed ready-made.
+        first_kind = inputs[0].kind if inputs else "text"
+        runs = [(first_kind, run(test_input))]
+        runs += [(prompt.kind, run(prompt)) for prompt in inputs[1:]]
+        return merge_input_runs(name, runs)
+
+    results += [
         benchmark_structural_coverage(bridge),
-        benchmark_expected_hooks(bridge, test_input),
-        benchmark_residual_floor(bridge, test_input),
+        benchmark_expected_hooks(bridge, test_input, built[1:]),
+        on_each_input(
+            "residual_floor", built, lambda given: benchmark_residual_floor(bridge, given)
+        ),
     ]
     reference = reference_model
     try:
         if reference is None:
             reference = build_reference_model(bridge)
-        results.append(benchmark_hook_consistency(bridge, reference, test_input))
+        twin = reference
+        results.append(
+            on_each_input(
+                "hook_consistency",
+                built,
+                lambda given: benchmark_hook_consistency(bridge, twin, given),
+            )
+        )
     except Exception as error:
         reason = f"could not run: no HuggingFace reference: {type(error).__name__}: {error}"
         results += [_blocked(name, reason) for name in ("hook_consistency", *_VARIANT_CHECKS)]
 
     if reference is not None:
-        variant_checks: List[Callable[..., BenchmarkResult]] = [
-            benchmark_layer_type_coverage,
-            benchmark_scaling_factor_coverage,
-        ]
+        variant_checks: Dict[str, Callable[..., BenchmarkResult]] = {
+            "layer_type_coverage": benchmark_layer_type_coverage,
+            "scaling_factor_coverage": benchmark_scaling_factor_coverage,
+        }
         try:
-            base_bridge, base_reference = bridge, reference
+            base_bridge, base_reference, base_inputs = bridge, reference, built
             if variant_bridge is not None:
                 base_bridge, base_reference = variant_bridge, build_reference_model(variant_bridge)
+                base_inputs = model_inputs(base_bridge, test_input)[0]
             booter = boot_variant or default_variant_booter(base_bridge)
-            results += [
-                check(
+
+            def on_variants(
+                check: Callable[..., BenchmarkResult]
+            ) -> Callable[[PromptInput], BenchmarkResult]:
+                return lambda given: check(
                     base_bridge,
                     base_reference,
                     booter,
-                    test_input,
+                    given,
                     max_variant_params=max_variant_params,
                 )
-                for check in variant_checks
+
+            results += [
+                on_each_input(name, base_inputs, on_variants(check))
+                for name, check in variant_checks.items()
             ]
         except Exception as error:
             reason = f"could not run: {type(error).__name__}: {error}"
@@ -279,7 +333,7 @@ def _check_bridge(
         results.append(_skipped("reference_comparison", "no reference adapter was given"))
     else:
         results.append(benchmark_reference_comparison(adapter_surface(bridge), reference_surface))
-    return results
+    return results, described
 
 
 def _checkpoint_class(checkpoint: str, trust_remote_code: bool) -> str:
@@ -354,7 +408,7 @@ def run_checks_in_process(
             variant_bridge = boot(variant_checkpoint)
         except Exception as error:
             variant_failure = f"could not run: {type(error).__name__}: {error}"
-    results = _check_bridge(
+    results, inputs = _check_bridge(
         bridge,
         None,
         default_variant_booter(variant_bridge or bridge, **boot_kwargs),
@@ -383,6 +437,7 @@ def run_checks_in_process(
         results,
         declared_gaps(bridge.adapter),
         **header,
+        **inputs,
         elapsed_s=round(time.time() - started, 1),
     )
 
