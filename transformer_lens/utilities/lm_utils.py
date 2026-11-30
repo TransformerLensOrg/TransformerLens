@@ -49,8 +49,10 @@ def lm_cross_entropy_loss(
         n_tokens = predicted_log_probs.numel()
     if per_token:
         return -predicted_log_probs
-    else:
-        return -predicted_log_probs.sum() / n_tokens
+    # The sum can overflow in float16 even when the mean fits.
+    sum_dtype = torch.promote_types(predicted_log_probs.dtype, torch.float32)
+    total = predicted_log_probs.sum(dtype=sum_dtype)
+    return (-total / n_tokens).to(predicted_log_probs.dtype)
 
 
 def lm_accuracy(
