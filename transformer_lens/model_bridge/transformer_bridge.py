@@ -2344,9 +2344,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                     "does not register one."
                 )
             effective_stop_at_layer = self._resolve_stop_at_layer(stop_at_layer, len(self.blocks))
-        self._note_run(effective_stop_at_layer)
         if start_at_layer is not None:
             input = self._setup_start_at_layer(input, start_at_layer)
+        self._note_run(effective_stop_at_layer, skip_embedding=start_at_layer is not None)
         # Armed by position in the bridge's own stack: HF module names (h.N, layers.N,
         # encoder.layer.N, ...) are too varied to parse back into an index.
         if effective_stop_at_layer is not None and effective_stop_at_layer < len(self.blocks):

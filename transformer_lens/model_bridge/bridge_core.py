@@ -104,10 +104,10 @@ class _FiredHookTracker:
 
     def __init__(self) -> None:
         self.fired: Dict[str, bool] = {}
-        # Per label: the block layers its hook points sit in, None for a point outside the blocks.
-        self.layers: Dict[str, List[Optional[int]]] = {}
-        self.before_blocks: Dict[str, bool] = {}
-        self.runs = 0
+        self.layers: Dict[str, List[int]] = {}
+        self.embedding_labels: set[str] = set()
+        self.other_labels: set[str] = set()
+        self.ran_embedding = False
         self.ran_to_the_end = False
         self.furthest_stop = 0
 
@@ -121,10 +121,12 @@ class _FiredHookTracker:
             index = name.split(".")[1]
             layer = int(index) if index.isdigit() else None
         self.fired.setdefault(label, False)
-        self.layers.setdefault(label, []).append(layer)
-        self.before_blocks[label] = self.before_blocks.get(
-            label, False
-        ) or BridgeCore._is_embedding_stage_hook(name)
+        if layer is not None:
+            self.layers.setdefault(label, []).append(layer)
+        elif BridgeCore._is_embedding_stage_hook(name):
+            self.embedding_labels.add(label)
+        else:
+            self.other_labels.add(label)
 
         def tracked(tensor: Any, hook: Any, _fn: Callable = hook_fn, _label: str = label) -> Any:
             self.fired[_label] = True
@@ -133,8 +135,8 @@ class _FiredHookTracker:
 
         return tracked
 
-    def note_run(self, stop_layer: Optional[int]) -> None:
-        self.runs += 1
+    def note_run(self, stop_layer: Optional[int], *, skip_embedding: bool = False) -> None:
+        self.ran_embedding |= not skip_embedding
         if stop_layer is None:
             self.ran_to_the_end = True
         else:
@@ -142,20 +144,19 @@ class _FiredHookTracker:
 
     def never_fired(self) -> List[str]:
         """Labels whose hooks were reachable by some run and never called."""
-        if self.runs == 0:
-            return []
         dead = []
         for label, fired in self.fired.items():
             if fired:
                 continue
-            if not self.ran_to_the_end:
-                # Every run stopped early; only hooks before the stop could have fired.
-                reachable = self.before_blocks[label] or any(
-                    layer is not None and layer < self.furthest_stop for layer in self.layers[label]
+            if (
+                (self.ran_embedding and label in self.embedding_labels)
+                or (self.ran_to_the_end and label in self.other_labels)
+                or any(
+                    self.ran_to_the_end or layer < self.furthest_stop
+                    for layer in self.layers.get(label, [])
                 )
-                if not reachable:
-                    continue
-            dead.append(label)
+            ):
+                dead.append(label)
         return dead
 
     def warn(self, api: str, stacklevel: int) -> None:
@@ -904,10 +905,10 @@ class BridgeCore:
             trackers = self.__dict__["_hook_trackers"] = []
         return trackers
 
-    def _note_run(self, stop_layer: Optional[int]) -> None:
-        """Tell the open hook runs that a forward pass ran, and where it was told to stop."""
+    def _note_run(self, stop_layer: Optional[int], *, skip_embedding: bool = False) -> None:
+        """Record which parts of the model the forward pass can reach."""
         for tracker in self._open_hook_trackers():
-            tracker.note_run(stop_layer)
+            tracker.note_run(stop_layer, skip_embedding=skip_embedding)
 
     def _warn_gated_skipped(self, api: str, names: List[str], stacklevel: int = 3) -> None:
         """One warning per sweep for filter-matched gated-off names."""
