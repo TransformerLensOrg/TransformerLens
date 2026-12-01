@@ -95,19 +95,16 @@ class T5Gemma2DecoderBlockBridge(GeneralizedComponent):
             self_attn_callee = getattr(
                 layer_self.self_attn, "original_component", layer_self.self_attn
             )
-            self_attn_params = set(inspect.signature(self_attn_callee.forward).parameters.keys())
-            self_attn_cache_kwargs: Dict[str, Any] = {}
-            if "past_key_values" in self_attn_params:
-                self_attn_cache_kwargs["past_key_values"] = past_key_values
-            elif "cache" in self_attn_params:
-                self_attn_cache_kwargs["cache"] = past_key_values
+            # A signature naming neither (e.g. a *args/**kwargs wrapper) keeps the old name.
+            self_attn_params = inspect.signature(self_attn_callee.forward).parameters
+            cache_kwarg = "cache" if "cache" in self_attn_params else "past_key_values"
             attn_out, _, _ = layer_self.self_attn(
                 hidden_states=hidden_states,
                 position_embeddings=position_embeddings,
                 merged_attention_mask=merged_attention_mask,
                 encoder_hidden_states=encoder_hidden_states,
                 use_cache=use_cache,
-                **self_attn_cache_kwargs,
+                **{cache_kwarg: past_key_values},
                 **kwargs,
             )
             hidden_states = layer_self.post_self_attn_layernorm(attn_out)
