@@ -599,7 +599,11 @@ class BridgeCore:
             token_mask = self._prepare_loss_attention_mask(attention_mask, labels)
             valid_targets &= token_mask[:, :-1] & token_mask[:, 1:]
         losses = losses.masked_fill(~valid_targets, 0.0)
-        return losses if per_token else losses.sum() / valid_targets.sum()
+        if per_token:
+            return losses
+        sum_dtype = torch.promote_types(losses.dtype, torch.float32)
+        total = losses.sum(dtype=sum_dtype)
+        return (total / valid_targets.sum()).to(losses.dtype)
 
     def _prepare_loss_attention_mask(
         self, attention_mask: torch.Tensor, tokens: torch.Tensor
