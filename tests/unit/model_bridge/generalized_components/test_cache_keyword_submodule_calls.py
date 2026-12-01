@@ -2,99 +2,16 @@
 
 from __future__ import annotations
 
-import copy
 import inspect
 import warnings
 
 import torch
 from transformers.cache_utils import Cache
 
-from transformer_lens.model_bridge import TransformerBridge
-
-
-def _tiny_glm_moe_dsa_bridge() -> TransformerBridge:
-    from transformers import GlmMoeDsaConfig, GlmMoeDsaForCausalLM
-
-    from transformer_lens.model_bridge.sources._bridge_builder import (
-        build_bridge_from_module,
-    )
-
-    cfg = GlmMoeDsaConfig(
-        vocab_size=64,
-        hidden_size=32,
-        intermediate_size=48,
-        moe_intermediate_size=16,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=4,
-        q_lora_rank=16,
-        kv_lora_rank=12,
-        qk_nope_head_dim=8,
-        qk_rope_head_dim=4,
-        v_head_dim=8,
-        first_k_dense_replace=1,
-        n_routed_experts=4,
-        n_shared_experts=1,
-        num_experts_per_tok=2,
-        n_group=1,
-        topk_group=1,
-        max_position_embeddings=32,
-        pad_token_id=0,
-        eos_token_id=1,
-        bos_token_id=2,
-    )
-    cfg._attn_implementation = "eager"
-    torch.manual_seed(0)
-    hf = GlmMoeDsaForCausalLM(cfg).eval()
-    return build_bridge_from_module(
-        hf, "GlmMoeDsaForCausalLM", hf_config=copy.deepcopy(cfg), tokenizer=None, device="cpu"
-    ).eval()
-
-
-def _tiny_t5gemma2_bridge() -> TransformerBridge:
-    from transformers import T5Gemma2Config, T5Gemma2ForConditionalGeneration
-    from transformers.models.t5gemma2 import (
-        T5Gemma2DecoderConfig,
-        T5Gemma2EncoderConfig,
-    )
-
-    from transformer_lens.model_bridge.sources._bridge_builder import (
-        build_bridge_from_module,
-    )
-
-    text_cfg = dict(
-        vocab_size=64,
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=8,
-        max_position_embeddings=32,
-        sliding_window=8,
-    )
-    vision_cfg = dict(
-        hidden_size=16,
-        intermediate_size=32,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        image_size=28,
-        patch_size=14,
-    )
-    cfg = T5Gemma2Config(
-        encoder=T5Gemma2EncoderConfig(text_config=text_cfg, vision_config=vision_cfg),
-        decoder=T5Gemma2DecoderConfig(**dict(text_cfg, cross_attention_hidden_size=32)),
-    )
-    cfg._attn_implementation = "eager"
-    torch.manual_seed(0)
-    hf = T5Gemma2ForConditionalGeneration(cfg).eval()
-    return build_bridge_from_module(
-        hf,
-        "T5Gemma2ForConditionalGeneration",
-        hf_config=copy.deepcopy(cfg),
-        tokenizer=None,
-        device="cpu",
-    ).eval()
+from tests.unit.model_bridge.test_caching_hooks_pos_slice_batch_dim import (
+    _tiny_mla_bridge,
+    _tiny_t5gemma2_bridge,
+)
 
 
 def _cache_kwarg_name(module: torch.nn.Module) -> str:
@@ -138,7 +55,7 @@ def _assert_no_past_key_values_future_warning(caught) -> None:
 
 
 def test_glm_moe_dsa_indexer_receives_cache_under_declared_keyword():
-    bridge = _tiny_glm_moe_dsa_bridge()
+    bridge = _tiny_mla_bridge("GlmMoeDsa")
     hf_attn = bridge.original_model.model.layers[0].self_attn.original_component
     indexer = hf_attn.indexer
     assert indexer is not None

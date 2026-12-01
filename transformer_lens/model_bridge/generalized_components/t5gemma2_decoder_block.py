@@ -91,6 +91,7 @@ class T5Gemma2DecoderBlockBridge(GeneralizedComponent):
             # --- merged self/cross attention sub-layer ---
             residual = hidden_states
             hidden_states = layer_self.pre_self_attn_layernorm(hidden_states)
+            # The bridge wrapper's forward takes *args/**kwargs; read the HF module's signature.
             self_attn_callee = getattr(
                 layer_self.self_attn, "original_component", layer_self.self_attn
             )
