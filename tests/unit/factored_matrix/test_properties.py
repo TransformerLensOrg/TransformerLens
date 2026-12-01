@@ -122,6 +122,83 @@ class TestFactoredMatrixProperties:
         assert first_S is second_S
         assert first_V is second_V
 
+    def test_svd_cache_invalidated_by_in_place_factor_update(self):
+        """In-place edits of a factor must not leave S / norm stale (issue #2071)."""
+        a, b = randn(4, 3), randn(3, 5)
+        m = FactoredMatrix(a, b)
+        s_before = m.S.clone()
+        norm_before = m.norm().clone()
+        a.mul_(3)
+        assert torch.allclose(m.S, 3 * s_before, atol=1e-5)
+        assert torch.allclose(m.S, torch.linalg.svdvals(m.AB)[: m.mdim], atol=1e-5)
+        assert torch.allclose(m.norm(), 3 * norm_before, atol=1e-5)
+        assert torch.allclose(m.norm(), torch.linalg.matrix_norm(m.AB), atol=1e-5)
+
+    def test_svd_cache_invalidated_by_in_place_update_via_attribute(self):
+        """Editing through fm.A / fm.B (the broadcast views) also invalidates the cache."""
+        m = FactoredMatrix(randn(4, 3), randn(3, 5))
+        s_before = m.S.clone()
+        m.B.mul_(2)
+        assert torch.allclose(m.S, 2 * s_before, atol=1e-5)
+
+    def test_svd_cache_invalidated_by_factor_reassignment(self):
+        m = FactoredMatrix(randn(4, 3), randn(3, 5))
+        _ = m.S
+        m.A = randn(4, 3)
+        assert torch.allclose(m.S, torch.linalg.svdvals(m.AB)[: m.mdim], atol=1e-5)
+
+    def test_u_v_vh_follow_in_place_factor_update(self):
+        """U, V, Vh and the derived collapse_l / collapse_r / make_even track in-place edits."""
+        import warnings
+
+        a, b = randn(4, 3), randn(3, 5)
+        m = FactoredMatrix(a, b)
+        _ = m.svd()  # populate the cache
+        with torch.no_grad():
+            a.copy_(randn(4, 3))
+        expected = m.AB
+        U, S, V = m.U, m.S, m.V
+        assert torch.allclose(U @ torch.diag(S) @ V.T, expected, atol=1e-4)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            assert torch.equal(m.Vh, V)
+        assert torch.allclose(m.U @ m.collapse_l(), expected, atol=1e-4)
+        assert torch.allclose(m.collapse_r() @ m.V.T, expected, atol=1e-4)
+        even = m.make_even()
+        assert torch.allclose(even.AB, expected, atol=1e-4)
+
+    def test_eigenvalues_follow_in_place_factor_update(self):
+        a, b = randn(4, 3), randn(3, 4)
+        m = FactoredMatrix(a, b)
+        before = m.eigenvalues
+        a.mul_(3)
+        after = m.eigenvalues
+        assert torch.allclose(after, torch.linalg.eig(m.B @ m.A).eigenvalues, atol=1e-5)
+        assert not torch.allclose(after.abs(), before.abs(), atol=1e-5)
+
+    def test_svd_cache_reused_when_unchanged_and_refreshed_after_edit(self):
+        a, b = randn(4, 3), randn(3, 5)
+        m = FactoredMatrix(a, b)
+        first = m.svd()
+        assert m.svd()[1] is first[1]
+        a.mul_(3)
+        refreshed = m.svd()
+        assert refreshed[1] is not first[1]
+        assert m.svd()[1] is refreshed[1]
+
+    def test_svd_with_inference_mode_factors(self):
+        # Inference tensors have no version counter, so in-place edits can't be tracked;
+        # svd() must still work, inside the block and after it.
+        with torch.inference_mode():
+            a, b = randn(4, 3), randn(3, 5)
+            m = FactoredMatrix(a, b)
+            U, S, V = m.svd()
+            assert torch.allclose(S, torch.linalg.svdvals(a @ b)[:3], atol=1e-5)
+            assert torch.allclose(U @ torch.diag(S) @ V.T, a @ b, atol=1e-5)
+            assert m.svd()[1] is S
+            assert torch.allclose(m.norm(), torch.linalg.norm(a @ b), atol=1e-5)
+        assert m.S is S
+
     def test_svd_does_not_prevent_gc(self):
         """svd's cache must not hold a strong reference that prevents the instance from being GC'd"""
         import gc

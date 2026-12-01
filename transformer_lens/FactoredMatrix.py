@@ -6,8 +6,17 @@ eigenvalues, norm and SVD.
 
 from __future__ import annotations
 
-from functools import cached_property
-from typing import Any, List, Protocol, Tuple, Union, cast, overload, runtime_checkable
+from typing import (
+    Any,
+    List,
+    Optional,
+    Protocol,
+    Tuple,
+    Union,
+    cast,
+    overload,
+    runtime_checkable,
+)
 
 import numpy as np
 import torch
@@ -57,6 +66,13 @@ class TensorLike(Protocol):
         ...
 
 
+def _version_counter(t: torch.Tensor) -> Optional[int]:
+    """``t._version``, or None for an inference tensor, which has no version counter."""
+    if t.is_inference():
+        return None
+    return t._version
+
+
 class FactoredMatrix:
     """
     Class to represent low rank factored matrices, where the matrix is represented as a product of two matrices. Has utilities for efficient calculation of eigenvalues, norm and SVD.
@@ -75,6 +91,8 @@ class FactoredMatrix:
         ``__getitem__``, and eigenvalue methods require both factors to be
         actual torch.Tensor and will raise AttributeError on TensorLike inputs.
         """
+        # (A, version of A, B, version of B, svd result); see svd().
+        self._svd_cache: Optional[Tuple[Any, ...]] = None
         # Cast to Tensor for type-checker purposes. At runtime A and B may be
         # TensorLike duck types; the class methods trust the protocol.
         self.A: torch.Tensor = cast(torch.Tensor, A)
@@ -223,15 +241,13 @@ class FactoredMatrix:
     def T(self) -> FactoredMatrix:
         return FactoredMatrix(self.B.transpose(-2, -1), self.A.transpose(-2, -1))
 
-    @cached_property
-    def _svd_cached(
+    def _svd_compute(
         self,
     ) -> Tuple[
         Float[torch.Tensor, "*leading_dims ldim mdim"],
         Float[torch.Tensor, "*leading_dims mdim"],
         Float[torch.Tensor, "*leading_dims rdim mdim"],
     ]:
-        # Cache on the instance (frees with it) rather than class-level — fixes the lru_cache leak.
         A, B = upcast_for_linalg(self.A), upcast_for_linalg(self.B)
         Ua, Sa, Vha = torch.linalg.svd(A, full_matrices=False)
         Ub, Sb, Vhb = torch.linalg.svd(B, full_matrices=False)
@@ -249,8 +265,23 @@ class FactoredMatrix:
         Float[torch.Tensor, "*leading_dims mdim"],
         Float[torch.Tensor, "*leading_dims rdim mdim"],
     ]:
-        """Singular Value Decomposition: returns ``(U, S, V)`` such that ``U @ S.diag() @ V.transpose(-2, -1) == M``."""
-        return self._svd_cached
+        """Singular Value Decomposition: returns ``(U, S, V)`` such that ``U @ S.diag() @ V.transpose(-2, -1) == M``.
+
+        The result is cached on the instance and recomputed if a factor is replaced or modified in
+        place (tracked via ``Tensor._version``; edits through ``.data`` are not detected). Inference
+        tensors have no version counter, so for those only replacing a factor is detected.
+        """
+        # Cache lives on the instance (frees with it). It keeps the factors themselves, not ids,
+        # so a freed-and-reused id can't give a false hit.
+        A, B = self.A, self.B
+        vA, vB = _version_counter(A), _version_counter(B)
+        if self._svd_cache is not None:
+            cA, cvA, cB, cvB, result = self._svd_cache
+            if cA is A and cB is B and cvA == vA and cvB == vB:
+                return result
+        result = self._svd_compute()
+        self._svd_cache = (A, vA, B, vB, result)
+        return result
 
     @property
     def U(self) -> Float[torch.Tensor, "*leading_dims ldim mdim"]:
