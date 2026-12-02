@@ -13,10 +13,11 @@ from transformer_lens.evals import evaluate, evaluate_on_dataset, induction_loss
 
 
 class StubConfig:
-    """Stand-in for the two cfg fields the eval helpers read."""
+    """Stand-in for the cfg fields the eval helpers read."""
 
-    def __init__(self, device: str) -> None:
+    def __init__(self, device: str, d_vocab: int) -> None:
         self.device = device
+        self.d_vocab = d_vocab
         self.default_prepend_bos = False
 
 
@@ -24,7 +25,7 @@ class StubModel:
     """Records the device of every tensor handed to it. Loads nothing."""
 
     def __init__(self, device: str = "cpu", d_vocab: int = 20000) -> None:
-        self.cfg = StubConfig(device)
+        self.cfg = StubConfig(device, d_vocab)
         self.d_vocab = d_vocab
         self.seen_devices: List[torch.device] = []
 
