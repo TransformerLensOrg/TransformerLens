@@ -279,10 +279,14 @@ class FactoredMatrix:
         place (tracked via ``Tensor._version``; edits through ``.data`` are not detected). Inference
         tensors have no version counter, so for those only replacing a factor is detected. Edits
         through memory shared with a numpy array (``torch.from_numpy``) are not detected either.
+        Differentiable calls compute a fresh autograd graph.
         """
+        A, B = self.A, self.B
+        if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
+            return self._svd_compute()
+
         # Cache lives on the instance (frees with it). It keeps the factors themselves, not ids,
         # so a freed-and-reused id can't give a false hit.
-        A, B = self.A, self.B
         vA, vB = _version_counter(A), _version_counter(B)
         if self._svd_cache is not None:
             cA, cvA, cB, cvB, result = self._svd_cache

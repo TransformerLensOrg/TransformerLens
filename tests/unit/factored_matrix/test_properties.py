@@ -122,6 +122,21 @@ class TestFactoredMatrixProperties:
         assert first_S is second_S
         assert first_V is second_V
 
+    @pytest.mark.parametrize("warm_cache", [False, True])
+    def test_svd_repeated_backward(self, warm_cache):
+        a = torch.diag(torch.tensor([2.0, 1.0])).requires_grad_()
+        b = torch.diag(torch.tensor([3.0, 1.0]))
+        matrix = FactoredMatrix(a, b)
+        (expected,) = torch.autograd.grad(torch.linalg.matrix_norm(a @ b), a)
+
+        if warm_cache:
+            with torch.no_grad():
+                matrix.norm()
+
+        for _ in range(2):
+            (actual,) = torch.autograd.grad(matrix.norm(), a)
+            torch.testing.assert_close(actual, expected)
+
     def test_svd_cache_invalidated_by_in_place_factor_update(self):
         """In-place edits of a factor must not leave S / norm stale (issue #2071)."""
         a, b = randn(4, 3), randn(3, 5)
