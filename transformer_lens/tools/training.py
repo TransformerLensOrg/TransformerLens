@@ -36,12 +36,13 @@ class TrainConfig:
         optimizer_name (str): The name of the optimizer to use
         device (str or torch.device, *optional*): Device to use for training
         warmup_steps (int, *optional*): Number of warmup steps to use for training
-        save_every (int, *optional*): After how many batches should a checkpoint be saved
+        save_every (int, *optional*): After how many batches should a checkpoint be saved. Batches
+            are counted across epochs, so later epochs do not overwrite earlier checkpoints.
         save_dir (str, *optional*): Where to save checkpoints
         wandb (bool): Whether to use Weights and Biases for logging
         wandb_project_name (str, *optional*): Name of the Weights and Biases project to use
         print_every (int, *optional*): Print the loss every n steps
-        max_steps (int, *optional*): Terminate the epoch after this many steps. Used for debugging.
+        max_steps (int, *optional*): Terminate each epoch after this many steps. Used for debugging.
     """
 
     num_epochs: int
@@ -134,9 +135,14 @@ def train(
 
     model.to(config.device)
 
+    # Counts batches across epochs, so checkpoint names stay unique over a multi-epoch run.
+    global_step = 0
     for epoch in tqdm(range(1, config.num_epochs + 1)):
         samples = 0
         for step, batch in tqdm(enumerate(dataloader)):
+            # Checked before the step, so exactly max_steps optimizer steps run per epoch.
+            if config.max_steps is not None and step >= config.max_steps:
+                break
             tokens = batch["tokens"].to(config.device)
             loss = model(tokens, return_type="loss")
             loss.backward()
@@ -158,12 +164,11 @@ def train(
 
             if (
                 config.save_every is not None
-                and step % config.save_every == 0
+                and global_step % config.save_every == 0
                 and config.save_dir is not None
             ):
-                torch.save(model.state_dict(), f"{config.save_dir}/model_{step}.pt")
+                torch.save(model.state_dict(), f"{config.save_dir}/model_{global_step}.pt")
 
-            if config.max_steps is not None and step >= config.max_steps:
-                break
+            global_step += 1
 
     return model
