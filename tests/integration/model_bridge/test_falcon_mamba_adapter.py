@@ -62,22 +62,64 @@ class TestFalconMambaEagerScan:
         rel = (eager - base).abs().max().item() / max(base.abs().max().item(), 1e-8)
         assert rel < 1e-3, f"eager vs fused rel diff {rel:.2e}"
 
+    def test_eager_scan_applies_the_rms_once(self, bridge, sample_tokens):
+        """A large eps, so RMS applied twice differs from RMS applied once beyond the 1e-3 bound."""
+        mixers = _mixers(bridge)
+        # The norm modules name their eps `eps` in transformers 5.15, `variance_epsilon` in 5.25.
+        norms = [
+            getattr(m.original_component, name, None)
+            for m in mixers
+            for name in ("dt_layernorm", "b_layernorm", "c_layernorm")
+        ]
+        norm_eps = [
+            (norm, "eps" if hasattr(norm, "eps") else "variance_epsilon")
+            for norm in norms
+            if norm is not None
+        ]
+        saved_rms_eps = [m.original_component.rms_eps for m in mixers]
+        saved_norm_eps = [getattr(norm, attr) for norm, attr in norm_eps]
+
+        with torch.no_grad():
+            for m in mixers:
+                m.original_component.rms_eps = 0.5
+            for norm, attr in norm_eps:
+                setattr(norm, attr, 0.5)
+            try:
+                base = bridge(sample_tokens, use_cache=False)
+                for m in mixers:
+                    m.eager_scan = True
+                eager = bridge(sample_tokens, use_cache=False)
+            finally:
+                for m, eps in zip(mixers, saved_rms_eps):
+                    m.eager_scan = False
+                    m.original_component.rms_eps = eps
+                for (norm, attr), eps in zip(norm_eps, saved_norm_eps):
+                    setattr(norm, attr, eps)
+        rel = (eager - base).abs().max().item() / max(base.abs().max().item(), 1e-8)
+        assert rel < 1e-3, f"eager vs fused rel diff {rel:.2e}"
+
     def test_rms_is_load_bearing(self, bridge, sample_tokens):
-        """Counterfactual: hiding rms_eps from the eager scan must degrade parity,
+        """Counterfactual: hiding the RMS from the eager scan must degrade parity,
         proving the RMS branch is actually engaged for FalconMamba."""
         mixers = _mixers(bridge)
-        saved = [m.original_component.rms_eps for m in mixers]
+        # From transformers 5.15 the mixer also holds the RMS as dt/b/c_layernorm modules.
+        norms = ("rms_eps", "dt_layernorm", "b_layernorm", "c_layernorm")
+        saved = [{n: getattr(m.original_component, n, None) for n in norms} for m in mixers]
         with torch.no_grad():
             base = bridge(sample_tokens, use_cache=False)
             for m in mixers:
                 m.eager_scan = True
-                m.original_component.rms_eps = None
+                for n in norms:
+                    if hasattr(m.original_component, n):
+                        setattr(m.original_component, n, None)
             try:
                 broken = bridge(sample_tokens, use_cache=False)
             finally:
-                for m, eps in zip(mixers, saved):
+                for m, values in zip(mixers, saved):
                     m.eager_scan = False
-                    m.original_component.rms_eps = eps
+                    for n, value in values.items():
+                        if value is not None:
+                            setattr(m.original_component, n, value)
         rel = (broken - base).abs().max().item() / max(base.abs().max().item(), 1e-8)
         assert rel > 1e-3, f"eager scan without RMS still matched (rel {rel:.2e})"
 
