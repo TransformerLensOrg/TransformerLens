@@ -169,7 +169,7 @@ def move_to_and_update_config(
 
     if isinstance(device_or_dtype, torch.device):
         warn_if_mps(device_or_dtype)
-        model.cfg.device = device_or_dtype.type
+        model.cfg.device = str(device_or_dtype)
         if print_details:
             print("Moving model to device: ", model.cfg.device)
     elif isinstance(device_or_dtype, str):
