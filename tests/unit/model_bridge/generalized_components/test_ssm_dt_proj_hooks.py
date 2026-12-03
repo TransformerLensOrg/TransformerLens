@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import sys
 import threading
 
@@ -49,9 +50,14 @@ class _InlineDtMixer(torch.nn.Module):
         return mamba_selective_scan(dt, proj.bias.float(), during=during)
 
 
-def _bridged_inline_mixer():
+class _WrappedForwardMixer(_InlineDtMixer):
+    # inspect.unwrap cannot see through this, as with force_accelerate_hooks on transformers 5.15.
+    forward = functools.partialmethod(_InlineDtMixer.forward)
+
+
+def _bridged_inline_mixer(mixer_cls=_InlineDtMixer):
     torch.manual_seed(0)
-    mixer = _InlineDtMixer()
+    mixer = mixer_cls()
     reference = copy.deepcopy(mixer)
     dt_proj = LinearBridge(name="dt_proj")
     dt_proj.set_original_component(mixer.dt_proj)
@@ -78,6 +84,17 @@ def test_route_fires_dt_proj_hooks_bit_exact() -> None:
     torch.testing.assert_close(out, reference(time_step), rtol=0.0, atol=0.0)
     torch.testing.assert_close(seen["in"], time_step, rtol=0.0, atol=0.0)
     # hook_out holds what dt_proj(time_step) returns.
+    torch.testing.assert_close(seen["out"], reference.dt_proj(time_step))
+
+
+def test_route_finds_the_scan_behind_a_wrapped_forward() -> None:
+    mixer, reference, dt_proj = _bridged_inline_mixer(_WrappedForwardMixer)
+    seen: dict = {}
+    dt_proj.hook_out.add_hook(_record(seen, "out"))
+    time_step = torch.randn(2, 5, RANK)
+    with torch.no_grad(), route_dt_proj_matmul(mixer, "dt_proj"):
+        out = mixer(time_step)
+    torch.testing.assert_close(out, reference(time_step), rtol=0.0, atol=0.0)
     torch.testing.assert_close(seen["out"], reference.dt_proj(time_step))
 
 

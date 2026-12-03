@@ -1,6 +1,5 @@
 """Wrap-don't-reimplement bridge for HF's MambaMixer (Mamba-1), plus S6 effective attention."""
 import contextlib
-import inspect
 import threading
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional
 
@@ -13,6 +12,7 @@ from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
 )
 from transformer_lens.model_bridge.generalized_components.depthwise_conv1d import (
+    hf_forward_globals,
     route_causal_conv1d,
 )
 from transformer_lens.model_bridge.generalized_components.ssm_protocol import (
@@ -156,8 +156,7 @@ def route_dt_proj_matmul(hf_module: Any, dt_proj_attr: str = "dt_proj") -> Itera
     """While active, fire the ``dt_proj`` bridge's hooks on transformers' inline product."""
     dt_proj = getattr(hf_module, dt_proj_attr, None)
     linear = getattr(dt_proj, "original_component", None)
-    forward = getattr(type(hf_module), "forward", None)
-    namespace = getattr(inspect.unwrap(forward), "__globals__", None) if forward else None
+    namespace = hf_forward_globals(hf_module)
     if (
         namespace is None
         or not isinstance(dt_proj, GeneralizedComponent)
