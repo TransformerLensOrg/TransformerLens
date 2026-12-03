@@ -100,6 +100,26 @@ def test_stateful_fallback_eos_list_reaches_hf_generate(monkeypatch):
     assert captured["eos_token_id"] == [5, 7]
 
 
+def test_hf_generate_without_tokenizer_matches_hf():
+    bridge = _tiny_bridge()
+    prompt = torch.tensor([[1, 2, 3]])
+    out = bridge.hf_generate(prompt, max_new_tokens=4, do_sample=False, return_type="tokens")
+    expected = bridge.original_model.generate(prompt, max_new_tokens=4, do_sample=False)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+def test_stateful_fallback_without_tokenizer_matches_hf():
+    """generate() falls back to hf_generate on a stateful model with use_past_kv_cache=False."""
+    bridge = _tiny_bridge()
+    bridge.cfg.is_stateful = True
+    prompt = torch.tensor([[1, 2, 3]])
+    out = bridge.generate(
+        prompt, max_new_tokens=4, use_past_kv_cache=False, do_sample=False, verbose=False
+    )
+    expected = bridge.original_model.generate(prompt, max_new_tokens=4, do_sample=False)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 def test_hf_generate_normalizes_eos_sequence_to_list(monkeypatch):
     bridge = _tiny_bridge()
     bridge.tokenizer = SimpleNamespace(eos_token_id=0)
