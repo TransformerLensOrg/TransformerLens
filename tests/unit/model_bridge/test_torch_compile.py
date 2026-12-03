@@ -95,6 +95,17 @@ def test_compiled_logits_hooks_and_cache_match_eager():
         torch.testing.assert_close(cache[name], eager_cache[name])
 
 
+@pytest.mark.parametrize("model_type", ["llama", "qwen2"])
+def test_compatibility_mode_compiles_and_matches_eager(model_type):
+    # Processed weights send the gated MLP through the bridge's own forward, not HF's
+    bridge = _bridge(model_type)
+    bridge.enable_compatibility_mode()
+    with torch.no_grad():
+        eager_logits = bridge(TOKENS)
+        bridge.original_model.compile(backend="aot_eager")
+        torch.testing.assert_close(bridge(TOKENS), eager_logits)
+
+
 def test_backward_hook_added_after_compiling_fires():
     bridge = _bridge("qwen2")
     bridge.original_model.compile(backend="aot_eager")

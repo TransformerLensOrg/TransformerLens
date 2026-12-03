@@ -115,9 +115,10 @@ class GatedMLPBridge(MLPBridge):
             if hasattr(self, "gate") and hasattr(self.gate, "hook_out"):
                 gate_output = self.gate.hook_out(gate_output)
             linear_output = torch.nn.functional.linear(hidden_states, W_in, b_in)
-            in_module = getattr(self, "in", None)
+            # _modules lookup: dynamo's guard codegen chokes on getattr(self, "in").
+            in_module: Any = self._modules.get("in")
             if in_module is not None and hasattr(in_module, "hook_out"):
-                linear_output = in_module.hook_out(linear_output)  # type: ignore[misc]
+                linear_output = in_module.hook_out(linear_output)
             act_fn = resolve_activation_fn(self.config)
             # This path bypasses the HF forward, so the scalars it applies inline
             # (Falcon-H1's MLP multipliers) are re-applied here, after the hooks
