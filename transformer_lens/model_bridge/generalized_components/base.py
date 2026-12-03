@@ -124,6 +124,10 @@ class GeneralizedComponent(nn.Module):
     _suppress_next_hook_in: bool = False
     property_aliases: Dict[str, str] = {}
 
+    # Set by bridges whose forward calls _original_forward_params(), so the
+    # signature is cached when the component is set rather than mid-forward.
+    _reads_forward_params: bool = False
+
     def __init__(
         self,
         name: Optional[str],
@@ -333,8 +337,10 @@ class GeneralizedComponent(nn.Module):
         if self.config is None:
             self.config = getattr(original_component, "config", None)
         # Read the signature now rather than on the first forward, which may be under
-        # torch.compile: building it there graph-breaks.
-        if callable(getattr(original_component, "forward", None)):
+        # torch.compile: building it there graph-breaks. Only for bridges that read it:
+        # the cache holds the wrapped forward, and one that is a local closure can't
+        # be pickled.
+        if self._reads_forward_params and callable(getattr(original_component, "forward", None)):
             try:
                 self._original_forward_params()
             except (TypeError, ValueError):  # forwards inspect can't read (some C extensions)

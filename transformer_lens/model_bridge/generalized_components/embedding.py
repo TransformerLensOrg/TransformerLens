@@ -18,6 +18,7 @@ class EmbeddingBridge(GeneralizedComponent):
     """
 
     property_aliases = {"W_E": "e.weight", "W_pos": "pos.weight"}
+    _reads_forward_params: bool = True
 
     def __init__(
         self,
