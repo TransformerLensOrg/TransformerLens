@@ -3,6 +3,8 @@
 from typing import Any, Dict, Optional
 
 import torch
+import transformers
+from packaging import version
 
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
@@ -17,6 +19,11 @@ from transformer_lens.model_bridge.generalized_components import (
     RMSNormalizationBridge,
     RotaryEmbeddingBridge,
     UnembeddingBridge,
+)
+
+# transformers 5.26 (huggingface/transformers#50537) renamed Lfm2MoeModel.pos_emb to rotary_emb.
+_ROTARY_ATTR = (
+    "rotary_emb" if version.parse(transformers.__version__).release >= (5, 26) else "pos_emb"
 )
 
 
@@ -80,7 +87,7 @@ class Lfm2MoeArchitectureAdapter(ArchitectureAdapter):
 
         self.component_mapping = {
             "embed": EmbeddingBridge(name="model.embed_tokens"),
-            "rotary_emb": RotaryEmbeddingBridge(name="model.pos_emb"),
+            "rotary_emb": RotaryEmbeddingBridge(name=f"model.{_ROTARY_ATTR}"),
             "blocks": BlockBridge(
                 name="model.layers",
                 config=self.cfg,
@@ -137,7 +144,7 @@ class Lfm2MoeArchitectureAdapter(ArchitectureAdapter):
 
     def setup_component_testing(self, hf_model: Any, bridge_model: Any = None) -> None:
         """Set up model-specific references for component testing."""
-        rotary_emb = hf_model.model.pos_emb
+        rotary_emb = getattr(hf_model.model, _ROTARY_ATTR)
 
         # Set attention implementation on HF model to eager (vs sdpa default)
         if hasattr(hf_model, "config") and hasattr(hf_model.config, "_attn_implementation"):
