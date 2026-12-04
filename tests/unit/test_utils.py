@@ -634,3 +634,53 @@ def test_tokenize_and_concatenate_short_sequence_no_invalid_tokens(pad_token):
 
     assert tokenizer.pad_token == pad_token
     assert len(tokenizer) == original_vocab_size
+
+
+@pytest.mark.parametrize(
+    "max_length, add_bos_token, expected_min",
+    [(1, True, 2), (0, True, 2), (-1, True, 2), (0, False, 1), (-1, False, 1)],
+)
+def test_tokenize_and_concatenate_rejects_max_length_without_room_for_a_text_token(
+    max_length, add_bos_token, expected_min
+):
+    """A row must hold at least one text token; smaller max_length used to raise ZeroDivisionError."""
+    from datasets import Dataset
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained("gpt2")
+    dataset = Dataset.from_dict({"text": ["Hello world"]})
+
+    with pytest.raises(ValueError, match=f"max_length must be at least {expected_min}"):
+        utils.tokenize_and_concatenate(
+            dataset,
+            tokenizer,
+            max_length=max_length,
+            add_bos_token=add_bos_token,
+            num_proc=None,
+        )
+
+
+@pytest.mark.parametrize("add_bos_token, max_length", [(True, 2), (False, 1)])
+def test_tokenize_and_concatenate_accepts_minimum_max_length(add_bos_token, max_length):
+    from datasets import Dataset
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained("gpt2")
+    dataset = Dataset.from_dict({"text": ["Hello world"]})
+    text_tokens = tokenizer.encode("Hello world", add_special_tokens=False)
+
+    result = utils.tokenize_and_concatenate(
+        dataset,
+        tokenizer,
+        max_length=max_length,
+        add_bos_token=add_bos_token,
+        num_proc=None,
+    )
+
+    rows = [row["tokens"].tolist() for row in result]
+    expected = (
+        [[tokenizer.bos_token_id, t] for t in text_tokens]
+        if add_bos_token
+        else [[t] for t in text_tokens]
+    )
+    assert rows == expected
