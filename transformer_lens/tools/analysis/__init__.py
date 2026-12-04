@@ -29,6 +29,10 @@ Tools:
       the output vocabulary basis, with loading of published lens artifacts,
       native fitting, readouts, interventions, J-space sparse decomposition, and
       anchored coordinate patching (offline and dynamic/hooked).
+    - kpsa: Kernelized Parameter Sensitivity Atlas (KPSA): exact per-context
+      MLP neuron sensitivity (squared parameter-gradient norm) from one
+      backward pass per batch, and an atlas over source contexts that
+      estimates it for new contexts from a forward pass.
     - logit_lens: One-call logit lens over the accumulated residual stream and
       the ``logit_readout`` kernel that reads any ``d_model`` vector through the
       real final norm, unembedding and adapter output transform, chunked over
@@ -82,6 +86,7 @@ from transformer_lens.tools.analysis.jacobian_lens_decomposition import (
     JSpaceDecomposition,
     get_sparse_decomposition,
 )
+from transformer_lens.tools.analysis.kpsa import KPSA, mlp_neuron_sensitivity
 from transformer_lens.tools.analysis.logit_lens import logit_lens, logit_readout
 from transformer_lens.tools.analysis.projection_kernel import (
     SubspaceBasis,
@@ -101,6 +106,7 @@ __all__ = [
     "FaithfulnessConfig",
     "JSpaceDecomposition",
     "JacobianLens",
+    "KPSA",
     "LearnedSubspace",
     "Node",
     "NormMatchedPlacebo",
@@ -123,6 +129,7 @@ __all__ = [
     "logit_lens",
     "logit_readout",
     "mean_difference_basis",
+    "mlp_neuron_sensitivity",
     "neuron_basis",
     "orthonormal_subspace",
     "probe_basis",
