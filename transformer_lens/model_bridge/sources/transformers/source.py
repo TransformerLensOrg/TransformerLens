@@ -14,6 +14,7 @@ from transformers import (
     PreTrainedModel,
     PreTrainedTokenizerBase,
 )
+from transformers.utils.output_capturing import maybe_install_capturing_hooks
 
 # Module import (not a name import): architecture_adapter_factory imports model_bridge,
 # which imports this module, so its names may not be defined yet at this point.
@@ -472,6 +473,11 @@ def boot(
         # Re-casting would overwrite those choices along with quantizer-owned storage,
         # whose width is the quantizer's to choose (FP8 *or* float32 scales).
         maybe_cast_floating_params(hf_model, dtype)
+    # transformers installs its output-capturing hooks on the first forward that records
+    # outputs, under a threading.Lock that torch.compile can't trace. Booting by name sets
+    # output_attentions, so that first forward would break the compiled graph; installing
+    # the hooks up front avoids it. They do nothing unless outputs are being recorded.
+    maybe_install_capturing_hooks(hf_model)
     # Derive cfg.device / cfg.n_devices from hf_device_map when present. Covers fresh loads
     # with a resolved device_map AND pre-loaded models with caller-dispatched device_map="auto".
     hf_device_map_post = getattr(hf_model, "hf_device_map", None)

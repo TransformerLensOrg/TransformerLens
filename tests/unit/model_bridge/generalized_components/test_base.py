@@ -1,6 +1,7 @@
 """Tests for GeneralizedComponent base class functionality."""
 
 import inspect
+import pickle
 
 import pytest
 import torch
@@ -520,3 +521,23 @@ def test_call_skips_align_module_device_when_not_offloaded(monkeypatch):
     component = MockGeneralizedComponent()
     component.set_original_component(MockOriginalComponent())
     component(torch.ones(2))
+
+
+def _unwrapped_decorator_forward():
+    def forward(self, x):
+        return x
+
+    return forward
+
+
+class ClosureForwardComponent(nn.Module):
+    """Its forward is a local closure, as a decorator without functools.wraps leaves it."""
+
+    forward = _unwrapped_decorator_forward()
+
+
+def test_bridge_over_closure_forward_pickles():
+    component = MockGeneralizedComponent()
+    component.set_original_component(ClosureForwardComponent())
+    restored = pickle.loads(pickle.dumps(component))
+    assert isinstance(restored.original_component, ClosureForwardComponent)
