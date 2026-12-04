@@ -6,6 +6,7 @@ This bridge monkey-patches the layer forward to insert intermediate hook points.
 """
 from __future__ import annotations
 
+import inspect
 import types
 from typing import Any, Callable, Dict, Optional
 
@@ -102,11 +103,19 @@ class T5GemmaDecoderBlockBridge(GeneralizedComponent):
             # --- cross-attention sub-layer ---
             residual = hidden_states
             hidden_states = layer_self.pre_cross_attn_layernorm(hidden_states)
+            # transformers >= 5.24 names the cross-attention cache argument `cache`, earlier
+            # versions `past_key_values`; a signature naming neither keeps the old name.
+            # The bridge wrapper's forward takes *args/**kwargs; read the HF module's signature.
+            cross_attn_callee = getattr(
+                layer_self.cross_attn, "original_component", layer_self.cross_attn
+            )
+            cross_attn_params = inspect.signature(cross_attn_callee.forward).parameters
+            cache_kwarg = "cache" if "cache" in cross_attn_params else "past_key_values"
             ca_out, _ = layer_self.cross_attn(
                 hidden_states=hidden_states,
                 encoder_hidden_states=encoder_hidden_states,
                 attention_mask=encoder_attention_mask,
-                past_key_values=past_key_values,
+                **{cache_kwarg: past_key_values},
                 use_cache=use_cache,
                 **kwargs,
             )

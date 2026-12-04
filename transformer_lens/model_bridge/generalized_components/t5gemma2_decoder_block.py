@@ -14,6 +14,7 @@ HookedTransformer residual-stream positions while delegating all attention math
 """
 from __future__ import annotations
 
+import inspect
 import types
 from typing import Any, Callable, Dict, Optional
 
@@ -81,18 +82,29 @@ class T5Gemma2DecoderBlockBridge(GeneralizedComponent):
             encoder_hidden_states=None,
             **kwargs: Any,
         ) -> torch.Tensor:
+            # transformers >= 5.24 passes the cache as `cache`, earlier versions as `past_key_values`.
+            cache = kwargs.pop("cache", None)
+            if past_key_values is None:
+                past_key_values = cache
             hidden_states = hook_in(hidden_states)
 
             # --- merged self/cross attention sub-layer ---
             residual = hidden_states
             hidden_states = layer_self.pre_self_attn_layernorm(hidden_states)
+            # The bridge wrapper's forward takes *args/**kwargs; read the HF module's signature.
+            self_attn_callee = getattr(
+                layer_self.self_attn, "original_component", layer_self.self_attn
+            )
+            # A signature naming neither (e.g. a *args/**kwargs wrapper) keeps the old name.
+            self_attn_params = inspect.signature(self_attn_callee.forward).parameters
+            cache_kwarg = "cache" if "cache" in self_attn_params else "past_key_values"
             attn_out, _, _ = layer_self.self_attn(
                 hidden_states=hidden_states,
                 position_embeddings=position_embeddings,
                 merged_attention_mask=merged_attention_mask,
                 encoder_hidden_states=encoder_hidden_states,
-                past_key_values=past_key_values,
                 use_cache=use_cache,
+                **{cache_kwarg: past_key_values},
                 **kwargs,
             )
             hidden_states = layer_self.post_self_attn_layernorm(attn_out)

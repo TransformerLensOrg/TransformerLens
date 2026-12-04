@@ -1,6 +1,7 @@
 """GLM-MoE-DSA attention bridge component."""
 from __future__ import annotations
 
+import inspect
 from typing import Any, Dict, Optional
 
 import torch
@@ -172,13 +173,17 @@ class GlmMoeDsaAttentionBridge(MLAAttentionBridge):
                 indexer_mask = None
             if position_ids is None:
                 position_ids = torch.arange(seq_length, device=hidden_states.device).unsqueeze(0)
+            # The indexer names its cache argument `cache` on transformers >= 5.24, `past_key_values` before.
+            # A signature naming neither (e.g. a *args/**kwargs wrapper) keeps the old name.
+            indexer_params = inspect.signature(hf_attn.indexer.forward).parameters
+            cache_kwarg = "cache" if "cache" in indexer_params else "past_key_values"
             topk_indices = hf_attn.indexer(
                 hidden_states,
                 q_resid,
                 position_embeddings,
                 indexer_mask,
                 position_ids,
-                past_key_values=past_key_values,
+                **{cache_kwarg: past_key_values},
             )
         else:
             if prev_topk_indices is None:
