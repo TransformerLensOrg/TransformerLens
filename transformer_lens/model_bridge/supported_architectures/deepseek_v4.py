@@ -181,7 +181,12 @@ class DeepseekV4CompressorBridge(GeneralizedComponent):
 
         compressed_kv, block_bias = output
         compressed_kv = self.hook_out(compressed_kv)
-        if isinstance(block_bias, torch.Tensor):
+        if isinstance(block_bias, torch.Tensor) and block_bias.dtype == torch.bool:
+            # transformers >= 5.26 returns a visibility mask; hook the bias attention builds from it.
+            bias = torch.zeros_like(block_bias, dtype=compressed_kv.dtype)
+            bias = bias.masked_fill(~block_bias, float("-inf")).unsqueeze(1)
+            block_bias = self.hook_block_bias(bias).squeeze(1) == 0
+        elif isinstance(block_bias, torch.Tensor):
             block_bias = self.hook_block_bias(block_bias)
         return compressed_kv, block_bias
 

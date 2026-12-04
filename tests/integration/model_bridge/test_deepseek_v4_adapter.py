@@ -147,6 +147,41 @@ def test_compression_hooks_match_layer_types(deepseek_v4_case: DeepseekV4Case) -
     assert not any(key.startswith("blocks.2.attn.compressor.indexer") for key in cache)
 
 
+def test_block_bias_edit_hides_compressed_entries(deepseek_v4_case: DeepseekV4Case) -> None:
+    """Setting hook_block_bias to -inf matches hiding every entry in HF's own compressor."""
+
+    def hide_entries(module, args, output):
+        kv, visible = output
+        if visible.dtype == torch.bool:
+            return kv, torch.zeros_like(visible)
+        return kv, torch.full_like(visible, float("-inf"))
+
+    layers = deepseek_v4_case.hf_twin.model.layers
+    handles = [layers[i].self_attn.compressor.register_forward_hook(hide_entries) for i in (1, 2)]
+    try:
+        with torch.no_grad():
+            expected = deepseek_v4_case.hf_twin(deepseek_v4_case.tokens, use_cache=False).logits
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    with torch.no_grad():
+        patched = deepseek_v4_case.bridge.run_with_hooks(
+            deepseek_v4_case.tokens,
+            use_cache=False,
+            fwd_hooks=[
+                (
+                    f"blocks.{layer}.attn.compressor.hook_block_bias",
+                    lambda bias, hook: torch.full_like(bias, float("-inf")),
+                )
+                for layer in (1, 2)
+            ],
+        )
+
+    assert not torch.equal(patched, deepseek_v4_case.hf_logits)
+    torch.testing.assert_close(patched, expected, atol=0, rtol=0)
+
+
 def test_hash_and_topk_moe_hooks_fire(deepseek_v4_case: DeepseekV4Case) -> None:
     _, cache = deepseek_v4_case.bridge.run_with_cache(
         deepseek_v4_case.tokens,
