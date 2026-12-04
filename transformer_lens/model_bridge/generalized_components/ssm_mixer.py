@@ -31,6 +31,16 @@ def _weightless_rms(x: torch.Tensor, eps: float) -> torch.Tensor:
 _SCAN_FNS = ("mamba_selective_scan", "mamba_selective_state_update")
 
 
+def _same_view(tensor: torch.Tensor, other: torch.Tensor) -> bool:
+    """Whether ``tensor`` views ``other``'s elements (a backward hook returns such an alias)."""
+    return tensor is other or (
+        tensor.data_ptr() == other.data_ptr()
+        and tensor.dtype == other.dtype
+        and tensor.shape == other.shape
+        and tensor.stride() == other.stride()
+    )
+
+
 class _DtProjMatmulMode(TorchFunctionMode):
     """Fire ``dt_proj``'s hooks on transformers' inline ``dt_proj.weight @ time_step``."""
 
@@ -56,20 +66,22 @@ class _DtProjMatmulMode(TorchFunctionMode):
         bias = self.linear.bias
         time_step = args[1].transpose(1, 2)
         hooked_in = self.dt_proj.hook_in(time_step)
-        if hooked_in is time_step:  # unedited, or edited in place (a view of args[1])
-            product = func(*args)
-        else:
-            product = func(args[0], hooked_in.transpose(1, 2))
+        # Unedited, hooked_in is a view of args[1], so this is transformers' own product.
+        product = func(args[0], hooked_in.transpose(1, 2))
         full = product if bias is None else product + bias.to(product.dtype)[:, None]
         full = full.transpose(1, 2)
         version = full._version
         hooked_out = self.dt_proj.hook_out(full)
-        if hooked_out is full and full._version == version:
-            # Unedited: return transformers' own product, so the output stays bit-exact.
-            return product
-        edited = hooked_out.transpose(1, 2)
-        # The scan adds the bias again, so hand the edit back without it.
-        return edited if bias is None else edited - bias.to(edited.dtype)[:, None]
+        routed = hooked_out.transpose(1, 2)
+        if bias is not None:
+            # The scan adds the bias again (as on transformers' quantized path), so remove it here.
+            routed = routed - bias.to(routed.dtype)[:, None]
+        if full._version != version or not _same_view(hooked_out, full):
+            return routed
+        # Values unchanged: keep transformers' product (bit-exact), with gradients through routed.
+        if not routed.requires_grad:
+            return product.detach()
+        return product.detach() + (routed - routed.detach())
 
 
 class _DtRoute:

@@ -73,6 +73,15 @@ def _record(store: dict, name: str):
     return hook
 
 
+def _keep(store: dict, name: str):
+    """Keep the hooked tensor itself, so that gradients can be taken with respect to it."""
+
+    def hook(tensor, hook):
+        store[name] = tensor
+
+    return hook
+
+
 def test_route_fires_dt_proj_hooks_bit_exact() -> None:
     mixer, reference, dt_proj = _bridged_inline_mixer()
     seen: dict = {}
@@ -85,6 +94,61 @@ def test_route_fires_dt_proj_hooks_bit_exact() -> None:
     torch.testing.assert_close(seen["in"], time_step, rtol=0.0, atol=0.0)
     # hook_out holds what dt_proj(time_step) returns.
     torch.testing.assert_close(seen["out"], reference.dt_proj(time_step))
+
+
+def test_route_keeps_the_hooked_tensors_in_the_autograd_graph() -> None:
+    mixer, reference, dt_proj = _bridged_inline_mixer()
+    seen: dict = {}
+    dt_proj.hook_in.add_hook(_keep(seen, "in"))
+    dt_proj.hook_out.add_hook(_keep(seen, "out"))
+    time_step = torch.randn(2, 5, RANK, requires_grad=True)
+    with route_dt_proj_matmul(mixer, "dt_proj"):
+        out = mixer(time_step)
+    torch.testing.assert_close(out, reference(time_step), rtol=0.0, atol=0.0)
+    grad_in, grad_out = torch.autograd.grad(out.sum(), [seen["in"], seen["out"]])
+
+    ref_in = time_step.detach().clone().requires_grad_()
+    ref_out = reference.dt_proj(ref_in)
+    ref_grad_in, ref_grad_out = torch.autograd.grad(F.softplus(ref_out).sum(), [ref_in, ref_out])
+    torch.testing.assert_close(grad_in, ref_grad_in)
+    torch.testing.assert_close(grad_out, ref_grad_out)
+
+
+@pytest.mark.parametrize("backward_hook", [False, True], ids=["grad", "backward_hook"])
+def test_route_with_grad_keeps_the_scan_input_bit_exact(monkeypatch, backward_hook) -> None:
+    mixer, reference, dt_proj = _bridged_inline_mixer()
+    mixer.bfloat16()
+    reference.bfloat16()
+    grads: dict = {}
+    if backward_hook:
+        dt_proj.hook_out.add_hook(_record(grads, "out"), dir="bwd")
+    scanned: list = []
+
+    def recording_scan(dt, delta_bias=None, during=None):
+        scanned.append(dt + delta_bias.to(dt.dtype)[..., None])
+        return F.softplus(scanned[-1])
+
+    monkeypatch.setattr(sys.modules[__name__], "mamba_selective_scan", recording_scan)
+    # In bfloat16, ((dt + bias) - bias) + bias differs from dt + bias for a few of these elements.
+    time_step = torch.randn(16, 512, RANK).bfloat16().requires_grad_()
+    with route_dt_proj_matmul(mixer, "dt_proj"):
+        mixer(time_step).sum().backward()
+    reference(time_step)
+    torch.testing.assert_close(scanned[0], scanned[1], rtol=0.0, atol=0.0)
+    if backward_hook:
+        assert grads["out"].shape == (16, 512, CHANNELS)
+
+
+def test_route_detached_hook_out_stops_the_gradient() -> None:
+    mixer, reference, dt_proj = _bridged_inline_mixer()
+    dt_proj.hook_out.add_hook(lambda tensor, hook: tensor.detach())
+    time_step = torch.randn(2, 5, RANK, requires_grad=True)
+    with route_dt_proj_matmul(mixer, "dt_proj"):
+        out = mixer(time_step)
+    torch.testing.assert_close(out, reference(time_step), rtol=0.0, atol=0.0)
+    out.sum().backward()
+    assert time_step.grad is None
+    assert dt_proj.original_component.weight.grad is None
 
 
 def test_route_finds_the_scan_behind_a_wrapped_forward() -> None:
@@ -311,6 +375,31 @@ def test_hf_mixer_dt_proj_hooks_bit_exact(arch, build) -> None:
     assert seen["in"].shape == (2, 7, linear.in_features)
     assert seen["out"].shape == (2, 7, linear.out_features)
     torch.testing.assert_close(seen["out"], F.linear(seen["in"], linear.weight, linear.bias))
+
+
+@pytest.mark.parametrize("arch,build", HF_MIXERS)
+def test_hf_mixer_dt_proj_hook_gradients_match_hf(arch, build) -> None:
+    torch.manual_seed(0)
+    hf_module = build().eval()
+    reference = copy.deepcopy(hf_module)
+    bridge = _wire(arch, hf_module)
+    seen: dict = {}
+    bridge.dt_proj.hook_in.add_hook(_keep(seen, "in"))
+    bridge.dt_proj.hook_out.add_hook(_keep(seen, "out"))
+
+    x = torch.randn(2, 7, 32)
+    out = bridge(x)
+    expected = reference(x)
+    torch.testing.assert_close(out, expected, rtol=0.0, atol=0.0)
+    grad_in, grad_out = torch.autograd.grad(out.sum(), [seen["in"], seen["out"]])
+    expected.sum().backward()
+
+    # By the chain rule through dt_proj, the hooked gradients give HF's dt_proj gradients.
+    linear = reference.dt_proj
+    weight_grad = torch.einsum("bsc,bsr->cr", grad_out, seen["in"])
+    torch.testing.assert_close(weight_grad, linear.weight.grad)
+    torch.testing.assert_close(grad_out.sum(dim=(0, 1)), linear.bias.grad)
+    torch.testing.assert_close(grad_in, grad_out @ linear.weight)
 
 
 @pytest.mark.parametrize("arch,build", HF_MIXERS)
