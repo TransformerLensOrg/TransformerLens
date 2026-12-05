@@ -78,8 +78,8 @@ class FactoredMatrix:
     Class to represent low rank factored matrices, where the matrix is represented as a product of two matrices. Has utilities for efficient calculation of eigenvalues, norm and SVD.
     """
 
-    # (A, version of A, B, version of B, svd result); see svd(). Class default so instances
-    # unpickled from versions without this attribute still work.
+    # (A, version of A, B, version of B, with_grad, svd result); see svd(). Class default so
+    # instances unpickled from versions without this attribute still work.
     _svd_cache: Optional[Tuple[Any, ...]] = None
 
     def __init__(
@@ -276,24 +276,34 @@ class FactoredMatrix:
         """Singular Value Decomposition: returns ``(U, S, V)`` such that ``U @ S.diag() @ V.transpose(-2, -1) == M``.
 
         The result is cached on the instance and recomputed if a factor is replaced or modified in
-        place (tracked via ``Tensor._version``; edits through ``.data`` are not detected). Inference
-        tensors have no version counter, so for those only replacing a factor is detected. Edits
-        through memory shared with a numpy array (``torch.from_numpy``) are not detected either.
-        Differentiable calls compute a fresh autograd graph.
+        place (tracked via ``Tensor._version``; edits through ``.data`` are not detected), or if a
+        differentiable call hits a result cached without an autograd graph (for example from
+        ``torch.no_grad()``). Inference tensors have no version counter, so for those only
+        replacing a factor is detected. Edits through memory shared with a numpy array
+        (``torch.from_numpy``) are not detected either.
         """
         A, B = self.A, self.B
-        if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
-            return self._svd_compute()
+        # Non-Tensor duck types (e.g. __torch_function__ wrappers) may lack requires_grad;
+        # assume True when absent so a grad-enabled call does not reuse a no_grad cache entry.
+        needs_grad = torch.is_grad_enabled() and (
+            bool(getattr(A, "requires_grad", True)) or bool(getattr(B, "requires_grad", True))
+        )
 
         # Cache lives on the instance (frees with it). It keeps the factors themselves, not ids,
         # so a freed-and-reused id can't give a false hit.
         vA, vB = _version_counter(A), _version_counter(B)
         if self._svd_cache is not None:
-            cA, cvA, cB, cvB, result = self._svd_cache
-            if cA is A and cB is B and cvA == vA and cvB == vB:
+            cA, cvA, cB, cvB, cached_with_grad, result = self._svd_cache
+            if (
+                cA is A
+                and cB is B
+                and cvA == vA
+                and cvB == vB
+                and (cached_with_grad or not needs_grad)
+            ):
                 return result
         result = self._svd_compute()
-        self._svd_cache = (A, vA, B, vB, result)
+        self._svd_cache = (A, vA, B, vB, needs_grad, result)
         return result
 
     @property
