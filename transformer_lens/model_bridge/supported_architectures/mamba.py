@@ -28,6 +28,9 @@ class MambaArchitectureAdapter(ArchitectureAdapter):
     applicable_phases: list[int] = [1, 2, 3, 4]
     fold_ln_unfolded_norms = {"norm": "fold_ln has no path into the SSM mixer's in_proj"}
 
+    # HF's prepare_inputs_for_generation drops it after the prompt.
+    stateful_decode_takes_attention_mask: bool = False
+
     def __init__(self, cfg: Any) -> None:
         super().__init__(cfg)
 
