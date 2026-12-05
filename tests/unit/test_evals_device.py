@@ -92,3 +92,12 @@ def test_evaluate_forwards_its_device_to_evaluate_on_dataset(monkeypatch) -> Non
     assert set(losses) == {"stub_loss"}
     assert model.seen_devices
     assert all(device.type == "cpu" for device in model.seen_devices)
+
+
+def test_evaluate_on_dataset_truncate_caps_the_batch_count() -> None:
+    """``truncate=n`` scores n batches, not n + 1."""
+    model = StubModel()
+
+    evaluate_on_dataset(model, make_loader(n_batches=10), truncate=3)
+
+    assert len(model.seen_devices) == 3
