@@ -1,7 +1,8 @@
 """Download-free integration tests for the DeepSeek V4 architecture adapter."""
 
 import copy
-from typing import NamedTuple
+import warnings
+from typing import Callable, NamedTuple
 
 import pytest
 import torch
@@ -147,37 +148,91 @@ def test_compression_hooks_match_layer_types(deepseek_v4_case: DeepseekV4Case) -
     assert not any(key.startswith("blocks.2.attn.compressor.indexer") for key in cache)
 
 
-def test_block_bias_edit_hides_compressed_entries(deepseek_v4_case: DeepseekV4Case) -> None:
-    """Setting hook_block_bias to -inf matches hiding every entry in HF's own compressor."""
+def _hide_every_entry(visible: torch.Tensor) -> torch.Tensor:
+    if visible.dtype == torch.bool:
+        return torch.zeros_like(visible)
+    return torch.full_like(visible, float("-inf"))
 
-    def hide_entries(module, args, output):
-        kv, visible = output
-        if visible.dtype == torch.bool:
-            return kv, torch.zeros_like(visible)
-        return kv, torch.full_like(visible, float("-inf"))
 
-    layers = deepseek_v4_case.hf_twin.model.layers
-    handles = [layers[i].self_attn.compressor.register_forward_hook(hide_entries) for i in (1, 2)]
+def _reveal_entry_0_to_position_0(visible: torch.Tensor) -> torch.Tensor:
+    visible = visible.clone()
+    if visible.dtype == torch.bool:
+        visible[:, 0, 0] = True
+    else:
+        visible[:, :, 0, 0] = 0
+    return visible
+
+
+def _hf_logits_with_compressor_edit(
+    case: DeepseekV4Case, edit: Callable[[torch.Tensor], torch.Tensor]
+) -> torch.Tensor:
+    """Logits of the unbridged twin with ``edit`` applied to each compressor's mask or bias."""
+    layers = case.hf_twin.model.layers
+    handles = [
+        layers[i].self_attn.compressor.register_forward_hook(
+            lambda module, args, output: (output[0], edit(output[1]))
+        )
+        for i in (1, 2)
+    ]
     try:
         with torch.no_grad():
-            expected = deepseek_v4_case.hf_twin(deepseek_v4_case.tokens, use_cache=False).logits
+            return case.hf_twin(case.tokens, use_cache=False).logits
     finally:
         for handle in handles:
             handle.remove()
 
-    with torch.no_grad():
-        patched = deepseek_v4_case.bridge.run_with_hooks(
-            deepseek_v4_case.tokens,
+
+def _bridge_logits_with_bias_edit(
+    case: DeepseekV4Case, edit: Callable[[torch.Tensor], torch.Tensor]
+) -> tuple[torch.Tensor, int]:
+    """Logits with ``edit`` applied to hook_block_bias, and how many warnings name that hook."""
+    with warnings.catch_warnings(record=True) as caught, torch.no_grad():
+        warnings.simplefilter("always")
+        logits = case.bridge.run_with_hooks(
+            case.tokens,
             use_cache=False,
             fwd_hooks=[
-                (
-                    f"blocks.{layer}.attn.compressor.hook_block_bias",
-                    lambda bias, hook: torch.full_like(bias, float("-inf")),
-                )
+                (f"blocks.{layer}.attn.compressor.hook_block_bias", lambda bias, hook: edit(bias))
                 for layer in (1, 2)
             ],
         )
+    return logits, sum("hook_block_bias" in str(warning.message) for warning in caught)
 
+
+@pytest.mark.parametrize(
+    "edit", [_hide_every_entry, _reveal_entry_0_to_position_0], ids=["hide", "reveal"]
+)
+def test_block_bias_edit_matches_hf_compressor(
+    deepseek_v4_case: DeepseekV4Case, edit: Callable[[torch.Tensor], torch.Tensor]
+) -> None:
+    """Hiding or revealing entries through hook_block_bias matches HF's compressor edited alike."""
+    _, cache = deepseek_v4_case.bridge.run_with_cache(deepseek_v4_case.tokens, use_cache=False)
+    for layer in (1, 2):
+        assert cache[f"blocks.{layer}.attn.compressor.hook_block_bias"][0, 0, 0, 0] == float("-inf")
+
+    expected = _hf_logits_with_compressor_edit(deepseek_v4_case, edit)
+    patched, warned = _bridge_logits_with_bias_edit(deepseek_v4_case, edit)
+
+    assert warned == 0
+    assert not torch.equal(patched, deepseek_v4_case.hf_logits)
+    torch.testing.assert_close(patched, expected, atol=0, rtol=0)
+
+
+def test_block_bias_shift_is_carried_or_warns(deepseek_v4_case: DeepseekV4Case) -> None:
+    """Below 5.26 ``bias + 2`` shifts the scores; on 5.26 the mask cannot carry it, so it warns."""
+    hf_formats: list[torch.dtype] = []
+
+    def shift_in_hf(visible: torch.Tensor) -> torch.Tensor:
+        hf_formats.append(visible.dtype)
+        if visible.dtype == torch.bool:
+            # What the bridge applies: only entries still at 0 stay visible, and none are.
+            return torch.zeros_like(visible)
+        return visible + 2
+
+    expected = _hf_logits_with_compressor_edit(deepseek_v4_case, shift_in_hf)
+    patched, warned = _bridge_logits_with_bias_edit(deepseek_v4_case, lambda bias: bias + 2)
+
+    assert warned == hf_formats.count(torch.bool)
     assert not torch.equal(patched, deepseek_v4_case.hf_logits)
     torch.testing.assert_close(patched, expected, atol=0, rtol=0)
 
