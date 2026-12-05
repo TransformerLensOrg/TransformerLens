@@ -438,6 +438,33 @@ class TestVerificationHistory:
 
 
 class TestApi:
+    def test_get_unsupported_architectures_orders_by_model_count(
+        self, registry_data_dir, monkeypatch
+    ):
+        """The gaps report is stored in relevancy order; the API documents model-count order."""
+        from transformer_lens.tools.model_registry import api
+
+        relevancy_ordered = {
+            "generated_at": "2026-01-01",
+            "scan_info": {"total_scanned": 100, "task_filter": "text-generation"},
+            "total_unsupported_architectures": 3,
+            "total_unsupported_models": 90,
+            "gaps": [
+                {"architecture_id": "A", "total_models": 10, "relevancy_score": 90.0},
+                {"architecture_id": "B", "total_models": 50, "relevancy_score": 80.0},
+                {"architecture_id": "C", "total_models": 30, "relevancy_score": 70.0},
+            ],
+        }
+        (registry_data_dir / "architecture_gaps.json").write_text(json.dumps(relevancy_ordered))
+        monkeypatch.setattr(api, "_DATA_DIR", registry_data_dir)
+        api.clear_cache()
+
+        gaps = api.get_unsupported_architectures()
+        assert [g.architecture_id for g in gaps] == ["B", "C", "A"]
+
+        top_two = api.get_unsupported_architectures(top_n=2)
+        assert [g.architecture_id for g in top_two] == ["B", "C"]
+
     def test_get_supported_models(self, registry_data_dir, monkeypatch):
         from transformer_lens.tools.model_registry import api
 
