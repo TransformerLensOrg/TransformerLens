@@ -122,6 +122,8 @@ class BlockBridge(GeneralizedComponent):
         self._original_block_forward: Optional[Callable[..., Any]] = None
         self._capture_hooks_wired: bool = False
         self._capture_hook_handles: list[torch.utils.hooks.RemovableHandle] = []
+        # True while this block's own forward runs, so a standalone ln2 call is left alone.
+        self._in_block_forward: bool = False
         # Fallback for _read_use_hook_mlp_in when block.config is None.
         self._use_hook_mlp_in: bool = False
         self.mlp_reads_resid_directly = mlp_reads_resid_directly or post_norm_only_mlp
@@ -188,6 +190,13 @@ class BlockBridge(GeneralizedComponent):
             handle = ln1.register_forward_pre_hook(self._capture_pre_ln1)
             self._capture_hook_handles.append(handle)
 
+        # Registered before the hook_mlp_in capture so it records the residual
+        # itself, not a tensor a hook_mlp_in hook returned.
+        resid_mid_norm = self._resid_mid_norm()
+        if resid_mid_norm is not None:
+            handle = resid_mid_norm.register_forward_pre_hook(self._capture_resid_mid)
+            self._capture_hook_handles.append(handle)
+
         # hook_mlp_in must capture the MLP-branch entry point: ln2's input on
         # pre-norm blocks, the MLP's own input on post-norm blocks (where ln2
         # follows the MLP and its input is the raw MLP output).
@@ -206,7 +215,25 @@ class BlockBridge(GeneralizedComponent):
             return None
         return target
 
+    def _resid_mid_norm(self) -> Optional[torch.nn.Module]:
+        """The norm whose ``hook_in`` is ``hook_resid_mid``; None when the alias points elsewhere."""
+        from transformer_lens.model_bridge.generalized_components.normalization import (
+            NormalizationBridge,
+        )
+
+        target = self.hook_aliases.get("hook_resid_mid")
+        if not isinstance(target, str) or not target.endswith(".hook_in"):
+            return None
+        norm = self.submodules.get(target[: -len(".hook_in")]) if self.submodules else None
+        if not isinstance(norm, NormalizationBridge) or norm.original_component is None:
+            return None
+        return norm
+
     # Bound-method hooks (not closures): torch.compile traces them, and deepcopy rebinds them.
+    def _capture_resid_mid(self, module: torch.nn.Module, args: tuple) -> None:
+        if self._in_block_forward and args and isinstance(args[0], torch.Tensor):
+            module._resid_mid_residual = args[0]
+
     def _capture_pre_ln1(self, _module: torch.nn.Module, args: tuple) -> None:
         if args and isinstance(args[0], torch.Tensor):
             self.attn._captured_pre_ln_residual = args[0]
@@ -268,9 +295,11 @@ class BlockBridge(GeneralizedComponent):
         # This prevents errors when passing encoder-specific params to decoder-only models
         filtered_kwargs = self._filter_kwargs_for_forward(kwargs, len(args))
 
+        object.__setattr__(self, "_in_block_forward", True)
         try:
             output = self.original_component(*args, **filtered_kwargs)
         finally:
+            object.__setattr__(self, "_in_block_forward", False)
             self._clear_attention_capture()
         force_tuple_for_bare_tensor = self._is_standalone_hidden_state_call(args, filtered_kwargs)
         return self._apply_output_hook(
