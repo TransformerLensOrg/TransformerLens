@@ -194,7 +194,9 @@ def get_unsupported_architectures(
     if min_models > 0:
         gaps = [g for g in gaps if g.total_models >= min_models]
 
-    # Already sorted by total_models descending in the report
+    # The report is stored in relevancy order; this API promises model-count order.
+    # The sort is stable, so architectures with equal counts keep their relevancy order.
+    gaps = sorted(gaps, key=lambda g: g.total_models, reverse=True)
     if top_n is not None:
         gaps = gaps[:top_n]
 
