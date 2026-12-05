@@ -1,7 +1,10 @@
 """Wrap-don't-reimplement bridge for HF's MambaMixer (Mamba-1), plus S6 effective attention."""
-from typing import Any, NamedTuple, Optional
+import contextlib
+import threading
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional
 
 import torch
+from torch.overrides import TorchFunctionMode
 
 from transformer_lens.ActivationCache import ActivationCache
 from transformer_lens.hook_points import HookPoint
@@ -9,6 +12,7 @@ from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
 )
 from transformer_lens.model_bridge.generalized_components.depthwise_conv1d import (
+    hf_forward_globals,
     route_causal_conv1d,
 )
 from transformer_lens.model_bridge.generalized_components.ssm_protocol import (
@@ -21,6 +25,182 @@ def _weightless_rms(x: torch.Tensor, eps: float) -> torch.Tensor:
     dtype = x.dtype
     x = x.float()
     return (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)).to(dtype)
+
+
+# Defined in transformers' modeling_mamba, modeling_falcon_mamba and modeling_jamba from 5.15.
+_SCAN_FNS = ("mamba_selective_scan", "mamba_selective_state_update")
+# Integer dtypes of each width, to compare floating-point tensors bit for bit.
+_BITS = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+
+
+def _unchanged(tensor: torch.Tensor, before: torch.Tensor) -> bool:
+    """Whether ``tensor`` holds ``before``'s bits (unlike ``torch.equal``, NaN matches itself)."""
+    if tensor.shape != before.shape or tensor.dtype != before.dtype:
+        return False
+    bits = _BITS[before.element_size()]
+    return torch.equal(tensor.view(bits), before.view(bits))
+
+
+class _DtProjMatmulMode(TorchFunctionMode):
+    """Fire ``dt_proj``'s hooks on transformers' inline ``dt_proj.weight @ time_step``."""
+
+    _MATMULS = frozenset({torch.matmul, torch.Tensor.matmul, torch.Tensor.__matmul__})
+
+    def __init__(self, dt_proj: GeneralizedComponent, linear: torch.nn.Linear) -> None:
+        super().__init__()
+        self.dt_proj = dt_proj
+        self.linear = linear
+        self.fired = False
+
+    def __torch_function__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+        kwargs = kwargs or {}
+        if (
+            func not in self._MATMULS
+            or kwargs
+            or len(args) != 2
+            or args[0] is not self.linear.weight
+            or not isinstance(args[1], torch.Tensor)
+            or args[1].dim() != 3
+            # A forward started from a hook inside this one owns its own product.
+            or _thread_dt_routes()[-1].mode is not self
+        ):
+            return func(*args, **kwargs)
+        # The mode is off inside this method, so the hooks run unintercepted.
+        result = self._hooked_product(func, args)
+        self.fired = True
+        return result
+
+    def _hooked_product(self, func: Any, args: Any) -> Any:
+        """Fire the hooks on ``args[0] @ args[1]`` and return what the scan gets in its place."""
+        bias = self.linear.bias
+        time_step = args[1].transpose(1, 2)
+        hooked_in = self.dt_proj.hook_in(time_step)
+        # Unedited, hooked_in is a view of args[1], so this is transformers' own product.
+        product = func(args[0], hooked_in.transpose(1, 2))
+        full = product if bias is None else product + bias.to(product.dtype)[:, None]
+        full = full.transpose(1, 2)
+        # Compare values: inference tensors have no version counter, and .data edits do not move it.
+        before = full.detach().clone()
+        hooked_out = self.dt_proj.hook_out(full)
+        routed = hooked_out.transpose(1, 2)
+        if bias is not None:
+            # The scan adds the bias again (as on transformers' quantized path), so remove it here.
+            routed = routed - bias.to(routed.dtype)[:, None]
+        if not _unchanged(hooked_out, before):
+            return routed
+        # Values unchanged: keep transformers' product (bit-exact), with gradients through routed.
+        if not routed.requires_grad:
+            return product.detach()
+        return product.detach() + (routed - routed.detach())
+
+
+class _DtRoute:
+    """One ``route_dt_proj_matmul`` context: its mode, active on this thread until the scan."""
+
+    def __init__(self, namespace: Dict[str, Any], mode: _DtProjMatmulMode) -> None:
+        self.namespace = namespace
+        self.mode = mode
+        self.active = False
+
+    def enter(self) -> None:
+        self.mode.__enter__()
+        self.active = True
+
+    def leave(self) -> None:
+        if self.active:
+            self.active = False
+            self.mode.__exit__(None, None, None)
+
+
+class _InstalledScanDispatch:
+    """The stand-ins for one modeling file's scan functions while any route uses them."""
+
+    def __init__(self, namespace: Dict[str, Any], originals: Dict[str, Callable[..., Any]]) -> None:
+        self.originals = originals
+        self.users = 0
+        self.functions = {name: self._leaving(namespace, scan) for name, scan in originals.items()}
+
+    @staticmethod
+    def _leaving(namespace: Dict[str, Any], scan: Callable[..., Any]) -> Callable[..., Any]:
+        def dispatch(*args: Any, **kwargs: Any) -> Any:
+            # Leave only the calling forward's route: this thread's innermost, once it has fired.
+            routes = _thread_dt_routes()
+            if routes and routes[-1].namespace is namespace and routes[-1].mode.fired:
+                routes[-1].leave()
+            return scan(*args, **kwargs)
+
+        return dispatch
+
+
+_SCAN_LOCK = threading.Lock()
+# Keyed by id() of the modeling file's globals.
+_INSTALLED_SCANS: Dict[int, _InstalledScanDispatch] = {}
+_DT_THREAD_STATE = threading.local()
+
+
+def _thread_dt_routes() -> List[_DtRoute]:
+    routes = getattr(_DT_THREAD_STATE, "routes", None)
+    if routes is None:
+        routes = []
+        _DT_THREAD_STATE.routes = routes
+    return routes
+
+
+def _install_scan_dispatch(namespace: Dict[str, Any]) -> Optional[_InstalledScanDispatch]:
+    with _SCAN_LOCK:
+        installed = _INSTALLED_SCANS.get(id(namespace))
+        if installed is None:
+            originals = {
+                name: namespace[name] for name in _SCAN_FNS if callable(namespace.get(name))
+            }
+            if not originals:
+                return None
+            installed = _InstalledScanDispatch(namespace, originals)
+            namespace.update(installed.functions)
+            _INSTALLED_SCANS[id(namespace)] = installed
+        installed.users += 1
+        return installed
+
+
+def _release_scan_dispatch(namespace: Dict[str, Any], installed: _InstalledScanDispatch) -> None:
+    with _SCAN_LOCK:
+        installed.users -= 1
+        if installed.users == 0:
+            del _INSTALLED_SCANS[id(namespace)]
+            for name, function in installed.functions.items():
+                # Leave alone a function that someone else has put there since.
+                if namespace.get(name) is function:
+                    namespace[name] = installed.originals[name]
+
+
+@contextlib.contextmanager
+def route_dt_proj_matmul(hf_module: Any, dt_proj_attr: str = "dt_proj") -> Iterator[None]:
+    """While active, fire the ``dt_proj`` bridge's hooks on transformers' inline product."""
+    dt_proj = getattr(hf_module, dt_proj_attr, None)
+    linear = getattr(dt_proj, "original_component", None)
+    namespace = hf_forward_globals(hf_module)
+    if (
+        namespace is None
+        or not isinstance(dt_proj, GeneralizedComponent)
+        or not isinstance(linear, torch.nn.Linear)
+    ):
+        yield
+        return
+    installed = _install_scan_dispatch(namespace)
+    if installed is None:
+        yield
+        return
+
+    route = _DtRoute(namespace, _DtProjMatmulMode(dt_proj, linear))
+    routes = _thread_dt_routes()
+    routes.append(route)
+    try:
+        route.enter()
+        yield
+    finally:
+        route.leave()
+        routes.remove(route)
+        _release_scan_dispatch(namespace, installed)
 
 
 class _S6Terms(NamedTuple):
@@ -42,6 +222,8 @@ class SSMMixerBridge(SSMStateHookMixin, GeneralizedComponent):
 
     Decode-step caveat: ``conv1d.hook_out`` fires only on prefill during
     stateful generation; see ``DepthwiseConv1DBridge`` for the reason.
+
+    transformers >= 5.15 computes ``dt_proj``'s matmul inline; ``route_dt_proj_matmul`` hooks it.
     """
 
     hook_aliases = {
@@ -87,7 +269,9 @@ class SSMMixerBridge(SSMStateHookMixin, GeneralizedComponent):
         else:
             # transformers >= 5.15 calls a module-level causal_conv1d_fn with
             # conv1d's weight; route it through the conv1d bridge so its hooks fire.
-            with route_causal_conv1d(self.original_component, "conv1d"):
+            with route_causal_conv1d(self.original_component, "conv1d"), route_dt_proj_matmul(
+                self.original_component, "dt_proj"
+            ):
                 output = self.original_component(*args, **kwargs)
 
         # Hook the primary output tensor, preserving tuple structure

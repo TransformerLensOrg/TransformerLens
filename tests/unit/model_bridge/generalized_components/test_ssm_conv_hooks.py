@@ -8,6 +8,7 @@ mixer checks the routing on any transformers; the real HF mixers must stay bit-e
 from __future__ import annotations
 
 import copy
+import functools
 import sys
 import threading
 
@@ -60,9 +61,14 @@ class _KernelStyleMixer(torch.nn.Module):
         return causal_conv1d_fn(x, conv.weight.squeeze(1), conv.bias, activation="silu", **kwargs)
 
 
-def _bridged_kernel_style_mixer():
+class _WrappedForwardMixer(_KernelStyleMixer):
+    # inspect.unwrap cannot see through this, as with force_accelerate_hooks on transformers 5.15.
+    forward = functools.partialmethod(_KernelStyleMixer.forward)
+
+
+def _bridged_kernel_style_mixer(mixer_cls=_KernelStyleMixer):
     torch.manual_seed(0)
-    mixer = _KernelStyleMixer()
+    mixer = mixer_cls()
     reference = copy.deepcopy(mixer)
     conv = DepthwiseConv1DBridge(name="conv1d")
     conv.set_original_component(mixer.conv1d)
@@ -99,6 +105,17 @@ def test_route_patch_on_conv_hook_out_reaches_the_output() -> None:
         out = mixer(x)
     torch.testing.assert_close(out, torch.zeros_like(out), rtol=0.0, atol=0.0)
     assert not torch.equal(out, reference(x))
+
+
+def test_route_finds_the_function_behind_a_wrapped_forward() -> None:
+    mixer, reference, conv = _bridged_kernel_style_mixer(_WrappedForwardMixer)
+    seen: dict = {}
+    conv.hook_out.add_hook(_record(seen, "out"))
+    x = torch.randn(2, 6, 5)
+    with torch.no_grad(), route_causal_conv1d(mixer, "conv1d"):
+        out = mixer(x)
+    torch.testing.assert_close(out, reference(x), rtol=0.0, atol=0.0)
+    assert seen["out"].shape == (2, 6, 5 + 4 - 1)
 
 
 def test_route_leaves_other_convs_and_the_module_function_alone() -> None:
