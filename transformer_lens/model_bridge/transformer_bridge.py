@@ -5035,7 +5035,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         )
         # Without a tokenizer, HF takes the pad id from the model's generation_config.
         if self.tokenizer is not None:
-            generation_kwargs["pad_token_id"] = self.tokenizer.eos_token_id
+            generation_kwargs.setdefault("pad_token_id", self.tokenizer.eos_token_id)
         # Temperature only matters when sampling. Whisper's generate samples whenever a
         # temperature above 0 is passed, so a greedy call must not send one.
         if do_sample:
@@ -5054,8 +5054,19 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             generation_kwargs["eos_token_id"] = (
                 eos_token_id if isinstance(eos_token_id, int) else list(eos_token_id)
             )
-        elif self.tokenizer is not None and self.tokenizer.eos_token_id is not None:
-            generation_kwargs["eos_token_id"] = self.tokenizer.eos_token_id
+        else:
+            tokenizer_eos = self.tokenizer.eos_token_id if self.tokenizer is not None else None
+            cfg_eos = getattr(self.cfg, "eos_token_id", None)
+            if cfg_eos is None:
+                stop_ids = []
+            elif isinstance(cfg_eos, int):
+                stop_ids = [cfg_eos]
+            else:
+                stop_ids = list(cfg_eos)
+            if tokenizer_eos is not None and tokenizer_eos not in stop_ids:
+                stop_ids.append(tokenizer_eos)
+            if stop_ids:
+                generation_kwargs["eos_token_id"] = stop_ids[0] if len(stop_ids) == 1 else stop_ids
 
         if pixel_values is not None:
             generation_kwargs["pixel_values"] = pixel_values
