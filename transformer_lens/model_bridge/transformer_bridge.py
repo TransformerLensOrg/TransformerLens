@@ -3462,6 +3462,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                                 **forward_kwargs,
                             )
                         else:
+                            if not self.adapter.stateful_decode_takes_attention_mask:
+                                forward_kwargs.pop("attention_mask", None)
                             input_seq_pos = input_tokens.shape[1] + gen_step_idx - 1
                             cache_position = torch.tensor([input_seq_pos], device=self.cfg.device)
                             forward_kwargs["cache_position"] = cache_position

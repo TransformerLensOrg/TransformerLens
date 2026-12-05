@@ -93,6 +93,9 @@ class ArchitectureAdapter:
     # would silently corrupt results rather than be masked out.
     supports_batched_generation: bool = True
 
+    # Whether stateful decode steps get the attention mask (HF's Mamba and Mamba-2 drop it).
+    stateful_decode_takes_attention_mask: bool = True
+
     # Whether ALiBi distances come from absolute column indexes rather than the
     # attention mask (MPT), so a masked column before an attended one shifts them.
     alibi_from_column_index: bool = False
