@@ -79,6 +79,10 @@ class NormalizationBridge(GeneralizedComponent):
         self.use_native_layernorm_autograd = use_native_layernorm_autograd
         self._uses_rms_norm_override = uses_rms_norm
         self._uses_weight_offset_override = uses_weight_offset
+        # The residual tensor this norm reads when hook_resid_mid aliases its hook_in,
+        # set per call by BlockBridge. HF adds the residual from its own reference to
+        # this tensor, so an edit returned by the hook is written back into it.
+        self._resid_mid_residual: Optional[torch.Tensor] = None
 
     @property
     def uses_rms_norm(self) -> bool:
@@ -128,7 +132,18 @@ class NormalizationBridge(GeneralizedComponent):
                 f"Original component not set for {self.name}. Call set_original_component() first."
             )
         assert self.config is not None
-        hidden_states = self.hook_in(hidden_states)
+        residual, self._resid_mid_residual = self._resid_mid_residual, None
+        hook_in = self.hook_in
+        if (
+            residual is not None
+            and hidden_states is residual
+            and (hook_in.fwd_hooks or hook_in.bwd_hooks)
+        ):
+            # Hooks get a copy, so the write-back never overwrites a tensor autograd saved,
+            # and a backward hook sees the residual path's gradient as well as the MLP's.
+            hidden_states.copy_(hook_in(hidden_states.clone()))
+        else:
+            hidden_states = hook_in(hidden_states)
         if self.use_native_layernorm_autograd:
             result = self._hf_autograd_forward_with_hooks(hidden_states)
         elif hasattr(self.config, "layer_norm_folding") and self.config.layer_norm_folding:
