@@ -857,9 +857,20 @@ def test_shortformer_forward_matches_reference():
         )
 
 
-def test_shortformer_keeps_positions_out_of_the_residual_stream():
-    """Positions reach every layer's query/key inputs and nothing else."""
-    bridge = TransformerBridge.boot_native(_shortformer_cfg())
+def _randomise_norms(bridge: TransformerBridge) -> None:
+    # Fresh norms are the identity, under which a misplaced position or scale is invisible.
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for name, param in bridge.original_model.named_parameters():
+            if ".ln" in name or name.startswith("ln_out"):
+                param.add_(0.5 * torch.randn_like(param))
+
+
+@pytest.mark.parametrize("normalization_type", [None, "LN"])
+def test_shortformer_keeps_positions_out_of_the_residual_stream(normalization_type):
+    """Positions reach every layer's query/key inputs, after ln1, and nothing else."""
+    bridge = TransformerBridge.boot_native(_shortformer_cfg(normalization_type=normalization_type))
+    _randomise_norms(bridge)
     tokens = torch.tensor([[1, 5, 3, 5, 2, 7]])
     with torch.no_grad():
         _, cache = bridge.run_with_cache(tokens)
@@ -868,9 +879,24 @@ def test_shortformer_keeps_positions_out_of_the_residual_stream():
     torch.testing.assert_close(cache["blocks.0.hook_resid_pre"], cache["hook_embed"])
     for layer in range(bridge.cfg.n_layers):
         resid_pre = cache[f"blocks.{layer}.hook_resid_pre"]
-        torch.testing.assert_close(cache[f"blocks.{layer}.attn.v.hook_in"], resid_pre)
-        torch.testing.assert_close(cache[f"blocks.{layer}.attn.q.hook_in"], resid_pre + pos_embed)
-        torch.testing.assert_close(cache[f"blocks.{layer}.attn.k.hook_in"], resid_pre + pos_embed)
+        if normalization_type is None:
+            normed = resid_pre
+        else:
+            ln1 = bridge.blocks[layer].ln1.original_component
+            assert isinstance(ln1, torch.nn.LayerNorm)
+            assert not torch.allclose(ln1.weight, torch.ones_like(ln1.weight))
+            assert not torch.allclose(ln1.bias, torch.zeros_like(ln1.bias))
+            normed = torch.nn.functional.layer_norm(
+                resid_pre, (bridge.cfg.d_model,), ln1.weight, ln1.bias, ln1.eps
+            )
+        torch.testing.assert_close(cache[f"blocks.{layer}.ln1.hook_out"], normed)
+        torch.testing.assert_close(cache[f"blocks.{layer}.attn.v.hook_in"], normed)
+        torch.testing.assert_close(cache[f"blocks.{layer}.attn.q.hook_in"], normed + pos_embed)
+        torch.testing.assert_close(cache[f"blocks.{layer}.attn.k.hook_in"], normed + pos_embed)
+        torch.testing.assert_close(
+            cache[f"blocks.{layer}.hook_resid_post"],
+            resid_pre + cache[f"blocks.{layer}.hook_attn_out"],
+        )
 
 
 def test_shortformer_input_to_embed_round_trip():
@@ -892,6 +918,7 @@ def test_shortformer_input_to_embed_round_trip():
 def test_shortformer_compatibility_mode_preserves_predictions(normalization_type):
     cfg = _shortformer_cfg(normalization_type=normalization_type, attn_only=False)
     bridge = TransformerBridge.boot_native(cfg)
+    _randomise_norms(bridge)
     tokens = torch.tensor([[1, 5, 3, 5, 2, 7], [4, 4, 0, 9, 9, 1]])
     with torch.no_grad():
         before = bridge(tokens).log_softmax(-1)

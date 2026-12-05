@@ -139,6 +139,15 @@ def test_use_attn_result_matches_cache_results(cache):
         )
 
 
+def test_head_results_on_a_one_token_cache_without_a_batch_dim(pair):
+    """remove_batch_dim squeezes a one-token router output to [num_experts]."""
+    bridge, _ = pair
+    with torch.no_grad():
+        _, kept = bridge.run_with_cache(TOKENS[:1, :1])
+        _, squeezed = bridge.run_with_cache(TOKENS[:1, :1], remove_batch_dim=True)
+    torch.testing.assert_close(squeezed.stack_head_results(), kept.stack_head_results()[:, 0])
+
+
 def test_greedy_generate_matches_hf(pair):
     bridge, ref = pair
     prompt = TOKENS[:1, :3]

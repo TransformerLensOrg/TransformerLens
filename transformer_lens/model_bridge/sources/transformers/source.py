@@ -38,7 +38,9 @@ from transformer_lens.utilities.multi_gpu import (
     count_unique_devices,
     find_embedding_device,
     find_misplaced_modules,
+    first_parameter_device,
     is_mixed_offload_gpu,
+    maybe_cast_floating_buffers,
     maybe_cast_floating_params,
     model_floating_dtype,
     place_on_device,
@@ -139,7 +141,8 @@ def boot(
             ``hf_model`` skips this routing.
         hf_config_overrides: Optional overrides applied to the HuggingFace config before model load.
         device: The device to use. If None, will be determined automatically. Mutually exclusive
-            with ``device_map``.
+            with ``device_map``. An explicit device moves a pre-loaded ``hf_model`` unless a
+            ``device_map`` or quantizer owns its placement.
         dtype: The dtype to load or cast the model to. ``None`` means float32 for a fresh
             load and, for a pre-loaded ``hf_model``, the dtype it already has. After boot,
             ``cfg.dtype`` reports the parameters' actual dtype.
@@ -147,7 +150,7 @@ def boot(
         load_weights: If False, build the model with ``from_config`` instead of loading the
             checkpoint: real parameters with the architecture's random initialisation, moved to
             ``device``, built in ``dtype`` and in evaluation mode, as with loaded weights.
-            ``device_map`` is not applied; the parameters stay on the CPU.
+            ``device_map`` is not applied; the parameters stay on torch's default device.
         model_class: Optional HuggingFace model class to use instead of the default auto-detected
             class. When the class name matches a key in SUPPORTED_ARCHITECTURES, the corresponding
             adapter is selected automatically (e.g., BertForNextSentencePrediction).
@@ -302,8 +305,7 @@ def boot(
         hf_config.__dict__.update(hf_config_overrides)
     architecture = determine_architecture_from_hf_config(hf_config)
     # None means "as loaded": float32 for a fresh load, while a pre-loaded model keeps its
-    # own dtype, which cfg.dtype reads back after construction. A float32 default here
-    # made cfg.dtype misreport a bf16 hf_model.
+    # own dtype, which cfg.dtype reads back after construction.
     requested_dtype = dtype
     if dtype is None:
         dtype = torch.float32
@@ -395,18 +397,19 @@ def boot(
             )
     no_weights_device: str | torch.device | None = None
     if hf_model is not None:
-        # Pre-loaded weights stay put unless device= asks otherwise (quantized models with
-        # custom device_map are why this branch takes the model as-is), but attn-impl
-        # selection is runtime dispatch — safe to switch in place. Without it, transformers'
-        # default sdpa returns attn_weights=None and hook_pattern / hook_attn_scores silently
-        # never fire. An explicit adapter/user choice wins, matching the load path above.
+        # The attention implementation is chosen at runtime, so switching it in place is safe
+        # on a pre-loaded model. Without it, transformers' default sdpa returns
+        # attn_weights=None and hook_pattern / hook_attn_scores silently never fire. An
+        # explicit adapter or user choice wins, matching the load path above.
         if getattr(adapter.cfg, "attn_implementation", None) is None:
             force_eager_attention(hf_model)
-        # Only an explicit dtype casts; the default means "as loaded". The helper skips
-        # quantized models, whose dtype is the quantizer's to choose. Cast before moving,
-        # so a narrower dtype is what reaches the device.
+        # Only an explicit dtype casts; the default means "as loaded". The helpers skip
+        # quantized models, whose dtype is the quantizer's to choose. Parameters and
+        # buffers are cast before the move, so the device receives the narrower dtype and a
+        # float64 buffer, which MPS cannot hold, is never sent there.
         if requested_dtype is not None:
             maybe_cast_floating_params(hf_model, requested_dtype)
+            maybe_cast_floating_buffers(hf_model, requested_dtype)
         # An explicit device moves the model unless a device_map or quantizer owns its
         # placement, where a conflicting request is an error rather than a recorded lie.
         if device is not None:
@@ -421,20 +424,25 @@ def boot(
         prepared_config = model_kwargs.get("config", hf_config)
         # Build in the requested dtype, as from_pretrained does on the weights path, so
         # buffers created at init (e.g. XGLM's sinusoidal table) follow it too
+        init_kwargs = {"dtype": dtype, "attn_implementation": model_kwargs["attn_implementation"]}
         with contextlib.redirect_stdout(None):
-            hf_model = model_class.from_config(prepared_config, dtype=dtype, **from_config_kwargs)
+            if isinstance(model_class, type) and issubclass(model_class, PreTrainedModel):
+                # A concrete class has no from_config; _from_config is what the Auto one calls.
+                hf_model = model_class._from_config(prepared_config, **init_kwargs)
+            else:
+                hf_model = model_class.from_config(
+                    prepared_config, **init_kwargs, **from_config_kwargs
+                )
         # Match the weights path: from_pretrained returns an eval-mode model, from_config doesn't
         hf_model.eval()
         maybe_cast_floating_params(hf_model, dtype)
         # Moved once the bridge is built: splitting fused QKV at boot reads the weight values,
-        # which a meta-device model doesn't have. from_config builds on the CPU, so a CPU
-        # target needs no move. device_map stays unapplied.
-        if (
-            resolved_device_map is None
-            and device is not None
-            and torch.device(device) != torch.device("cpu")
-        ):
-            no_weights_device = device
+        # which a meta-device model doesn't have. The model is built on torch's default
+        # device, which need not be the CPU. device_map stays unapplied.
+        if resolved_device_map is None and device is not None:
+            built_on = first_parameter_device(hf_model) or torch.get_default_device()
+            if built_on != torch.device(device):
+                no_weights_device = device
     else:
         # Only Auto classes resolve remote code, so only they accept code_revision;
         # a concrete PreTrainedModel subclass rejects it with a TypeError. The pin

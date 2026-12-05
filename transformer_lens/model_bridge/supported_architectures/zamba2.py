@@ -102,6 +102,7 @@ class Zamba2ArchitectureAdapter(ArchitectureAdapter):
     # P1: exact passthrough vs raw HF; P2/P3: hook/cache self-checks + HF equivalence;
     # P4: generation with past_key_values cache threading.
     applicable_phases: list[int] = [1, 2, 3, 4]
+    fold_ln_unfolded_norms = {"norm": "fold_ln has no path into the Mamba mixer's in_proj"}
 
     def __init__(self, cfg: Any) -> None:
         super().__init__(cfg)

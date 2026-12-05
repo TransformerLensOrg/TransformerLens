@@ -396,7 +396,8 @@ class TestAccumulatedBiasHybrid:
             _setup_blocks(HybridModel(), MinimalAdapter(optional=True)),
             dtype=torch.float32,
         )
-        bridge.half()
+        # Cast the blocks directly: bridge.half() would take cfg.dtype along.
+        bridge.blocks.half()
         assert bridge.cfg.dtype == torch.float32
         assert bridge.accumulated_bias(layer=4).dtype == torch.float16
 

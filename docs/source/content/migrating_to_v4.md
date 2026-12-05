@@ -35,6 +35,8 @@ Load them with `TransformerBridge.boot_tl_legacy("NeelNanda/GELU_2L512W_C4_Code"
 `boot_transformers` also accepts the known legacy repos and their aliases, but
 routes them to `boot_tl_legacy` with a warning. Other repos in those namespaces
 (e.g. `Baidicoot/Llama-3-8B-Instruct-LAT`) are HF-format and load normally.
+Shortformer models are supported through `boot_native` / `boot_tl_legacy`;
+`input_to_embed` returns `None` for `shortformer_pos_embed`.
 
 ## Removed names and their replacements
 

@@ -21,9 +21,10 @@ class Lfm2ShortConvBridge(GeneralizedComponent):
     ``conv.weight`` directly instead of calling ``self.conv(...)``, so
     ``conv.hook_out`` fires only on prefill — see DepthwiseConv1DBridge.
 
-    CUDA caveat: Hooks surrounding the conv1D operation only fire on the hf
-    "slow path" i.e. if not on CUDA / fast path not available / torch dynamo
-    compiling.
+    Kernel caveat: from transformers 5.15 prefill is routed through the conv bridge on
+    both the fast and slow paths, running the torch convolution even where a
+    causal-conv1d kernel is installed. Below 5.15 the conv hooks fire only on the
+    slow path (no CUDA kernel, or torch dynamo compiling).
     """
 
     hook_aliases = {

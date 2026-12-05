@@ -119,8 +119,10 @@ class SSMMixerBridge(SSMStateHookMixin, GeneralizedComponent):
         for a propagating state edit.
 
         When the wrapped mixer exposes ``dt_layernorm`` / ``b_layernorm`` /
-        ``c_layernorm`` (Jamba), those norms run after ``x_proj`` so the scan
-        matches HF's selective-param path.
+        ``c_layernorm`` (Jamba, and FalconMamba from transformers 5.15), those norms
+        run after ``x_proj`` so the scan matches HF's selective-param path. Only when
+        the mixer has no such modules does the scan apply FalconMamba's parameter-free
+        RMS itself, from ``rms_eps``.
 
         Kernel-divergence caveat: reproduces HF's scan only to fp tolerance
         (≈1e-6 fp32), never bit-for-bit. O(seq) Python; materializes an
@@ -150,9 +152,10 @@ class SSMMixerBridge(SSMStateHookMixin, GeneralizedComponent):
         # Jamba (and forks) apply RMSNorm to dt/B/C after x_proj; stock Mamba-1 does not.
         ssm_params = oc.x_proj(x.transpose(1, 2))  # [b, seq, dt_rank + 2*state]
         time_step, B, C = ssm_params.split([dt_rank, state, state], dim=-1)  # B, C: [b, seq, state]
-        # FalconMamba applies a parameter-free RMS to B/C/dt before dt_proj.
+        # Older FalconMamba mixers apply a parameter-free RMS to B/C/dt before dt_proj.
         rms_eps = getattr(oc, "rms_eps", None)
-        # From transformers 5.15 the mixer's dt/b/c_layernorm modules apply it below instead.
+        # From transformers 5.15 the mixer's dt/b/c_layernorm modules apply it below instead,
+        # so rms_eps is used only when those modules are absent.
         if rms_eps is not None and getattr(oc, "dt_layernorm", None) is None:
             B = _weightless_rms(B, rms_eps)
             C = _weightless_rms(C, rms_eps)

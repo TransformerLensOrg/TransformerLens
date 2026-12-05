@@ -2,9 +2,10 @@
 
 CodeGen attention uses a fused QKV projection (qkv_proj) with a GPT-J-style
 ``rotate_every_two`` rotary positional encoding applied to Q and K before the
-attention matmul.  The rotary embeddings are stored as a sinusoidal buffer
-(``embed_positions``) on the original ``CodeGenAttention`` module and are
-indexed by ``position_ids``.
+attention matmul.  Below transformers 5.24 the rotary embeddings are a sinusoidal
+buffer (``embed_positions``) on the original ``CodeGenAttention`` module, indexed
+by ``position_ids``.  From 5.24 the (sin, cos) pair arrives as ``position_embeddings``
+and ``position_ids`` is optional.
 
 Optional parameters (may be absent in some CodeGen checkpoints):
   - rotary_dim: if None, RoPE is applied to the full head dimension.
@@ -94,9 +95,10 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
     CodeGen uses:
     - A fused ``qkv_proj`` linear (no bias).
     - GPT-J-style ``rotate_every_two`` RoPE applied to Q and K before the
-      attention matmul.  Rotary embeddings are stored in the
-      ``embed_positions`` buffer of the original ``CodeGenAttention`` module
-      and indexed by ``position_ids``.
+      attention matmul.  Below transformers 5.24 rotary embeddings are stored in
+      the ``embed_positions`` buffer of the original ``CodeGenAttention`` module
+      and indexed by ``position_ids``; from 5.24 the (sin, cos) pair arrives as
+      ``position_embeddings`` and ``position_ids`` is optional.
     - Only the first ``rotary_dim`` dimensions of each head are rotated.
       When ``rotary_dim`` is None the full head dimension is rotated.
     - An ``out_proj`` linear output projection (no bias).
@@ -108,6 +110,8 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
     ``hook_q_input`` / ``hook_k_input`` / ``hook_v_input`` / ``hook_attn_in``
     forks with ``use_split_qkv_input`` / ``use_attn_in``.
     """
+
+    fires_rotary_hooks: bool = True
 
     def __init__(
         self,
@@ -247,14 +251,16 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
         (hook_q, hook_k, hook_v, hook_attn_scores, hook_pattern, hook_z,
         hook_result) fire correctly.
 
-        CodeGen passes ``position_ids`` as a keyword argument; these are used
-        to index into the ``embed_positions`` sinusoidal buffer stored on the
-        original ``CodeGenAttention`` module.
+        Below transformers 5.24 ``position_ids`` index into the ``embed_positions``
+        sinusoidal buffer stored on the original ``CodeGenAttention`` module. From 5.24
+        the (sin, cos) pair arrives as ``position_embeddings`` and ``position_ids`` is
+        optional.
 
         Args:
             *args: Positional arguments; the first must be ``hidden_states``.
             **kwargs: Keyword arguments including ``position_ids`` (required
-                for RoPE), ``attention_mask`` (optional), ``layer_past``
+                for RoPE below transformers 5.24, where ``position_embeddings``
+                replaces it), ``attention_mask`` (optional), ``layer_past``
                 (optional KV cache), and ``cache_position`` (optional).
 
         Returns:
@@ -291,7 +297,6 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
             q_output, k_output, v_output, **kwargs
         )
 
-        # ---- 5. Output hooks (fires hook_z via o.hook_in, hook_result via hook_out) ----
         output = (attn_output, attn_weights)
         output = self._process_output(output)
         return output
@@ -307,8 +312,9 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
 
         This method:
         1. Reshapes Q/K/V to ``[batch, heads, seq, head_dim]``.
-        2. Applies ``rotate_every_two`` RoPE to Q and K (first ``rotary_dim``
-           dimensions only when ``rotary_dim`` is set).
+        2. Applies ``rotate_every_two`` RoPE to Q and K, from ``position_embeddings``
+           or the ``embed_positions`` table indexed by ``position_ids`` (first
+           ``rotary_dim`` dimensions only when ``rotary_dim`` is set).
         3. Runs scaled dot-product attention (fp32, matching HF CodeGen).
         4. Fires ``hook_attn_scores`` and ``hook_pattern``.
         5. Applies the output projection via ``self.o``.
@@ -317,7 +323,8 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
             q: Q tensor from the Q LinearBridge.
             k: K tensor from the K LinearBridge.
             v: V tensor from the V LinearBridge.
-            **kwargs: Forwarded kwargs; must include ``position_ids``.
+            **kwargs: Forwarded kwargs; must include ``position_embeddings``
+                (transformers >= 5.24) or ``position_ids`` (earlier).
 
         Returns:
             ``(attn_output, attn_weights)`` tuple.
@@ -364,6 +371,10 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
             else:
                 q = _apply_rotary_pos_emb(q, sin, cos)
                 k = _apply_rotary_pos_emb(k, sin, cos)
+            # The fp32 sin/cos table promotes K, and a cache seeded with fp32 K promotes
+            # V too. HF casts K back only when caching; uncached it stays fp32.
+            if self._kv_cache_from_kwargs(kwargs) is not None:
+                k = k.to(v.dtype)
             q, k = self._apply_rotary_hooks(q, k)
 
         # ---- KV cache ----

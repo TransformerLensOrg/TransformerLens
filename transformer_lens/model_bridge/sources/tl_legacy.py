@@ -235,7 +235,14 @@ def boot(
     if tokenizer is None and cfg.tokenizer_name is not None:
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(cfg.tokenizer_name)
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(cfg.tokenizer_name)
+        # tokenizers raises a bare Exception for malformed files (redwood_tokenizer's merges).
+        except Exception as e:
+            raise RuntimeError(
+                f"Could not load tokenizer {cfg.tokenizer_name!r} for {model_name!r}. "
+                "Pass a compatible tokenizer with boot_tl_legacy(..., tokenizer=...)."
+            ) from e
 
     from transformer_lens.model_bridge.sources.native import boot as _boot_native
 

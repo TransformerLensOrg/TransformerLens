@@ -30,8 +30,9 @@ norms, the temporal block and the MLP are bridged on every layer. Because the
 ``temporal_block`` varies per layer (RG-LRU vs. local attention), it is wrapped
 as a passthrough ``mixer`` (``hook_mixer_in`` / ``hook_mixer_out``) rather than
 an attention bridge; ``cfg.layers_block_type`` says which one a layer has.
-Per-head attention hooks and RG-LRU state hooks (``hook_ssm_write`` /
-``hook_ssm_state`` style) are a natural follow-up.
+Because the temporal block has no bridged input projection, ``fold_ln`` folds
+``ln2`` and the final norm but leaves ``ln1`` holding its gain, and weight
+processing warns that it does.
 
 ``applicable_phases = [1, 2, 3, 4]``: the full forward is exact against HF, and
 the temporal block is compared in isolation as one passthrough node.
@@ -110,6 +111,10 @@ class RecurrentGemmaArchitectureAdapter(ArchitectureAdapter):
 
     # The temporal block is one passthrough node, so P1 compares it whole against HF.
     applicable_phases: list[int] = [1, 2, 3, 4]
+    fold_ln_unfolded_norms = {
+        "ln1": "the temporal block (RG-LRU or local attention) is bridged whole, with no "
+        "input projection to fold it into"
+    }
 
     def __init__(self, cfg: Any) -> None:
         """Initialize the RecurrentGemma architecture adapter."""

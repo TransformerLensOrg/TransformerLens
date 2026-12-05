@@ -328,7 +328,7 @@ def test_existing_causal_attention_default_remains_triangular() -> None:
 def test_prepare_loading_patches_the_remote_class_for_transformers_5(
     adapter: LLaDAArchitectureAdapter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The remote class skips post_init() and declares tie_weights(self); both broke loading."""
+    """The remote class skips post_init() and declares tie_weights(self); both are patched."""
     from transformer_lens.model_bridge.supported_architectures import llada
 
     class RemoteLLaDA:

@@ -409,8 +409,9 @@ class JacobianLens:
 
         Raises:
             ValueError: If the file lacks both a ``J`` key (artifact) and a
-                ``jacobian_sum`` key (checkpoint), or if a checkpoint records a
-                non-positive ``n_prompts``.
+                ``jacobian_sum`` key (checkpoint), if a checkpoint records a
+                non-positive ``n_prompts``, or if an artifact's top-level
+                ``provenance`` conflicts with ``metadata["provenance"]``.
         """
         payload = torch.load(path, map_location="cpu", weights_only=True)
         if "J" in payload:
@@ -796,8 +797,9 @@ class JacobianLens:
 
         Raises:
             ValueError: If the model fails :meth:`validate_model`, ``input`` is
-                batched, ``top_k`` is invalid, a requested layer has no
-                transport matrix, or the model is in training mode.
+                batched, ``top_k`` is invalid, an ``exclude_token_ids`` entry is
+                not a vocabulary id, a requested layer has no transport matrix,
+                or the model is in training mode.
         """
         self.validate_model(model)
         tokens = model.to_tokens(input) if isinstance(input, str) else input

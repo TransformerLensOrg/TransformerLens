@@ -116,6 +116,24 @@ for at, pool in ((subject, None), (preposition, None), (both, None), (both, "mea
 # tensor(0.1250), tensor(0.3750), tensor(1.), tensor(1.)
 ```
 
+`mean_difference_basis` takes one row per example, not the aligned `[batch, k, d_model]`. To fit
+one basis shared by the `k` positions, make each real slot a row, dropping the NaN padded slots,
+and repeat each example's label once per slot:
+
+```python
+fit_both = torch.stack([fit_at, fit_at + 1], dim=1)
+fit_acts = collect_activations(bridge, hook, fit_source, task_logits, positions=fit_both)
+real = ~fit_acts.isnan().all(-1)  # [batch, k]
+labels = fit_targets[:, None].expand_as(real)[real]
+basis = mean_difference_basis(fit_acts[real], labels=labels.tolist())
+
+acts = collect_activations(bridge, hook, test_source, task_logits, positions=both)
+logits = intervened_logits(
+    bridge, hook, SubspaceInterchange(basis), test_base, acts, task_logits, positions=both
+)
+print((logits.argmax(-1) == test_targets).float().mean())  # tensor(0.8750)
+```
+
 `fit_das` takes the same `[batch, k]` `base_positions` and `source_positions`, and `pool`; it
 learns one subspace for all `k` positions. Pooling is a different intervention, not a cheaper
 version of alignment: where the variable sits at one position of the span, pooling over the

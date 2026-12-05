@@ -254,6 +254,8 @@ After writing `myarch.py` with `MyArchitectureAdapter`, register in **all four**
 
    Missing → HF scraper misses canonical models for this architecture (download-threshold bypass).
 
+   If the checkpoint ships its own modeling code (`trust_remote_code=True`), also add its repo-id prefix to `REMOTE_CODE_MODEL_PREFIXES` in the same file; `verify_models` reads it to set the flag. A prefix must not shadow a native sibling architecture (e.g. `openbmb/MiniCPM` would also match the native `MiniCPM3` repos), or those load the hub's remote code instead of the native class.
+
 4. **[`../../tools/model_registry/generate_report.py`](../../tools/model_registry/generate_report.py)** — one-line entry in `ARCHITECTURE_DESCRIPTIONS`:
    ```python
    "MyArchForCausalLM": "Short human-readable description.",

@@ -74,8 +74,7 @@ def test_without_a_mask_the_pads_are_treated_as_context(
 def test_padding_side_left_is_applied_to_token_input(
     distilgpt2_bridge, prompt, unpadded_continuation
 ) -> None:
-    """generate() used to accept a padding_side argument without reading it, so for a
-    token tensor it was inert."""
+    """padding_side="left" makes generate() treat the leading pads of a token tensor as padding."""
     padded, _ = _left_pad(distilgpt2_bridge, prompt, 4)
 
     out = distilgpt2_bridge.generate(padded, padding_side="left", **GREEDY)

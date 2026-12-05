@@ -46,6 +46,8 @@ class _LLaDAAttentionBridge(AttentionBridge):
 
     supports_split_qkv_fork: bool = False
     supports_attn_result: bool = True
+    computes_attention_itself: bool = True
+    fires_rotary_hooks: bool = True
 
     def set_original_component(self, original_component: torch.nn.Module) -> None:
         """Patch the owning block without registering it as a child module."""
@@ -98,10 +100,7 @@ class _LLaDAAttentionBridge(AttentionBridge):
 
         if bool(getattr(block.config, "rope", False)):
             q, k = cast(Any, block.rotary_emb)(q, k)
-        if hasattr(self, "hook_rot_q"):
-            q = self.hook_rot_q(q)
-        if hasattr(self, "hook_rot_k"):
-            k = self.hook_rot_k(k)
+        q, k = self._apply_rotary_hooks(q, k)
 
         key_len = k.shape[-2]
         if attention_bias is not None:
@@ -370,8 +369,8 @@ class LLaDAArchitectureAdapter(ArchitectureAdapter):
             config.output_attentions = False
             config.use_cache = False
         # The remote class targets transformers 4: it never calls post_init(), where v5
-        # sets all_tied_weights_keys, and its tie_weights() takes no arguments, so
-        # from_pretrained raised twice over. Tied embeddings are rejected by
+        # sets all_tied_weights_keys, and its tie_weights() takes no arguments; v5's
+        # from_pretrained raises on both. Tied embeddings are rejected by
         # _validate_config, so no tied keys is the right answer.
         model_class = force_import_remote_class(
             model_name,

@@ -160,12 +160,8 @@ class GatedMLPBridge(MLPBridge):
         """Set the processed weights to use when layer norm is folded.
 
         Args:
-            W_gate: The processed MLP gate weight tensor
-            W_in: The processed MLP input weight tensor
-            W_out: The processed MLP output weight tensor
-            b_gate: The processed MLP gate bias tensor (optional)
-            b_in: The processed MLP input bias tensor (optional)
-            b_out: The processed MLP output bias tensor (optional)
+            weights: Processed tensors keyed ``gate.weight``, ``in.weight``, ``out.weight``
+                and optionally ``gate.bias``, ``in.bias``, ``out.bias``
             verbose: If True, print detailed information about weight setting
         """
         if verbose:

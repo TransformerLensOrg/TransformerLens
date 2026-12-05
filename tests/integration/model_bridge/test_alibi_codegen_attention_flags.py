@@ -1,14 +1,8 @@
 """Flag-gated hooks on the ALiBi (Falcon, MPT, BLOOM) and CodeGen bridges.
 
-The ALiBi and CodeGen attention bridges override JointQKVAttentionBridge's
-forward, and the bridge accepted use_split_qkv_input / use_attn_in /
-use_attn_result for them because they inherit its support flags, but their
-forwards ignored the flags: the fork hooks and hook_result never fired, so an
-edit there silently did nothing. BloomBlockBridge overrides BlockBridge's
-forward without installing the block's capture hooks, so on BLOOM hook_mlp_in
-never fired and the attention forks read ln1's output instead of its input.
-Each flag is checked against the same edit made on the Hugging Face model with
-plain PyTorch hooks. Tiny programmatic configs, no weight downloads.
+Covers use_split_qkv_input, use_attn_in, use_attn_result and BLOOM's hook_mlp_in, each checked
+against the same edit made on the Hugging Face model with plain PyTorch hooks.
+Tiny programmatic configs, no weight downloads.
 """
 
 import copy

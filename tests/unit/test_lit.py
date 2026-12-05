@@ -302,7 +302,7 @@ class TestUtils:
 
         with torch.no_grad():
             grad_l2, grad_dot_input, tokens = compute_token_gradients(
-                model, "a b c", target_idx=target_idx
+                model, "a b c", target_idx=target_idx, prepend_bos=True
             )
 
         assert tokens == ["BOS", "a", "b", "c"]
@@ -343,7 +343,9 @@ class TestUtils:
         model.zero_grad(set_to_none=True)
 
         # Only model and config are read, so LIT itself is not needed here.
-        wrapper = SimpleNamespace(model=model, config=TransformerLensLITConfig(device="cpu"))
+        wrapper = SimpleNamespace(
+            model=model, config=TransformerLensLITConfig(device="cpu", prepend_bos=True)
+        )
         with torch.no_grad():
             output = TransformerLensLIT._compute_gradients(wrapper, "a b c", {})
 

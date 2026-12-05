@@ -29,7 +29,7 @@ class TestFalconMambaBridgeCreation:
         assert isinstance(bridge.adapter, FalconMambaArchitectureAdapter)
 
     def test_mixer_carries_rms_eps(self, bridge):
-        """The FalconMamba quirk: parameter-free RMS on B/C/dt, keyed on rms_eps."""
+        """The mixer carries rms_eps, the scan's RMS source when it has no dt/b/c_layernorm modules."""
         mixers = _mixers(bridge)
         assert mixers, "no SSM mixers found"
         assert getattr(mixers[0].original_component, "rms_eps", None) is not None
@@ -63,7 +63,7 @@ class TestFalconMambaEagerScan:
         assert rel < 1e-3, f"eager vs fused rel diff {rel:.2e}"
 
     def test_eager_scan_applies_the_rms_once(self, bridge, sample_tokens):
-        """A large eps, so RMS applied twice differs from RMS applied once beyond the 1e-3 bound."""
+        """A small eps, so RMS applied twice differs from once by about 3e-2, far past the 1e-3 bound."""
         mixers = _mixers(bridge)
         # The norm modules name their eps `eps` in transformers 5.15, `variance_epsilon` in 5.25.
         norms = [
@@ -81,9 +81,9 @@ class TestFalconMambaEagerScan:
 
         with torch.no_grad():
             for m in mixers:
-                m.original_component.rms_eps = 0.5
+                m.original_component.rms_eps = 0.01
             for norm, attr in norm_eps:
-                setattr(norm, attr, 0.5)
+                setattr(norm, attr, 0.01)
             try:
                 base = bridge(sample_tokens, use_cache=False)
                 for m in mixers:

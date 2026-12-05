@@ -28,9 +28,10 @@ class ActivationQuantiles:
     row is one unit vector such as one token's ``d_mlp`` neuron activations. While no more than
     ``max_samples`` rows have been seen the sample is every row, so :meth:`quantiles` is exact;
     beyond that it is computed on the sample. :attr:`mean` is always exact over every row seen.
-    The sample is ``max_samples × d`` float32 values on the device of the first batch, and
-    :meth:`update` and :meth:`quantiles` briefly need about twice that. A NaN activation makes
-    its unit's quantiles and mean NaN.
+    The sample is ``max_samples × d`` float32 values on the device of the first batch; at peak,
+    :meth:`update` holds about three times that in total and :meth:`quantiles` about four times.
+    A NaN activation makes its unit's mean NaN from then on, and its unit's quantiles NaN while
+    the row holding it is in the sample.
 
     Examples:
         >>> import torch
@@ -158,6 +159,24 @@ class ActivationQuantiles:
         return torch.quantile(self._sample, levels, dim=0)
 
 
+def _comparison_dtype(
+    activation_dtype: torch.dtype,
+    low_dtype: torch.dtype,
+    high_dtype: torch.dtype,
+    device_type: str,
+) -> torch.dtype:
+    """Dtype for comparing activations against the band edges."""
+    # At least float32 so thresholds are not rounded to a bf16/fp16 grid.
+    dtype = torch.promote_types(
+        torch.promote_types(activation_dtype, torch.float32),
+        torch.promote_types(low_dtype, high_dtype),
+    )
+    # MPS has no float64.
+    if device_type == "mps" and dtype == torch.float64:
+        return torch.float32
+    return dtype
+
+
 def band_ablation_hook(
     low: Threshold,
     high: Threshold,
@@ -173,7 +192,9 @@ def band_ablation_hook(
 
     Args:
         low: Lower edge of the band: a float, or a tensor of shape ``[d]`` (one per unit).
-        high: Upper edge, same form as ``low`` and ``>= low`` everywhere.
+            ``-inf`` ablates everything up to ``high``.
+        high: Upper edge, same form as ``low`` and ``>= low`` everywhere. ``inf`` ablates
+            everything from ``low`` up.
         value: Replacement inside the band: a float or a ``[d]`` tensor, e.g.
             :attr:`ActivationQuantiles.mean` for mean-ablation. Defaults to ``0.0``.
 
@@ -193,8 +214,11 @@ def band_ablation_hook(
     for name, t in (("low", low_t), ("high", high_t), ("value", value_t)):
         if t.ndim > 1:
             raise ValueError(f"{name} must be a scalar or a [d] tensor, got shape {tuple(t.shape)}")
-        if not bool(torch.isfinite(t).all()):
-            raise ValueError(f"{name} must be finite")
+        # Infinite edges give one-sided bands; NaN would silently match nothing.
+        if bool(torch.isnan(t).any()):
+            raise ValueError(f"{name} must not be NaN")
+        if name == "value" and not bool(torch.isfinite(t).all()):
+            raise ValueError("value must be finite")
     sizes = {t.shape[0] for t in (low_t, high_t, value_t) if t.ndim == 1}
     if len(sizes) > 1:
         raise ValueError(f"low, high and value must have the same number of units, got {sizes}")
@@ -206,9 +230,9 @@ def band_ablation_hook(
         for name, t in (("low", low_t), ("high", high_t), ("value", value_t)):
             if t.ndim == 1 and t.shape[0] != d:
                 raise ValueError(f"{name} has {t.shape[0]} units but the activation has {d}")
-        # Compare in at least float32 so thresholds are not rounded to a bf16/fp16 grid.
-        dtype = torch.promote_types(activation.dtype, torch.float32)
-        dtype = torch.promote_types(dtype, torch.promote_types(low_t.dtype, high_t.dtype))
+        dtype = _comparison_dtype(
+            activation.dtype, low_t.dtype, high_t.dtype, activation.device.type
+        )
         x = activation.to(dtype)
         inside = (x >= low_t.to(activation.device, dtype)) & (
             x <= high_t.to(activation.device, dtype)

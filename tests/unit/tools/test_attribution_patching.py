@@ -3026,6 +3026,7 @@ def test_faithfulness_recovery_is_graded_not_binary() -> None:
     Dropping every edge out of layer 0's MLP at the readout position cuts that writer's
     paths to the metric and keeps all others, so this toy recovers about 0.47. A subset
     with no complete path into ``logits`` would recover exactly 0, leaving the sign to rounding.
+    The numeric bounds reflect this seeded float32 draw (float64 recovers about 1.05).
     """
     model, clean, corrupt, metric = _faithfulness_toy()
     edges = _graph_edges(model, corrupt, metric)
@@ -3037,6 +3038,7 @@ def test_faithfulness_recovery_is_graded_not_binary() -> None:
         )
     ]
     assert len(partial) < len(edges)
+    assert any(edge[1].kind == "logits" for edge in partial)
 
     report = faithfulness(model, clean, corrupt, metric, partial)
 

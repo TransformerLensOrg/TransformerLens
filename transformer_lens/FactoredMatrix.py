@@ -66,9 +66,9 @@ class TensorLike(Protocol):
         ...
 
 
-def _version_counter(t: torch.Tensor) -> Optional[int]:
-    """``t._version``, or None for an inference tensor, which has no version counter."""
-    if t.is_inference():
+def _version_counter(t: Union[torch.Tensor, TensorLike]) -> Optional[int]:
+    """``t._version``, or None for an inference tensor or a non-Tensor duck type."""
+    if not isinstance(t, torch.Tensor) or t.is_inference():
         return None
     return t._version
 
@@ -77,6 +77,10 @@ class FactoredMatrix:
     """
     Class to represent low rank factored matrices, where the matrix is represented as a product of two matrices. Has utilities for efficient calculation of eigenvalues, norm and SVD.
     """
+
+    # (A, version of A, B, version of B, svd result); see svd(). Class default so instances
+    # unpickled from versions without this attribute still work.
+    _svd_cache: Optional[Tuple[Any, ...]] = None
 
     def __init__(
         self,
@@ -91,8 +95,6 @@ class FactoredMatrix:
         ``__getitem__``, and eigenvalue methods require both factors to be
         actual torch.Tensor and will raise AttributeError on TensorLike inputs.
         """
-        # (A, version of A, B, version of B, svd result); see svd().
-        self._svd_cache: Optional[Tuple[Any, ...]] = None
         # Cast to Tensor for type-checker purposes. At runtime A and B may be
         # TensorLike duck types; the class methods trust the protocol.
         self.A: torch.Tensor = cast(torch.Tensor, A)
@@ -120,6 +122,12 @@ class FactoredMatrix:
             raise RuntimeError(
                 f"Shape mismatch: Cannot broadcast tensors. A has shape {self.A.shape}, B has shape {self.B.shape}, expected broadcast shape {self.shape}. {str(e)}"
             ) from e
+
+    def __getstate__(self) -> dict:
+        """Drop the SVD cache: copied or unpickled factors get fresh version counters that can collide with the cached ones."""
+        state = self.__dict__.copy()
+        state.pop("_svd_cache", None)
+        return state
 
     @overload
     def __matmul__(
@@ -269,7 +277,8 @@ class FactoredMatrix:
 
         The result is cached on the instance and recomputed if a factor is replaced or modified in
         place (tracked via ``Tensor._version``; edits through ``.data`` are not detected). Inference
-        tensors have no version counter, so for those only replacing a factor is detected.
+        tensors have no version counter, so for those only replacing a factor is detected. Edits
+        through memory shared with a numpy array (``torch.from_numpy``) are not detected either.
         """
         # Cache lives on the instance (frees with it). It keeps the factors themselves, not ids,
         # so a freed-and-reused id can't give a false hit.

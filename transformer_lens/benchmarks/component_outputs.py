@@ -419,6 +419,11 @@ class ComponentBenchmarker:
         if any(component_path.endswith(suffix) for suffix in skip_suffixes):
             return
 
+        # A component with no hook_in is off the forward path (a fused QKV projection
+        # read only to split q/k/v at boot); running it alone would test nothing a user sees.
+        if not hasattr(component, "hook_in"):
+            return
+
         # SSM/recurrent mixer internal submodules can't be tested in isolation (see
         # _is_ssm_mixer_internal); the mixer node itself is still tested against HF.
         if _is_ssm_mixer_internal(component_path):
@@ -1113,7 +1118,7 @@ def benchmark_model(
 
     # Load models
     print(f"Loading models: {model_name}")
-    bridge_model = TransformerBridge.boot_transformers(model_name, device=device)  # type: ignore[attr-defined]
+    bridge_model = TransformerBridge.boot_transformers(model_name, device=device)
 
     # Load HF model with same attn_implementation as bridge model (if specified)
     # This ensures numerical consistency between bridge and HF models

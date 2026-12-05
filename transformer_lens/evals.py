@@ -264,7 +264,13 @@ def evaluate_on_dataset(
     running_loss = 0
     total = 0
     for batch in tqdm.tqdm(data_loader):
-        loss = model(batch["tokens"].to(device), return_type="loss").mean()
+        # Datasets built elsewhere may carry only tokens.
+        mask_kwargs = (
+            {"attention_mask": batch["attention_mask"].to(device)}
+            if "attention_mask" in batch
+            else {}
+        )
+        loss = model(batch["tokens"].to(device), return_type="loss", **mask_kwargs).mean()
         running_loss += loss.item()
         total += 1
         if total > truncate:

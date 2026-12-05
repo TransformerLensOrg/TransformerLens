@@ -26,6 +26,7 @@ from transformer_lens.utilities.heterogeneous_config import (
     safe_config_get,
 )
 from transformer_lens.utilities.multi_gpu import (
+    maybe_cast_floating_buffers,
     maybe_cast_floating_params,
     model_floating_dtype,
     place_on_device,
@@ -331,8 +332,9 @@ def build_bridge_from_module(
             HF translation. Mutually exclusive with ``hf_config``.
         tokenizer: Optional tokenizer. If supplied, passes through
             ``setup_tokenizer`` and detects BOS/EOS behavior.
-        dtype: Applied to the model's floating parameters when given (quantized
-            models excepted); ``None`` keeps the model's dtype. Either way
+        dtype: Applied to the model's floating parameters, and to its floating buffers
+            as a fresh load in that dtype would give them, when given (quantized
+            models excepted); ``None`` keeps the model's dtypes. Either way
             ``cfg.dtype`` reports the parameters' actual dtype.
         device: Applied to the model when given, unless a device_map or quantizer
             owns its placement (then the request must match it); ``None`` leaves the
@@ -364,6 +366,7 @@ def build_bridge_from_module(
     # or about a request the helper declined.
     if dtype is not None:
         maybe_cast_floating_params(model, dtype)
+        maybe_cast_floating_buffers(model, dtype)
     actual_dtype = model_floating_dtype(model)
     if actual_dtype is None:
         actual_dtype = dtype if dtype is not None else torch.float32

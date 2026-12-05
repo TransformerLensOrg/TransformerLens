@@ -157,7 +157,6 @@ def detect_head(
             "Using detection pattern with values other than 0 or 1 with error_measure 'mul'"
         )
 
-    # Validate detection pattern shape
     assert (
         is_lower_triangular(detection_pattern) and seq_len == detection_pattern.shape[0]
     ), DET_PAT_NOT_SQUARE_ERR % (seq_len, detection_pattern.shape)

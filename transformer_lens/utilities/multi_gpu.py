@@ -5,6 +5,7 @@ Utilities for managing multiple GPU devices and distributing model layers across
 
 from __future__ import annotations
 
+import copy
 import logging
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Union
 
@@ -305,6 +306,49 @@ def maybe_cast_floating_params(model: nn.Module, dtype: torch.dtype) -> None:
         cast_floating_params_to_dtype(model, dtype)
 
 
+def _fresh_buffer_dtypes(model: nn.Module, dtype: torch.dtype) -> Optional[Dict[str, torch.dtype]]:
+    """Floating buffer dtypes of a meta-device ``_from_config(dtype=...)`` build, or None."""
+    from_config = getattr(type(model), "_from_config", None)
+    config = getattr(model, "config", None)
+    if from_config is None or config is None:
+        return None
+    try:
+        # _from_config writes the dtype into the config it is given.
+        with torch.device("meta"):
+            fresh = from_config(copy.deepcopy(config), dtype=dtype, attn_implementation="eager")
+    except Exception:
+        return None
+    return {name: buf.dtype for name, buf in fresh.named_buffers() if buf.is_floating_point()}
+
+
+def maybe_cast_floating_buffers(model: nn.Module, dtype: torch.dtype) -> None:
+    """Cast floating buffers to the dtypes a fresh load in ``dtype`` gives them.
+
+    Which buffers follow the load dtype is each module's own choice (rotary ``inv_freq``,
+    CodeGen's sin/cos table and some MoE router biases stay float32; XGLM's sinusoidal
+    table and Gemma's ``embed_scale`` follow it), so the targets come from a meta-device
+    build of the model's own class. Without one, every floating buffer takes ``dtype``
+    except rotary ``inv_freq``, which stays float32. Quantized models are skipped, as in
+    ``maybe_cast_floating_params``.
+    """
+    from transformer_lens.utilities.quantization import quantization_method
+
+    if quantization_method(getattr(model, "config", None)) is not None:
+        return
+    fresh = _fresh_buffer_dtypes(model, dtype)
+    for module_name, module in model.named_modules():
+        for name, buf in list(module._buffers.items()):
+            if buf is None or not buf.is_floating_point() or buf.device.type == "meta":
+                continue
+            target = None
+            if fresh is not None:
+                target = fresh.get(f"{module_name}.{name}" if module_name else name)
+            if target is None:
+                target = torch.float32 if name.endswith("inv_freq") else dtype
+            if buf.dtype != target and buf.dtype.itemsize >= 2:
+                module._buffers[name] = buf.to(dtype=target)
+
+
 def model_floating_dtype(model: Any) -> Optional[torch.dtype]:
     """The dtype of ``model``'s first floating parameter, or None when it has none.
 
@@ -414,6 +458,32 @@ def place_on_device(model: nn.Module, device: str | torch.device) -> str:
         return report_device(model, device)
     model.to(device)
     return str(device)
+
+
+def _names(recorded: Any, actual: torch.device) -> bool:
+    """Whether a ``cfg.device`` value sends tokens to ``actual``; no index means index 0."""
+    try:
+        recorded = torch.device(recorded)
+    except (RuntimeError, TypeError):
+        # None, or a string torch rejected after to() had already written it to cfg.
+        return False
+    return recorded.type == actual.type and (recorded.index or 0) == (actual.index or 0)
+
+
+def sync_cfg_to_parameters(cfg: Any, model: Any) -> None:
+    """Make ``cfg.dtype`` and ``cfg.device`` report where a cast or move left ``model``.
+
+    ``cfg.device`` is where input tokens go: a dispatched model's input embedding, else the
+    first parameter. A value that already names that device keeps its spelling.
+    """
+    dtype = model_floating_dtype(model)
+    if dtype is not None:
+        cfg.dtype = dtype
+    device = find_embedding_device(model)
+    if device is None:
+        device = first_parameter_device(model)
+    if device is not None and not _names(getattr(cfg, "device", None), device):
+        cfg.device = str(device)
 
 
 def count_unique_devices(hf_model: Any) -> int:

@@ -32,7 +32,7 @@ Key adapter decisions:
   ``in_proj`` / ``conv1d`` / ``out_proj`` are mapped for hookability; the gated
   ``inner_norm`` is optional (absent when ``mamba_rms_norm=false``).
 - ``applicable_phases = [1, 2, 3, 4]``, as for Mamba/Mamba2/NemotronH: P1 is exact
-  vs raw HF (passthrough mixers). The integration parity suite still covers the
+  vs raw HF (passthrough mixers). The integration parity suite also covers the
   0.5B checkpoint.
 - Generation uses the **standard transformer KV-cache path**, not the bridge's
   stateful-Mamba loop. Falcon-H1's HF forward carries both attention KV and the
@@ -189,8 +189,9 @@ class FalconH1ArchitectureAdapter(ArchitectureAdapter):
         The decoder-only fold assumes per-head 3-D Q/K/V and attention as ln1's only
         reader; here the weights keep HF's 2-D layout and the Mamba branch reads the
         same norm, so folding Q/K/V alone would leave the mixer on an unscaled input.
-        Every multiplier is a scalar, so it commutes with the fold. Value biases stay
-        where they are: K/V are grouped, so b_V does not line up with o_proj's columns.
+        Every multiplier is a scalar or scales a projection's output, so it commutes
+        with the fold. Value biases stay where they are: K/V are grouped, so b_V does
+        not line up with o_proj's columns.
         """
         norm_readers: dict[str, list[str]] = {}
         for i in range(self.cfg.n_layers):

@@ -30,6 +30,8 @@ class JointQKVPositionEmbeddingsAttentionBridge(
     component with dummy Q/K tensors and position_ids.
     """
 
+    fires_rotary_hooks: bool = True
+
     def __init__(
         self,
         name: str,

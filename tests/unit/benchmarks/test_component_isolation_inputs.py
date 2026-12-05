@@ -1,11 +1,8 @@
 """Isolated attention probes must reach HF with the inputs the full model would pass.
 
-MLA bridges probe with ``attention_mask=None``; eager HF attention then runs
-bidirectional while the bridge masks causally, so every MLA layer read as a
-critical P1 failure (MiniCPM3 max diff ~1.6, DeepSeek-V2 ~4e-3) although the
-full forward matched. T5Gemma's cross-attention takes ``encoder_hidden_states``
-and a required ``attention_mask``, so the generic ``key_value_states`` probe
-raised before reaching it.
+MLA needs a causal mask (eager HF attention is bidirectional without one), and
+T5Gemma's cross-attention takes ``encoder_hidden_states`` and a required
+``attention_mask`` rather than ``key_value_states``.
 """
 
 from typing import Optional

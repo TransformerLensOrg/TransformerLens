@@ -775,9 +775,11 @@ def run_benchmark_suite(
     bridge_dtype = dtype
     attn_implementation = None
     try:
-        # Load a lightweight version without weights to get config. Only the adapter config
-        # is read, so it stays on the CPU in the default dtype: no cast, no accelerator move.
-        bridge_config_only = TransformerBridge.boot_transformers(model_name, device="cpu", load_weights=False, trust_remote_code=trust_remote_code)  # type: ignore[attr-defined]
+        # Only the adapter config is read, so it stays on the CPU in the default dtype:
+        # no cast, no accelerator move.
+        bridge_config_only = TransformerBridge.boot_transformers(
+            model_name, device="cpu", load_weights=False, trust_remote_code=trust_remote_code
+        )
         # Match bridge's attn_implementation: check adapter config first, then
         # default to "eager" (bridge uses output_attentions=True which forces eager).
         if hasattr(bridge_config_only.adapter.cfg, "attn_implementation"):
@@ -899,7 +901,9 @@ def run_benchmark_suite(
     if verbose:
         print("Loading TransformerBridge (unprocessed)...")
     try:
-        bridge_unprocessed = TransformerBridge.boot_transformers(model_name, device=device, dtype=bridge_dtype, trust_remote_code=trust_remote_code)  # type: ignore[attr-defined]
+        bridge_unprocessed = TransformerBridge.boot_transformers(
+            model_name, device=device, dtype=bridge_dtype, trust_remote_code=trust_remote_code
+        )
         if verbose:
             print("✓ TransformerBridge loaded (unprocessed)\n")
         # Apply the adapter's prepare_model() to the HF reference model so
@@ -1610,7 +1614,12 @@ def run_benchmark_suite(
                 bridge_dtype = saved_bridge_dtype
                 if verbose:
                     print(f"Using dtype={bridge_dtype} from Phase 1")
-                bridge_processed = TransformerBridge.boot_transformers(model_name, device=device, dtype=bridge_dtype, trust_remote_code=trust_remote_code)  # type: ignore[attr-defined]
+                bridge_processed = TransformerBridge.boot_transformers(
+                    model_name,
+                    device=device,
+                    dtype=bridge_dtype,
+                    trust_remote_code=trust_remote_code,
+                )
                 if any(r.name == SEEDED_FORWARD_RESULT for r in results):
                     pin_forward_noise(bridge_processed.original_model)
                 bridge_processed.enable_compatibility_mode(disable_warnings=True)
