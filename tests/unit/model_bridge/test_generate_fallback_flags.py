@@ -141,6 +141,44 @@ def test_hf_generate_normalizes_eos_sequence_to_list(monkeypatch):
     assert captured["eos_token_id"] == [5, 7]
 
 
+def _spy_on_original_generate(bridge, monkeypatch):
+    captured: dict = {}
+
+    def spy(input_ids, **kwargs):
+        captured.update(kwargs)
+        return input_ids
+
+    monkeypatch.setattr(bridge.original_model, "generate", spy)
+    return captured
+
+
+def test_hf_generate_keeps_caller_pad_token_id(monkeypatch):
+    bridge = _tiny_bridge()
+    bridge.tokenizer = SimpleNamespace(eos_token_id=2)
+    captured = _spy_on_original_generate(bridge, monkeypatch)
+    tokens = torch.tensor([[1, 2]])
+
+    bridge.hf_generate(tokens, max_new_tokens=1, do_sample=False, pad_token_id=3)
+    assert captured["pad_token_id"] == 3
+
+    bridge.hf_generate(tokens, max_new_tokens=1, do_sample=False)
+    assert captured["pad_token_id"] == 2
+
+
+def test_hf_generate_stops_on_cfg_eos_like_generate(monkeypatch):
+    bridge = _tiny_bridge()
+    bridge.tokenizer = SimpleNamespace(eos_token_id=2)
+    bridge.cfg.eos_token_id = (2, 7)
+    captured = _spy_on_original_generate(bridge, monkeypatch)
+    tokens = torch.tensor([[1, 2]])
+
+    bridge.hf_generate(tokens, max_new_tokens=1, do_sample=False)
+    assert captured["eos_token_id"] == [2, 7]
+
+    bridge.hf_generate(tokens, max_new_tokens=1, do_sample=False, eos_token_id=5)
+    assert captured["eos_token_id"] == 5
+
+
 @pytest.mark.parametrize("do_sample", [False, True])
 def test_hf_generate_sends_temperature_only_when_sampling(monkeypatch, do_sample):
     """Whisper's generate samples whenever it is given a temperature above 0, so a
