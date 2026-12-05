@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import einops
 import torch
+from torch.nn.modules import module as module_hooks
 from transformers.pytorch_utils import Conv1D
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,14 @@ class AttentionBridge(GeneralizedComponent):
     # it as given); set True where the wrapped HF module passes padding only and
     # leaves causality to the attention module (GPT-1).
     broadcast_mask_is_padding_only: bool = False
+    # True where forward computes attention itself, so pattern/score hook edits take effect.
+    # The default treats the bridge as delegating, which errs toward refusing to patch them.
+    computes_attention_itself: bool = False
+    # True where forward rotates Q/K itself and fires hook_rot_q / hook_rot_k. A bridge that
+    # delegates to HF's attention cannot, and a HookPoint no forward reaches ignores its hooks.
+    fires_rotary_hooks: bool = False
+    # Whether forward fires hook_hidden_states; it is registered only where it does.
+    fires_hidden_states_hook: bool = False
     property_aliases = {
         "W_Q": "q.weight",
         "W_K": "k.weight",
@@ -131,7 +140,9 @@ class AttentionBridge(GeneralizedComponent):
             }
         self.hook_attn_scores = HookPoint()
         self.hook_pattern = HookPoint()
-        self.hook_hidden_states = HookPoint()
+        if self.fires_hidden_states_hook:
+            self.hook_hidden_states = HookPoint()
+            self.hook_hidden_states.hook_conversion = conversion_rule
         # Per-head attention output, pre-sum across heads.
         # Shape [batch, pos, n_heads, d_model] when fired. Gated at fire time
         # by cfg.use_attn_result; the HookPoint exists unconditionally so
@@ -147,16 +158,14 @@ class AttentionBridge(GeneralizedComponent):
         self._captured_pre_ln_residual: Optional[torch.Tensor] = None
         self._ln1_module: Optional[torch.nn.Module] = None
         if (
-            hasattr(config, "positional_embedding_type")
+            self.fires_rotary_hooks
+            and hasattr(config, "positional_embedding_type")
             and config.positional_embedding_type == "rotary"
         ):
             self.hook_rot_k = HookPoint()
             self.hook_rot_q = HookPoint()
-        self.hook_hidden_states.hook_conversion = conversion_rule
         if pattern_conversion_rule is not None:
             self.hook_pattern.hook_conversion = pattern_conversion_rule
-        self._attn_scores = None
-        self._pattern = None
         self._hf_forward_wrapped = False
         self.maintain_native_attention = maintain_native_attention
         self.requires_position_embeddings = requires_position_embeddings
@@ -194,6 +203,32 @@ class AttentionBridge(GeneralizedComponent):
         if self._captured_pre_ln_residual is not None:
             forked = self._apply_ln1_per_head(forked)
         return forked
+
+    def _fork_source(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The residual the Q/K/V fork copies: the block's pre-ln1 capture when wired."""
+        # #1317: fork pre-LN when available so hook patches match legacy.
+        captured = self._captured_pre_ln_residual
+        if captured is None:
+            return hidden_states
+        hooked = bool(self.hook_in._forward_pre_hooks) or any(
+            not getattr(callback, "_is_caching_hook", False)
+            for callback in self.hook_in._forward_hooks.values()
+        )
+        if hooked:
+            split = bool(getattr(self.config, "use_split_qkv_input", False))
+            flag = "use_split_qkv_input" if split else "use_attn_in"
+            fork_hooks = (
+                ("hook_q_input", "hook_k_input", "hook_v_input") if split else ("hook_attn_in",)
+            )
+            fork_names = [getattr(self, hook).name or hook for hook in fork_hooks]
+            warnings.warn(
+                f"A hook on {self.hook_in.name or 'attn.hook_in'} has no effect on the output "
+                f"while {flag} is on: Q/K/V are forked from the block's residual before ln1, "
+                f"so edits at attn.hook_in are bypassed. Hook {' / '.join(fork_names)} instead.",
+                UserWarning,
+                stacklevel=2,
+            )
+        return captured
 
     def setup_hook_compatibility(self) -> None:
         """Setup hook compatibility transformations to match HookedTransformer behavior.
@@ -425,6 +460,20 @@ class AttentionBridge(GeneralizedComponent):
         if hasattr(self, "hook_rot_k"):
             self.hook_rot_k.hook_conversion = TransposeRotaryHeads()
 
+    @staticmethod
+    def _kv_cache_from_kwargs(kwargs: dict[str, Any]) -> Any:
+        """Return the KV cache passed to this attention call, or None."""
+        # transformers >= 5.24 passes the cache to attention modules as `cache`.
+        past_key_values = kwargs.get("cache", None)
+        if past_key_values is None:
+            past_key_values = kwargs.get("past_key_values", None)
+        if past_key_values is None:
+            # GPT-NeoX/GPT-J/Bloom/Falcon/MPT/CodeGen/GPTBigCode still name the
+            # cache `layer_past`; missing it leaves the cache empty, so every
+            # decode step attends to itself alone and generation ignores the prompt.
+            past_key_values = kwargs.get("layer_past", None)
+        return past_key_values
+
     def _update_kv_cache(
         self, k: torch.Tensor, v: torch.Tensor, **kwargs: Any
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -434,12 +483,7 @@ class AttentionBridge(GeneralizedComponent):
         have been applied, but before computing attention scores. If no cache is
         present in kwargs, K and V are returned unchanged.
         """
-        past_key_values = kwargs.get("past_key_values", None)
-        if past_key_values is None:
-            # GPT-NeoX/GPT-J/Bloom/Falcon/MPT/CodeGen/GPTBigCode still name the
-            # cache `layer_past`; missing it leaves the cache empty, so every
-            # decode step attends to itself alone and generation ignores the prompt.
-            past_key_values = kwargs.get("layer_past", None)
+        past_key_values = self._kv_cache_from_kwargs(kwargs)
         if past_key_values is None:
             return k, v
         layer_idx = getattr(self, "_layer_idx", None)
@@ -490,6 +534,20 @@ class AttentionBridge(GeneralizedComponent):
         else:
             raise ValueError(f"Unexpected Q tensor shape: {q.shape}. Expected 3D or 4D.")
         return q, k, v, batch_size, seq_len, head_dim
+
+    def _apply_rotary_hooks(
+        self, q: torch.Tensor, k: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fire hook_rot_q / hook_rot_k on Q and K right after RoPE, [batch, heads, seq, head_dim].
+
+        For reconstructed attention that applies RoPE itself; the hooks exist only on
+        rotary configs.
+        """
+        if hasattr(self, "hook_rot_q"):
+            q = self.hook_rot_q(q)
+        if hasattr(self, "hook_rot_k"):
+            k = self.hook_rot_k(k)
+        return q, k
 
     def _apply_attn_dropout(self, attn_weights: torch.Tensor) -> torch.Tensor:
         """Apply attention dropout from the original HF component if present."""
@@ -861,7 +919,7 @@ class AttentionBridge(GeneralizedComponent):
         # Modules exposing the pattern seam (NativeAttention) run the pattern
         # through hook_pattern INSIDE the computation, so hook edits re-weight
         # the output; post-hoc firing below cannot (see _fire_post_hoc_hook).
-        pattern_hooked_inside = bool(getattr(self.original_component, "accepts_pattern_fn", False))
+        pattern_hooked_inside = self._pattern_hooked_inside()
         if pattern_hooked_inside:
             kwargs["pattern_fn"] = self.hook_pattern
         # Relative-position-bias modules (T5 family) return position_bias, not
@@ -870,18 +928,22 @@ class AttentionBridge(GeneralizedComponent):
         reroute_position_bias = self.requires_relative_position_bias
         caller_output_attentions = bool(kwargs.get("output_attentions", False))
         qk_capture: Dict[str, torch.Tensor] = {}
-        capture_handles: list = []
+        qk_projs = [self._modules.get(k) for k in ("q", "k")] if reroute_position_bias else []
         if reroute_position_bias:
             kwargs["output_attentions"] = True
-            capture_handles = self._capture_qk_outputs(qk_capture)
+            # The projections record their outputs here (no per-call hook registration, which breaks torch.compile).
+            for key, proj in zip(("q", "k"), qk_projs):
+                if proj is not None:
+                    object.__setattr__(proj, "_capture_output_into", (qk_capture, key))
         # try/finally so the captured tensor (and its autograd graph) is
         # released even if original_component raises.
         try:
             output = self.original_component(*args, **kwargs)
         finally:
             self._captured_pre_ln_residual = None
-            for handle in capture_handles:
-                handle.remove()
+            for proj in qk_projs:
+                if proj is not None:
+                    object.__setattr__(proj, "_capture_output_into", None)
         if isinstance(output, tuple) and len(output) >= 2:
             # output[0] is attention output
             # output[1] may be attention weights (pattern) or position_bias (T5)
@@ -911,29 +973,6 @@ class AttentionBridge(GeneralizedComponent):
         else:
             output = self.hook_out(output)
         return output
-
-    def _capture_qk_outputs(self, store: Dict[str, torch.Tensor]) -> list:
-        """Capture the Q/K projection outputs during the wrapped module's forward.
-
-        The relative-position-bias path rebuilds pre-softmax scores from these
-        (the wrapped module exposes neither the scores nor a seam to hook them).
-        Returns the handles; the caller removes them after the forward.
-        """
-        handles = []
-        for key in ("q", "k"):
-            proj = self._modules.get(key)
-            if proj is None:
-                continue
-
-            def make_capture(name: str):
-                def capture(module: Any, inputs: Any, out: Any) -> None:
-                    if isinstance(out, torch.Tensor):
-                        store[name] = out
-
-                return capture
-
-            handles.append(proj.register_forward_hook(make_capture(key)))
-        return handles
 
     def _fire_position_bias_module_hooks(
         self,
@@ -1010,6 +1049,16 @@ class AttentionBridge(GeneralizedComponent):
             scores = scores + position_bias
         return scores
 
+    def _pattern_hooked_inside(self) -> bool:
+        """Whether the wrapped module applies ``hook_pattern`` before its value matmul."""
+        return bool(getattr(self.original_component, "accepts_pattern_fn", False))
+
+    def hook_fires_post_hoc(self, hook_label: str) -> bool:
+        """Whether ``hook_label`` fires on a tensor the wrapped module has already consumed."""
+        if hook_label not in ("hook_pattern", "hook_attn_scores") or self.computes_attention_itself:
+            return False
+        return hook_label == "hook_attn_scores" or not self._pattern_hooked_inside()
+
     def _fire_post_hoc_hook(
         self, hook: HookPoint, tensor: torch.Tensor, hook_label: str
     ) -> torch.Tensor:
@@ -1020,10 +1069,25 @@ class AttentionBridge(GeneralizedComponent):
         Read-only hooks (e.g. caching) return the tensor unchanged and stay
         silent.
         """
+        if not (
+            hook._forward_pre_hooks
+            or module_hooks._global_forward_hooks
+            or module_hooks._global_forward_pre_hooks
+        ) and all(
+            getattr(callback, "_is_caching_hook", False)
+            for callback in hook._forward_hooks.values()
+        ):
+            return hook(tensor)
+        # Snapshot only unknown callbacks: inference tensors have no mutation counter,
+        # and an in-place edit also changes every alias used for comparison.
+        original = tensor.detach().clone()
         result = hook(tensor)
-        if isinstance(result, torch.Tensor) and result is not tensor:
+        if isinstance(result, torch.Tensor):
             try:
-                unchanged = result.shape == tensor.shape and torch.equal(result, tensor)
+                unchanged = result.shape == original.shape and (
+                    torch.equal(result, original)
+                    or torch.allclose(result, original, rtol=0, atol=0, equal_nan=True)
+                )
             except RuntimeError:
                 unchanged = False
             if not unchanged:

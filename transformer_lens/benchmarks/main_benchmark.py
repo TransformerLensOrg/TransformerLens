@@ -55,12 +55,15 @@ from transformer_lens.benchmarks.hook_registration import (
 )
 from transformer_lens.benchmarks.text_quality import benchmark_text_quality
 from transformer_lens.benchmarks.utils import (
+    SEEDED_FORWARD_RESULT,
     BenchmarkResult,
     BenchmarkSeverity,
     PhaseReferenceData,
     build_modality_input,
     compare_tensors,
     format_results,
+    forward_is_stochastic,
+    pin_forward_noise,
 )
 from transformer_lens.benchmarks.weight_processing import (
     benchmark_attention_output_centering,
@@ -225,6 +228,32 @@ def _hf_forward_with_mask_fallback(hf_model, tokens):
             except (AttributeError, ValueError):
                 continue
         raise
+
+
+def _pin_stochastic_forward(bridge, tokens, hf_model=None) -> bool:
+    """Seed the compared forwards of a model that draws random state at inference.
+
+    Detected, not declared: two forwards of the same tokens disagree, and agree once
+    seeded. A disagreement that seeding does not remove is not RNG-driven (hardware
+    non-determinism), so it is left unpinned.
+    """
+
+    def run() -> torch.Tensor:
+        return bridge(tokens)
+
+    try:
+        if not forward_is_stochastic(run):
+            return False
+        undo = pin_forward_noise(bridge.original_model)
+        if forward_is_stochastic(run):
+            undo()
+            return False
+    except Exception:
+        # Detection is best-effort; a model that cannot take this probe is checked unseeded.
+        return False
+    if hf_model is not None:
+        pin_forward_noise(hf_model)
+    return True
 
 
 def run_comparison_benchmarks(
@@ -740,14 +769,17 @@ def run_benchmark_suite(
     hf_model = None
     phase1_reference = PhaseReferenceData()
 
-    # Load bridge without weights first to detect attn_implementation and dtype
+    # Load bridge without weights first to detect attn_implementation
     if verbose:
         print("Detecting model configuration...")
     bridge_dtype = dtype
     attn_implementation = None
     try:
-        # Load a lightweight version without weights to get config
-        bridge_config_only = TransformerBridge.boot_transformers(model_name, device=device, dtype=bridge_dtype, load_weights=False, trust_remote_code=trust_remote_code)  # type: ignore[attr-defined]
+        # Only the adapter config is read, so it stays on the CPU in the default dtype:
+        # no cast, no accelerator move.
+        bridge_config_only = TransformerBridge.boot_transformers(
+            model_name, device="cpu", load_weights=False, trust_remote_code=trust_remote_code
+        )
         # Match bridge's attn_implementation: check adapter config first, then
         # default to "eager" (bridge uses output_attentions=True which forces eager).
         if hasattr(bridge_config_only.adapter.cfg, "attn_implementation"):
@@ -869,7 +901,9 @@ def run_benchmark_suite(
     if verbose:
         print("Loading TransformerBridge (unprocessed)...")
     try:
-        bridge_unprocessed = TransformerBridge.boot_transformers(model_name, device=device, dtype=bridge_dtype, trust_remote_code=trust_remote_code)  # type: ignore[attr-defined]
+        bridge_unprocessed = TransformerBridge.boot_transformers(
+            model_name, device=device, dtype=bridge_dtype, trust_remote_code=trust_remote_code
+        )
         if verbose:
             print("✓ TransformerBridge loaded (unprocessed)\n")
         # Apply the adapter's prepare_model() to the HF reference model so
@@ -877,6 +911,25 @@ def run_benchmark_suite(
         # This keeps model-specific logic in the adapter, not the benchmark.
         if hf_model is not None and hasattr(bridge_unprocessed, "adapter"):
             bridge_unprocessed.adapter.prepare_model(hf_model)
+        if (
+            not getattr(bridge_unprocessed.cfg, "is_audio_model", False)
+            and not getattr(bridge_unprocessed.cfg, "is_visual_model", False)
+            and not is_encoder_decoder_model(model_name, trust_remote_code=trust_remote_code)
+            and _pin_stochastic_forward(
+                bridge_unprocessed, bridge_unprocessed.to_tokens(test_text), hf_model
+            )
+        ):
+            # Unphased, so it is reported without entering any phase score.
+            results.append(
+                BenchmarkResult(
+                    name=SEEDED_FORWARD_RESULT,
+                    severity=BenchmarkSeverity.INFO,
+                    message="Forward draws random state; compared forwards run under a fixed seed",
+                    passed=True,
+                )
+            )
+            if verbose:
+                results[-1].print_immediate()
     except Exception as e:
         import traceback
 
@@ -976,12 +1029,11 @@ def run_benchmark_suite(
                     )
                     with torch.no_grad():
                         if is_enc_dec:
-                            decoder_start_id = getattr(
-                                getattr(hf_model, "config", None),
-                                "decoder_start_token_id",
-                                0,
+                            # Same start token the forward-pass check gives the bridge; a
+                            # config with no decoder_start_token_id (T5Gemma) starts at BOS.
+                            dec_ids = _get_decoder_input_ids(hf_model, hf_tokens.shape[0]).to(
+                                hf_tokens.device
                             )
-                            dec_ids = torch.tensor([[decoder_start_id]]).to(hf_tokens.device)
                             hf_out = hf_model(hf_tokens, decoder_input_ids=dec_ids)
                         else:
                             hf_out = _hf_forward_with_mask_fallback(hf_model, hf_tokens)
@@ -1562,7 +1614,14 @@ def run_benchmark_suite(
                 bridge_dtype = saved_bridge_dtype
                 if verbose:
                     print(f"Using dtype={bridge_dtype} from Phase 1")
-                bridge_processed = TransformerBridge.boot_transformers(model_name, device=device, dtype=bridge_dtype, trust_remote_code=trust_remote_code)  # type: ignore[attr-defined]
+                bridge_processed = TransformerBridge.boot_transformers(
+                    model_name,
+                    device=device,
+                    dtype=bridge_dtype,
+                    trust_remote_code=trust_remote_code,
+                )
+                if any(r.name == SEEDED_FORWARD_RESULT for r in results):
+                    pin_forward_noise(bridge_processed.original_model)
                 bridge_processed.enable_compatibility_mode(disable_warnings=True)
                 if verbose:
                     print("✓ TransformerBridge compatibility mode enabled (processed)\n")

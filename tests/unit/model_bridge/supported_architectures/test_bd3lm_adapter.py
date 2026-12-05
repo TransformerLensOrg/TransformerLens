@@ -4,6 +4,7 @@ Covers: config attribute propagation, component mapping bridge types and HF
 path names, applicable_phases, setup patching, and factory registration.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -321,6 +322,25 @@ class TestBD3LMArchitectureAdapterSetup:
         assert hasattr(model.backbone.vocab_embed, "weight")
         assert model.backbone.vocab_embed.weight is model.backbone.vocab_embed.embedding
 
+    @pytest.mark.parametrize("has_cuda, expected", [(False, "sdpa"), (True, "flex")])
+    def test_prepare_loading_sets_the_backend_before_the_model_is_built(
+        self,
+        adapter: BD3LMArchitectureAdapter,
+        monkeypatch: pytest.MonkeyPatch,
+        has_cuda: bool,
+        expected: str,
+    ) -> None:
+        # The backbone builds its attention mask in __init__, so prepare_model is too late.
+        from transformer_lens.model_bridge.supported_architectures import bd3lm
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: has_cuda)
+        monkeypatch.setattr(bd3lm, "force_import_remote_class", lambda *args, **kwargs: None)
+        config = SimpleNamespace(attn_backend="flex")
+
+        adapter.prepare_loading("kuleshov-group/bd3lm-owt-block_size4", {"config": config})
+
+        assert config.attn_backend == expected
+
     def test_setup_patches_attn_backend_cpu(
         self, adapter: BD3LMArchitectureAdapter, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -343,6 +363,86 @@ class TestBD3LMArchitectureAdapterSetup:
             4,
             attn_backend="sdpa",
         )
+
+
+class _RecordingBD3LM(torch.nn.Module):
+    """Stands in for the remote model: records what its forward is called with."""
+
+    def __init__(self, *, time_conditioning: bool = False, model_length: int = 8) -> None:
+        super().__init__()
+        self.config = SimpleNamespace(
+            time_conditioning=time_conditioning,
+            model_length=model_length,
+            cross_attn=True,
+            attn_backend="flex",
+        )
+        self.calls: list[dict] = []
+
+    def forward(self, input_ids=None, timesteps=None, sample_mode=None, store_kv=None):
+        self.calls.append({"timesteps": timesteps, "sample_mode": sample_mode})
+        return input_ids
+
+
+class TestBD3LMForwardDefaults:
+    """A plain prompt must reach the remote forward with inputs it can run on."""
+
+    def _prepared(self, adapter: BD3LMArchitectureAdapter, **kwargs) -> _RecordingBD3LM:
+        model = _RecordingBD3LM(**kwargs)
+        adapter.prepare_model(model)
+        return model
+
+    def test_missing_timesteps_default_to_zero_when_ignored(
+        self, adapter: BD3LMArchitectureAdapter
+    ) -> None:
+        # The backbone calls zeros_like(sigma) before using it, so a None sigma raises TypeError.
+        model = self._prepared(adapter)
+        model.forward(torch.ones(3, 5, dtype=torch.long))
+        timesteps = model.calls[-1]["timesteps"]
+        assert timesteps.shape == (3,) and not timesteps.any()
+
+    def test_given_timesteps_are_kept(self, adapter: BD3LMArchitectureAdapter) -> None:
+        model = self._prepared(adapter)
+        given = torch.tensor([10.0])
+        model.forward(torch.ones(1, 5, dtype=torch.long), timesteps=given)
+        assert model.calls[-1]["timesteps"] is given
+
+    def test_time_conditioned_checkpoint_gets_no_default(
+        self, adapter: BD3LMArchitectureAdapter
+    ) -> None:
+        model = self._prepared(adapter, time_conditioning=True)
+        model.forward(torch.ones(1, 5, dtype=torch.long))
+        assert model.calls[-1]["timesteps"] is None
+
+    def test_prompt_length_runs_through_sample_mode(
+        self, adapter: BD3LMArchitectureAdapter
+    ) -> None:
+        # Only 2 * model_length tokens fit the paired training forward.
+        model = self._prepared(adapter, model_length=8)
+        model.forward(torch.ones(1, 5, dtype=torch.long))
+        assert model.calls[-1]["sample_mode"] is True
+
+    def test_paired_length_keeps_the_training_forward(
+        self, adapter: BD3LMArchitectureAdapter
+    ) -> None:
+        model = self._prepared(adapter, model_length=8)
+        model.forward(torch.ones(1, 16, dtype=torch.long))
+        assert model.calls[-1]["sample_mode"] is None
+
+    def test_explicit_sample_mode_is_kept(self, adapter: BD3LMArchitectureAdapter) -> None:
+        model = self._prepared(adapter, model_length=8)
+        model.forward(torch.ones(1, 5, dtype=torch.long), sample_mode=False)
+        assert model.calls[-1]["sample_mode"] is False
+
+    def test_cpu_fallback_reaches_the_hf_config(
+        self, adapter: BD3LMArchitectureAdapter, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # forward() asserts config.attn_backend == "sdpa" before sampling.
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        model = _RecordingBD3LM()
+        model.backbone = MagicMock()
+        model.backbone.blocks = [MagicMock()]
+        adapter.prepare_model(model)
+        assert model.config.attn_backend == "sdpa"
 
 
 # ---------------------------------------------------------------------------

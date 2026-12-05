@@ -13,7 +13,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
-    ClassVar,
     Dict,
     Iterator,
     List,
@@ -62,9 +61,8 @@ from transformer_lens.model_bridge.generalized_components.base import (
 )
 from transformer_lens.model_bridge.generalized_components.block import (
     _BLOCK_INTERNAL_MODULES,
-    _NORM_PREFIXES,
-    _VARIANT_SUBMODULE_SET,
     VARIANT_SUBMODULE_NAMES,
+    BlockBridge,
 )
 from transformer_lens.model_bridge.generalized_components.mlp import (
     weight_layout_in_out,
@@ -76,6 +74,7 @@ from transformer_lens.model_bridge.generalized_components.moe import (
 from transformer_lens.model_bridge.get_params_util import get_bridge_params
 from transformer_lens.utilities.activation_functions import softcap_enabled
 from transformer_lens.utilities.devices import move_to_and_update_config
+from transformer_lens.utilities.multi_gpu import sync_cfg_to_parameters
 from transformer_lens.utilities.position_ids import accepts_mask_derived_position_ids
 from transformer_lens.utilities.quantization import require_readable_weight
 
@@ -136,6 +135,56 @@ def _extend_prompt_attention_mask(prompt_mask: torch.Tensor, tokens: torch.Tenso
         ],
         dim=1,
     )
+
+
+def _match_mask_to_input(mask: torch.Tensor, input: torch.Tensor) -> torch.Tensor:
+    """Broadcast a single-row ``[1, T]`` mask over ``input``'s batch; reject any other mismatch."""
+    batch, seq_len = input.shape[0], input.shape[1]
+    # A mask may be longer than the input: it also spans any cached prefix.
+    if mask.shape[0] not in (1, batch) or mask.shape[1] < seq_len:
+        raise ValueError(
+            f"attention_mask of shape {tuple(mask.shape)} does not fit input of shape "
+            f"{tuple(input.shape)}: it needs one row per input row (or a single row "
+            "shared by all) and a column for every input position."
+        )
+    return mask.expand(batch, -1)
+
+
+def _output_cache(
+    output: Any, fields: tuple[str, ...] = ("cache", "past_key_values", "cache_params")
+) -> Any:
+    """First non-None cache field; transformers >= 5.24 names it ``cache``, SSMs ``cache_params``."""
+    for field in fields:
+        cache = getattr(output, field, None)
+        if cache is not None:
+            return cache
+    return None
+
+
+def _extend_prompt_position_ids(
+    positions: torch.Tensor, tokens: torch.Tensor, prompt_mask: Optional[torch.Tensor] = None
+) -> torch.Tensor:
+    """Keep prompt coordinates and advance from each row's last attended position."""
+    n_generated = tokens.shape[1] - positions.shape[1]
+    offsets = torch.arange(1, n_generated + 1, dtype=positions.dtype, device=tokens.device)
+    positions = positions.to(tokens.device)
+    start = positions[:, -1:]
+    if prompt_mask is not None:
+        # Trailing pad columns may hold any position; generation follows the last attended one.
+        positions = positions.expand(tokens.shape[0], -1)
+        columns = torch.arange(prompt_mask.shape[1], device=tokens.device)
+        last = columns.masked_fill(prompt_mask.to(tokens.device) == 0, 0).amax(dim=-1, keepdim=True)
+        start = positions.gather(1, last)
+    return torch.cat([positions, start + offsets], dim=-1)
+
+
+def _extend_prompt_token_type_ids(
+    token_type_ids: torch.Tensor, tokens: torch.Tensor
+) -> torch.Tensor:
+    """Repeat each row's last segment id over ``tokens``' generated tail, as HF's generate does."""
+    n_generated = tokens.shape[1] - token_type_ids.shape[1]
+    token_type_ids = token_type_ids.to(tokens.device)
+    return torch.cat([token_type_ids, token_type_ids[:, -1:].repeat(1, n_generated)], dim=-1)
 
 
 class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
@@ -252,10 +301,67 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         super().__setstate__(state)
         self.cfg._bind_bridge(self)
 
-    # boot_transformers / list_supported_models / check_model_support are
-    # attached by sources.transformers.__init__ (setattr on this class) so the
-    # source package owns its own boot entry point.
-    boot_transformers: ClassVar[Callable[..., "TransformerBridge"]]
+    # Source packages attach these entry points at runtime. Declaring their
+    # signatures only while type checking keeps the bridge -> sources import
+    # direction intact while exposing the public API to typed callers.
+    if TYPE_CHECKING:
+
+        @staticmethod
+        def boot_transformers(
+            model_name: str,
+            hf_config_overrides: Optional[dict] = None,
+            device: Optional[Union[str, torch.device]] = None,
+            dtype: Optional[torch.dtype] = None,
+            tokenizer: Optional[PreTrainedTokenizerBase] = None,
+            load_weights: bool = True,
+            trust_remote_code: bool = False,
+            model_class: Optional[Any] = None,
+            hf_model: Optional[Any] = None,
+            n_ctx: Optional[int] = None,
+            revision: Optional[str] = None,
+            code_revision: Optional[str] = None,
+            checkpoint_index: Optional[int] = None,
+            checkpoint_value: Optional[int] = None,
+            device_map: Optional[Union[str, dict[str, Union[str, int]]]] = None,
+            n_devices: Optional[int] = None,
+            max_memory: Optional[dict[Union[str, int], Union[str, int]]] = None,
+            offload_folder: Optional[str] = None,
+        ) -> "TransformerBridge":
+            ...
+
+        @staticmethod
+        def boot_native(
+            config: Union[TransformerBridgeConfig, dict[str, Any]],
+            tokenizer: Optional[Any] = None,
+            device: Optional[Union[str, torch.device]] = None,
+            dtype: Optional[torch.dtype] = None,
+            model_name: str = "native",
+        ) -> "TransformerBridge":
+            ...
+
+        @staticmethod
+        def boot_tl_legacy(
+            model_name: str,
+            checkpoint_index: Optional[int] = None,
+            checkpoint_value: Optional[int] = None,
+            device: Optional[Union[str, torch.device]] = None,
+            dtype: torch.dtype = torch.float32,
+            tokenizer: Optional[Any] = None,
+        ) -> "TransformerBridge":
+            ...
+
+        @staticmethod
+        def list_supported_models(
+            architecture: Optional[str] = None,
+            verified_only: bool = False,
+        ) -> list[str]:
+            """List all models supported by TransformerLens."""
+            ...
+
+        @staticmethod
+        def check_model_support(model_id: str) -> dict:
+            """Detailed support info for a model: ``is_supported``, ``architecture_id``, ``verified``, ``suggestion``."""
+            ...
 
     @property
     def original_model(self) -> nn.Module:
@@ -487,16 +593,6 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         """
         return self._n_params_total
 
-    def _has_registered_blocks(self) -> bool:
-        """Whether a ``blocks`` stack is registered as a submodule on this bridge.
-
-        Checks ``_modules`` directly rather than ``hasattr``: ``__getattr__`` falls
-        through to the wrapped HF model, so ``hasattr(self, "blocks")`` can be True
-        for a model that merely exposes its own ``.blocks`` attribute.
-        """
-        modules = self.__dict__.get("_modules") or {}
-        return "blocks" in modules
-
     def __getattr__(self, name: str) -> Any:
         """Provide a clear error message for missing attributes."""
         # Re-invoke original_model's property so its descriptive AttributeError
@@ -664,6 +760,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             self._initialize_hook_registry()
             self._setup_hook_compatibility()
             self._register_all_aliases_recursive()
+            for block in getattr(self, "blocks", []):
+                if hasattr(block, "_maybe_wire_capture_hooks"):
+                    block._maybe_wire_capture_hooks()
 
     def _setup_hook_compatibility(self) -> None:
         """Setup hook compatibility transformations to match HookedTransformer behavior.
@@ -722,7 +821,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
 
         This method applies weight processing transformations to improve model interpretability
         without requiring a reference HookedTransformer model. Works with all architectures
-        supported by TransformerBridge, including GPT-OSS and other new models.
+        supported by TransformerBridge. Adapters may gate individual steps (GPT-OSS keeps
+        value biases unfolded).
 
         Args:
             verbose: If True, print detailed progress messages. Default: False
@@ -965,6 +1065,27 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         Returns:
             Token tensor of shape ``[batch, pos]``.
         """
+        return self._to_tokens_and_mask(
+            input,
+            prepend_bos=prepend_bos,
+            padding_side=padding_side,
+            move_to_device=move_to_device,
+            truncate=truncate,
+        )[0]
+
+    def _to_tokens_and_mask(
+        self,
+        input: Union[str, List[str]],
+        prepend_bos: Optional[bool] = None,
+        padding_side: Optional[str] = None,
+        move_to_device: bool = True,
+        truncate: bool = True,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """``to_tokens`` plus the tokenizer's attention mask, sliced in lockstep with the tokens.
+
+        Rebuilding the mask from the token ids can't tell a pad from a real token with
+        the pad's id (a literal ``<|endoftext|>`` on GPT-2), so string callers keep this one.
+        """
         assert self.tokenizer is not None, "Cannot use to_tokens without a tokenizer"
         if prepend_bos is None:
             prepend_bos = getattr(self.cfg, "default_prepend_bos", True)
@@ -984,29 +1105,66 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             # tokenize to subword garbage, so skip rather than pollute the input.
         if isinstance(input, str):
             input = [input]
-        tokens = self.tokenizer(
+        strip_eos = (
+            getattr(self.cfg, "tokenizer_appends_eos", False)
+            and self.tokenizer.eos_token_id is not None
+        )
+        # Truncation keeps the appended EOS, so leave room for it; it is stripped below.
+        max_length = self.cfg.n_ctx + int(strip_eos) if truncate else None
+        encoded = self.tokenizer(
             input,
             return_tensors="pt",
             padding=True,
             padding_side=padding_side,
             truncation=truncate,
-            max_length=self.cfg.n_ctx if truncate else None,
-        )["input_ids"]
+            max_length=max_length,
+            return_attention_mask=True,
+        )
+        tokens = encoded["input_ids"]
+        mask: Optional[torch.Tensor] = encoded.get("attention_mask")
         # Strip auto-appended EOS tokens (e.g., OLMo)
-        if (
-            getattr(self.cfg, "tokenizer_appends_eos", False)
-            and self.tokenizer.eos_token_id is not None
-        ):
+        if strip_eos:
             # Remove trailing EOS, keep at least 1 token
             while tokens.shape[-1] > 1 and (tokens[:, -1] == self.tokenizer.eos_token_id).all():
                 tokens = tokens[:, :-1]
+                if mask is not None:
+                    mask = mask[:, :-1]
+            if truncate and tokens.shape[-1] > self.cfg.n_ctx:
+                # Right-padded rows end in pads, which block the strip; the last column
+                # then holds only full rows' EOS and shorter rows' pads.
+                tokens = tokens[:, : self.cfg.n_ctx]
+                if mask is not None:
+                    mask = mask[:, : self.cfg.n_ctx]
         if not prepend_bos and tokenizer_prepends_bos:
+            n_cols = tokens.shape[-1]
             tokens = utils.get_tokens_with_bos_removed(
                 self.tokenizer, tokens, padding_side=padding_side
             )
+            if mask is not None and tokens.shape[-1] < n_cols:
+                # Each row loses one real token, so its pads stay where they were.
+                mask = mask[..., :-1] if padding_side == "left" else mask[..., 1:]
+        if mask is None:
+            # Remote-code tokenizers may omit the mask; fall back to reading the pads,
+            # which only a multi-row batch can have.
+            if (
+                tokens.shape[0] > 1
+                and isinstance(self.tokenizer, PreTrainedTokenizerBase)
+                and self.tokenizer.pad_token_id is not None
+            ):
+                mask = utils.get_attention_mask(
+                    self.tokenizer, tokens, prepend_bos, padding_side=padding_side
+                )
+            else:
+                mask = torch.ones_like(tokens)
+        mask = mask.long()
+        if mask.shape[-1] > 0:
+            # An empty prompt keeps one pad as context; an all-masked row softmaxes to NaN.
+            empty = ~mask.bool().any(dim=-1)
+            mask[empty, -1 if padding_side == "left" else 0] = 1
         if move_to_device:
             tokens = tokens.to(self.cfg.device)
-        return tokens
+            mask = mask.to(self.cfg.device)
+        return tokens, mask
 
     def encoder_output(
         self,
@@ -1758,6 +1916,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         "mamba": ("out_proj.bias",),
         "mixer": ("out_proj.bias",),
         "ssm": ("out_proj.bias",),
+        "conv": ("out_proj.bias",),
     }
 
     def _get_block_variant_bias(self, block: "GeneralizedComponent") -> Optional[torch.Tensor]:
@@ -1788,7 +1947,26 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         Includes all layer types (attn, SSM, linear-attn). Set mlp_input=True
         to target ``layer``'s MLP input, adding its variant bias unless the block is parallel.
         """
-        accumulated = torch.zeros(self.cfg.d_model, device=self.cfg.device)
+        # Walk registered submodules via nn.Module rather than self.parameters(), which
+        # delegates to original_model and raises on bridges without a wrapped module
+        # (nn.Module.parameters calls self.named_parameters, so use named_parameters).
+        first_param: Optional[nn.Parameter] = None
+        param_dtype: Optional[torch.dtype] = None
+        if "_modules" in self.__dict__:
+            for _, param in nn.Module.named_parameters(self):
+                if first_param is None:
+                    first_param = param
+                if param.is_floating_point() and param.dtype.itemsize >= 2:
+                    param_dtype = param.dtype
+                    break
+        cfg_dtype = getattr(self.cfg, "dtype", None)
+        dtype = param_dtype or (cfg_dtype if isinstance(cfg_dtype, torch.dtype) else None)
+        device = (
+            self.cfg.device
+            if getattr(self.cfg, "n_devices", 1) > 1 and self.cfg.device is not None
+            else (first_param.device if first_param is not None else self.cfg.device)
+        )
+        accumulated = torch.zeros(self.cfg.d_model, device=device, dtype=dtype)
         for i in range(layer):
             block = self.blocks[i]
             scale = getattr(block, "residual_contribution_scale", 1.0)
@@ -1798,7 +1976,10 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             if include_mlp_biases and "mlp" in block._modules:
                 b_out = getattr(block.mlp, "b_out", None)
                 if b_out is not None:
-                    accumulated = accumulated + b_out.to(accumulated.device) * scale
+                    mlp_scale = getattr(block, "mlp_contribution_scale", scale) * getattr(
+                        block.mlp, "_neuron_contribution_scale", 1.0
+                    )
+                    accumulated = accumulated + b_out.to(accumulated.device) * mlp_scale
         if mlp_input:
             assert layer < self.cfg.n_layers, "Cannot include attn_bias from beyond the final layer"
             block = self.blocks[layer]
@@ -1897,13 +2078,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         types = []
         for block in self.blocks:
             variants = [n for n in VARIANT_SUBMODULE_NAMES if n in block._modules]
-            universals = sorted(
-                n
-                for n in block._modules
-                if n not in _VARIANT_SUBMODULE_SET
-                and n not in _BLOCK_INTERNAL_MODULES
-                and not n.startswith(_NORM_PREFIXES)
-            )
+            universals = sorted(BlockBridge.universal_submodules(block._modules))
             parts = variants + universals
             types.append("+".join(parts) if parts else "unknown")
         return types
@@ -2013,25 +2188,32 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         Bridge analog of :meth:`HookedTransformer.input_to_embed`. Returns
         ``(residual, tokens, shortformer_pos_embed, attention_mask)``; feed the
         residual to ``forward(..., start_at_layer=0)`` to resume the pass.
+        ``attention_mask`` is the caller's mask, else the tokenizer's for a padded
+        string batch on either padding side, else one read off the pad token for a
+        token tensor when the tokenizer pads left, else ``None``.
 
-        ``shortformer_pos_embed`` is always ``None``: for the models the bridge
-        supports the residual already carries positional information, so there is
-        no separate positional stream to return.
+        ``shortformer_pos_embed`` is always ``None``: no model returns a separate
+        positional stream. Shortformer blocks re-derive positions themselves, so a
+        shortformer model's returned residual carries no positions.
         """
         if isinstance(input, (str, list)):
             assert self.tokenizer is not None, "Must provide a tokenizer for string input."
-            tokens = self.to_tokens(input, prepend_bos=prepend_bos, padding_side=padding_side)
+            tokens, string_mask = self._to_tokens_and_mask(
+                input, prepend_bos=prepend_bos, padding_side=padding_side
+            )
+            if attention_mask is None and not bool(string_mask.all()):
+                attention_mask = string_mask
         else:
             tokens = input
             if isinstance(tokens, torch.Tensor) and tokens.ndim == 1:
                 tokens = tokens.unsqueeze(0)
-        if (
-            attention_mask is None
-            and self.tokenizer is not None
-            and self.tokenizer.padding_side == "left"
-        ):
-            _prepend = self.cfg.default_prepend_bos if prepend_bos is None else prepend_bos
-            attention_mask = utils.get_attention_mask(self.tokenizer, tokens, _prepend)
+            if (
+                attention_mask is None
+                and self.tokenizer is not None
+                and self.tokenizer.padding_side == "left"
+            ):
+                _prepend = self.cfg.default_prepend_bos if prepend_bos is None else prepend_bos
+                attention_mask = utils.get_attention_mask(self.tokenizer, tokens, _prepend)
         residual = self.forward(tokens, stop_at_layer=0, attention_mask=attention_mask)
         return residual, tokens, None, attention_mask
 
@@ -2074,6 +2256,25 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         self.__dict__["_derived_position_ids_ok"] = (underlying, accepts)
         return accepts
 
+    def _check_token_range_on_mps(self, tokens: torch.Tensor) -> None:
+        """Raise on out-of-range token ids, which the MPS embedding lookup returns silently."""
+        # Multimodal models legitimately pass placeholder ids beyond the text table.
+        if tokens.dtype == torch.bool or tokens.numel() == 0 or self.cfg.is_multimodal:
+            return
+        get_input_embeddings = getattr(self.original_model, "get_input_embeddings", None)
+        try:
+            embed = get_input_embeddings() if callable(get_input_embeddings) else None
+        except NotImplementedError:
+            embed = None
+        rows = getattr(embed, "num_embeddings", None)
+        n_rows = rows if isinstance(rows, int) else self.cfg.d_vocab
+        low, high = torch.stack(torch.aminmax(tokens)).tolist()
+        if low < 0 or high >= n_rows:
+            raise ValueError(
+                f"Token ids span [{low}, {high}] but must lie in [0, {n_rows}) for this "
+                f"model's input embedding (d_vocab={self.cfg.d_vocab})."
+            )
+
     @staticmethod
     def _seq2seq_loss(
         logits: torch.Tensor,
@@ -2091,16 +2292,25 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 f"dimensions, got labels {tuple(labels.shape)} and logits "
                 f"{tuple(logits.shape)}"
             )
-        if not per_token and isinstance(native_loss, torch.Tensor):
+        # A half-precision native mean can overflow; one in at least float32 is kept, as it
+        # may carry model-specific terms (e.g. Switch Transformers' router losses).
+        if (
+            not per_token
+            and isinstance(native_loss, torch.Tensor)
+            and native_loss.dtype == torch.promote_types(native_loss.dtype, torch.float32)
+        ):
             return native_loss
 
         losses = F.cross_entropy(
             logits.flatten(0, 1),
             labels.flatten(),
-            reduction="none" if per_token else "mean",
+            reduction="none",
             ignore_index=-100,
-        )
-        return losses.view_as(labels) if per_token else losses
+        ).view_as(labels)
+        if per_token:
+            return losses
+        total = losses.sum(dtype=torch.promote_types(losses.dtype, torch.float32))
+        return total / (labels != -100).sum()
 
     def _finalize_seq2seq_return(
         self,
@@ -2145,10 +2355,10 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 feed back on the next call for incremental decoding.
             loss_per_token: Whether to return loss per token
             prepend_bos: Whether to prepend BOS token
-            padding_side: Which side to pad on when tokenizing a list of strings. For a
-                token tensor, the side it was already padded on: the attention mask is
-                then read off the pad token. Pass ``attention_mask`` instead when the pad
-                id also occurs as a real token.
+            padding_side: Which side to pad on when tokenizing a list of strings, whose
+                mask is the tokenizer's own. For a token tensor, the side it was already
+                padded on: the attention mask is then read off the pad token. Pass
+                ``attention_mask`` instead when the pad id also occurs as a real token.
             labels: Explicit language-model targets. Encoder-decoder models require
                 labels for loss; decoder-only models fall back to input IDs when omitted.
             past_key_values: HuggingFace KV cache from a prior ``use_cache=True`` step
@@ -2163,6 +2373,14 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 output is discarded when block k swaps in the residual) but are excluded
                 from ``run_with_cache`` output. Requires an HF model that accepts
                 ``inputs_embeds``; only supported on the standard ``blocks`` stack.
+                Pass the original ``attention_mask`` and any explicit ``position_ids``
+                when resuming. Mask-derived positions follow the same policy as token
+                input; ordinary external ``inputs_embeds`` retain HF's position defaults.
+                Positions on resume come from the ``attention_mask`` passed with the
+                residual, so a mask that differs from the original forward's (e.g. one
+                that hides a token from later layers) also moves every position after
+                the change; pass explicit ``position_ids`` to pin them. A ``[1, pos]``
+                mask is shared by every row of the batch.
             stop_at_layer: Return the residual stream entering this block instead of the
                 model output. ``n_layers`` returns what leaves the last block, before the
                 final norm and unembed, and a value outside ``[-n_layers, n_layers]``
@@ -2224,9 +2442,23 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             effective_stop_at_layer = self._resolve_stop_at_layer(stop_at_layer, len(self.blocks))
         if start_at_layer is not None:
             input = self._setup_start_at_layer(input, start_at_layer)
-        if effective_stop_at_layer is not None:
-            for block in self.blocks:
-                block._stop_at_layer_idx = effective_stop_at_layer
+        # A float input other than audio or an image goes to HF as inputs_embeds, so the
+        # token embedding is skipped just as on a resumed run.
+        skip_embedding = start_at_layer is not None or (
+            isinstance(input, torch.Tensor)
+            and input.is_floating_point()
+            and not any(
+                getattr(self.cfg, flag, False)
+                for flag in ("is_audio_model", "is_audio_seq2seq", "is_visual_model")
+            )
+        )
+        self._note_run(
+            effective_stop_at_layer, start_layer=start_at_layer, skip_embedding=skip_embedding
+        )
+        # Armed by position in the bridge's own stack: HF module names (h.N, layers.N,
+        # encoder.layer.N, ...) are too varied to parse back into an index.
+        if effective_stop_at_layer is not None and effective_stop_at_layer < len(self.blocks):
+            self.blocks[effective_stop_at_layer]._stop_at_layer_idx = effective_stop_at_layer
 
         # Map HookedEncoderDecoder-style kwargs to HF-compatible names
         if "decoder_input" in kwargs:
@@ -2245,6 +2477,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             and not getattr(self.cfg, "is_audio_model", False)
             and not getattr(self.cfg, "is_visual_model", False)
         )
+        _string_mask: Optional[torch.Tensor] = None
         _resolved_padding_side = padding_side
         if _resolved_padding_side is None and self.tokenizer is not None:
             _resolved_padding_side = getattr(self.tokenizer, "padding_side", "right")
@@ -2273,9 +2506,14 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                         "Visual models require tensor input (pixel values), not text. "
                         "Pass a torch.Tensor or use the pixel_values parameter."
                     )
-                input_ids = self.to_tokens(
-                    input, prepend_bos=prepend_bos, padding_side=padding_side
-                )
+                if _is_batched_list:
+                    input_ids, _string_mask = self._to_tokens_and_mask(
+                        input, prepend_bos=prepend_bos, padding_side=_resolved_padding_side
+                    )
+                else:
+                    input_ids = self.to_tokens(
+                        input, prepend_bos=prepend_bos, padding_side=padding_side
+                    )
             else:
                 input_ids = input
                 # Promote 1D integer token tensors to 2D [batch=1, seq] to match
@@ -2293,6 +2531,12 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             _is_inputs_embeds = (
                 isinstance(input_ids, torch.Tensor) and input_ids.is_floating_point()
             )
+            if (
+                isinstance(input_ids, torch.Tensor)
+                and input_ids.device.type == "mps"
+                and not _is_inputs_embeds
+            ):
+                self._check_token_range_on_mps(input_ids)
 
             # A token tensor carries no record of its padding. As in generate(), an
             # explicit padding_side says how it was padded, so the mask is read off
@@ -2333,15 +2577,19 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                             "Pass attention_mask=... to state the padding directly instead."
                         )
                 else:
-                    derived_mask = utils.get_attention_mask(
-                        self.tokenizer,
-                        input_ids,
-                        prepend_bos=(
-                            getattr(self.cfg, "default_prepend_bos", True)
-                            if prepend_bos is None
-                            else prepend_bos
-                        ),
-                        padding_side=_resolved_padding_side,
+                    derived_mask = (
+                        _string_mask
+                        if _string_mask is not None
+                        else utils.get_attention_mask(
+                            self.tokenizer,
+                            input_ids,
+                            prepend_bos=(
+                                getattr(self.cfg, "default_prepend_bos", True)
+                                if prepend_bos is None
+                                else prepend_bos
+                            ),
+                            padding_side=_resolved_padding_side,
+                        )
                     ).to(self.cfg.device)
                     # A tensor with no pads stays on the unmasked path, so its logits are unchanged.
                     _is_unpadded = _is_padded_tokens and bool(derived_mask.all())
@@ -2350,15 +2598,16 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                         # logits are unchanged, and only the loss reads the mask.
                         _loss_attention_mask = derived_mask
                     elif not _is_unpadded:
+                        # Positions come from the mask-derivation below, so a padded string
+                        # batch and the same tokens with this mask share one rule.
                         attention_mask = derived_mask
-                        # Gated on the target for the same reason the derivation below
-                        # is: a fixed-signature forward raises TypeError on the kwarg,
-                        # and a model that owns its own position derivation is
-                        # overridden by it (#1626).
-                        if "position_ids" not in kwargs and self._accepts_derived_position_ids():
-                            position_ids = attention_mask.long().cumsum(-1) - 1
-                            position_ids.masked_fill_(attention_mask == 0, 1)
-                            kwargs["position_ids"] = position_ids
+
+            # A resumed residual travels as inputs_embeds but is indexed in token coordinates.
+            _in_token_coordinates = isinstance(input_ids, torch.Tensor) and (
+                start_at_layer is not None or (not _is_inputs_embeds and input_ids.ndim == 2)
+            )
+            if _in_token_coordinates and attention_mask is not None and attention_mask.ndim == 2:
+                attention_mask = _match_mask_to_input(attention_mask, input_ids)
 
             # Any masked-out token shifts the absolute position of every real token
             # after it, so positions must be derived from the mask rather than left
@@ -2372,10 +2621,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             if (
                 attention_mask is not None
                 and "position_ids" not in kwargs
-                and not _is_inputs_embeds
+                and _in_token_coordinates
                 and attention_mask.ndim == 2
-                and isinstance(input_ids, torch.Tensor)
-                and input_ids.ndim == 2
                 and attention_mask.shape[1] >= input_ids.shape[1]
                 and self._accepts_derived_position_ids()
             ):
@@ -2527,10 +2774,10 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 logits = to_torch(logits)
             # Stash only the cache object (not the full output) for generate().
             if getattr(self, "_capture_hf_cache", False):
-                self._last_hf_cache = getattr(output, "past_key_values", None)
+                # The KV replay feeds this back as past_key_values, which SSMs silently ignore.
+                self._last_hf_cache = _output_cache(output, ("cache", "past_key_values"))
             if return_type == "logits_and_cache":
-                past_key_values = getattr(output, "past_key_values", None)
-                return (logits, past_key_values)
+                return (logits, _output_cache(output))
             if is_encoder_decoder and return_type in ("loss", "both"):
                 assert isinstance(
                     logits, torch.Tensor
@@ -2604,12 +2851,18 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
 
     def _audio_generation_inputs(
         self, input: Any, kwargs: Dict[str, Any], max_new_tokens: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Audio features and decoder prompt for audio seq2seq generation.
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Audio features, decoder prompt and timestamp flag for audio seq2seq generation.
 
-        The prompt is ``decoder_input`` if given, else the tokenizer's prefix tokens
-        (Whisper: <|startoftranscript|>, the language and task set with
-        ``tokenizer.set_prefix_tokens``, <|notimestamps|>), else decoder_start alone.
+        The prompt is ``decoder_input`` if given. Otherwise it is built as HF's Whisper
+        generate builds it: <|startoftranscript|>, the language (``language``, else
+        ``generation_config.language``, else detected from the audio on a multilingual
+        checkpoint), the task (``task``, else ``generation_config.task``, default
+        transcribe), and <|notimestamps|> unless ``return_timestamps`` (else
+        ``generation_config.return_timestamps``). A tokenizer whose prefix already names a
+        language (``tokenizer.set_prefix_tokens``) supplies the prompt when neither the
+        call nor the generation config sets language or task, as does a checkpoint
+        without language tokens.
         """
         if not (isinstance(input, torch.Tensor) and input.is_floating_point()):
             raise ValueError(
@@ -2618,14 +2871,23 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 "decoder prompt as decoder_input."
             )
         features = input.to(self.cfg.device)
+        language = kwargs.pop("language", None)
+        task = kwargs.pop("task", None)
+        return_timestamps = kwargs.pop("return_timestamps", None)
+        if return_timestamps is None:
+            generation_config = getattr(self.original_model, "generation_config", None)
+            return_timestamps = getattr(generation_config, "return_timestamps", None)
+        return_timestamps = bool(return_timestamps)
         prompt = kwargs.pop("decoder_input", None)
         if prompt is None:
             prompt = kwargs.pop("decoder_input_ids", None)
+        if prompt is not None and (language is not None or task is not None):
+            raise ValueError(
+                "Pass the decoder prompt either as decoder_input or through language and "
+                "task, not both."
+            )
         if prompt is None:
-            prefix = getattr(self.tokenizer, "prefix_tokens", None) or [
-                self.cfg.decoder_start_token_id
-            ]
-            prompt = torch.tensor([prefix])
+            prompt = self._audio_decoder_prompt(features, language, task, return_timestamps)
         prompt = self._align_decoder_batch(
             torch.as_tensor(prompt, device=self.cfg.device), features.shape[0], "decoder_input"
         )
@@ -2634,7 +2896,121 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 f"The decoder prompt ({prompt.shape[1]} tokens) plus max_new_tokens "
                 f"({max_new_tokens}) exceeds the decoder's {self.cfg.n_ctx} positions."
             )
-        return features, prompt
+        return features, prompt, return_timestamps
+
+    def _audio_decoder_prompt(
+        self,
+        features: torch.Tensor,
+        language: Optional[Union[str, Sequence[str]]],
+        task: Optional[str],
+        return_timestamps: bool,
+    ) -> torch.Tensor:
+        """The default decoder prompt for audio seq2seq generation; see
+        :meth:`_audio_generation_inputs`."""
+        generation_config = getattr(self.original_model, "generation_config", None)
+        lang_to_id = getattr(generation_config, "lang_to_id", None) or {}
+        task_to_id = getattr(generation_config, "task_to_id", None) or {}
+        no_timestamps = getattr(generation_config, "no_timestamps_token_id", None)
+        start = getattr(generation_config, "decoder_start_token_id", None)
+        if start is None:
+            start = self.cfg.decoder_start_token_id
+        if start is None:
+            raise ValueError("Audio seq2seq generation needs a decoder_start_token_id.")
+        tokenizer_language = getattr(self.tokenizer, "language", None)
+
+        if (language is not None or task is not None) and not lang_to_id:
+            raise ValueError(
+                "This checkpoint's generation config has no language tokens (an English-only "
+                "model), so language and task do not apply."
+            )
+        if lang_to_id:
+            if language is None:
+                language = getattr(generation_config, "language", None)
+            if task is None:
+                task = getattr(generation_config, "task", None)
+        if not lang_to_id or (language is None and task is None and tokenizer_language):
+            prefix = list(getattr(self.tokenizer, "prefix_tokens", None) or [start])
+            if return_timestamps and prefix and prefix[-1] == no_timestamps:
+                prefix = prefix[:-1]
+            return torch.tensor([prefix])
+
+        if task is not None and task not in task_to_id:
+            raise ValueError(f"task must be one of {sorted(task_to_id)}, got {task!r}")
+
+        # HF's rules (WhisperGenerationMixin._retrieve_init_tokens): with neither language
+        # nor task, the checkpoint's forced_decoder_ids extend the prompt; real checkpoints
+        # force [[1, None], [2, <|transcribe|>]], where None means detect the language.
+        init: list[Optional[int]] = [start]
+        if language is None and task is None:
+            forced = getattr(generation_config, "forced_decoder_ids", None) or getattr(
+                self.original_model.config, "forced_decoder_ids", None
+            )
+            for position, token in forced or []:
+                if position != len(init):
+                    break
+                init.append(token)
+
+        batch = features.shape[0]
+        if language is not None:
+            languages = [language] * batch if isinstance(language, str) else list(language)
+            if len(languages) != batch:
+                raise ValueError(
+                    f"language has {len(languages)} entries but the audio features have "
+                    f"{batch} clips; pass one language, or one per clip."
+                )
+            lang_ids = [self._whisper_language_id(lang, lang_to_id) for lang in languages]
+        elif len(init) <= 1 or init[1] is None:
+            detected = self._detect_audio_language(features, start, list(lang_to_id.values()))
+            lang_ids = detected.tolist()
+        else:
+            lang_ids = [cast(int, init[1])] * batch
+
+        task_ids = set(task_to_id.values())
+        rows = []
+        for lang_id in lang_ids:
+            row = [start, lang_id] + init[2:]
+            if task is not None:
+                if any(token in task_ids for token in row):
+                    row = [task_to_id[task] if token in task_ids else token for token in row]
+                else:
+                    row.append(task_to_id[task])
+            elif language is not None and "transcribe" in task_to_id:
+                if not any(token in task_ids for token in row):
+                    row.append(task_to_id["transcribe"])
+            if not return_timestamps and no_timestamps is not None and row[-1] != no_timestamps:
+                row.append(no_timestamps)
+            elif return_timestamps and row[-1] == no_timestamps:
+                row = row[:-1]
+            rows.append([token for token in row if token is not None])
+        return torch.tensor(rows)
+
+    @staticmethod
+    def _whisper_language_id(language: str, lang_to_id: Dict[str, int]) -> int:
+        """A language token id from a code ("en"), a name ("english") or a token ("<|en|>")."""
+        from transformers.models.whisper.tokenization_whisper import TO_LANGUAGE_CODE
+
+        name = language.lower()
+        if name in lang_to_id:
+            token = name
+        elif name in TO_LANGUAGE_CODE:
+            token = f"<|{TO_LANGUAGE_CODE[name]}|>"
+        else:
+            token = f"<|{name}|>"
+        if token not in lang_to_id:
+            raise ValueError(f"Unsupported language {language!r} for this checkpoint.")
+        return lang_to_id[token]
+
+    def _detect_audio_language(
+        self, features: torch.Tensor, start: int, language_ids: list[int]
+    ) -> torch.Tensor:
+        """The most likely language token per clip, as HF's Whisper ``detect_language`` picks
+        it; one forward through the bridge, so encoder and decoder hooks fire on it."""
+        start_ids = torch.full((features.shape[0], 1), start, device=features.device)
+        with torch.no_grad():
+            logits = self(features, decoder_input=start_ids)[:, -1]
+        allowed = torch.full_like(logits, float("-inf"))
+        allowed[:, language_ids] = 0.0
+        return (logits + allowed).argmax(dim=-1)
 
     def _setup_start_at_layer(self, input: Any, start_at_layer: int) -> torch.Tensor:
         """Arm residual-stream injection at block ``start_at_layer``.
@@ -2676,13 +3052,18 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             start_at_layer += n_blocks
         if not 0 <= start_at_layer < n_blocks:
             raise ValueError(f"start_at_layer={start_at_layer} out of range [0, {n_blocks}).")
+        start_block = self.blocks[start_at_layer]
+        if not callable(getattr(start_block, "_maybe_inject_start_residual", None)):
+            raise NotImplementedError(
+                f"start_at_layer is not supported on {type(start_block).__name__} blocks: "
+                "they carry no single residual stream to swap the caller's tensor in for."
+            )
         # The returned tensor is fed to HF as inputs_embeds; stash a clone so an
         # architecture that mutates inputs_embeds in place can't corrupt the value
         # block ``start_at_layer`` swaps back in.
         injected = residual.clone()
-        for block in self.blocks:
-            block._start_at_layer_idx = start_at_layer
-            block._start_residual = injected
+        start_block._start_at_layer_idx = start_at_layer
+        start_block._start_residual = injected
         return residual
 
     def _teardown_start_at_layer(self) -> None:
@@ -2805,6 +3186,24 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             )
         return processors
 
+    def _whisper_timestamp_processor(self, prompt_length: int) -> Any:
+        """HF's Whisper timestamp rules for return_timestamps: timestamps come in pairs,
+        never decrease, and the first is at most max_initial_timestamp_index."""
+        generation_config = getattr(self.original_model, "generation_config", None)
+        if (
+            generation_config is None
+            or getattr(generation_config, "no_timestamps_token_id", None) is None
+        ):
+            raise ValueError(
+                "return_timestamps needs generation_config.no_timestamps_token_id, which "
+                "this checkpoint does not set."
+            )
+        from transformers.generation.logits_process import (
+            WhisperTimeStampLogitsProcessor,
+        )
+
+        return WhisperTimeStampLogitsProcessor(generation_config, begin_index=prompt_length)
+
     def _encoder_decoder_setup(
         self,
         input_tokens: torch.Tensor,
@@ -2846,22 +3245,34 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             seed = torch.cat([seed, forced], dim=1)
         return seed, min_decoder_length
 
-    def _left_padded_prompt_mask(
-        self, prompts: List[str], tokens: torch.Tensor, prepend_bos: Optional[bool]
-    ) -> torch.Tensor:
-        """Attention mask for ``prompts`` left-padded into ``tokens``, from each one's length.
-
-        The tokens alone can't give this when the pad id is also a real token, as BOS is on
-        GPT-2-style tokenizers: a row's last pad and a leading BOS look the same.
-        """
-        mask = torch.zeros_like(tokens)
-        for row, prompt in enumerate(prompts):
-            n_real = self.to_tokens(
-                prompt, prepend_bos=prepend_bos, move_to_device=False, truncate=False
-            ).shape[-1]
-            # An empty prompt keeps its last pad as context, and -0 would select the whole row.
-            mask[row, -max(n_real, 1) :] = 1
-        return mask
+    def _set_decode_step_position_ids(
+        self,
+        forward_kwargs: Dict[str, Any],
+        running_attention_mask: Optional[torch.Tensor],
+        current_tokens: torch.Tensor,
+    ) -> None:
+        """Give a cached one-token decode step the new token's ``position_ids``."""
+        # Slice explicit positions too; only derived positions use the
+        # model-compatibility gate.
+        if "position_ids" in forward_kwargs:
+            forward_kwargs["position_ids"] = forward_kwargs["position_ids"][:, -1:]
+        # Both the mask-derived position and the last-index fallback sit behind the
+        # gate: a model that refuses derived positions would otherwise be handed
+        # pad-counting positions.
+        elif self._accepts_derived_position_ids():
+            if running_attention_mask is not None:
+                # The last index counts pad slots, so it is wrong for a left-padded
+                # prompt. Derive the new token's position from the mask instead.
+                forward_kwargs["position_ids"] = utils.get_offset_position_ids(
+                    0, running_attention_mask.long()
+                )[:, -1:]
+            else:
+                forward_kwargs["position_ids"] = torch.full(
+                    (current_tokens.shape[0], 1),
+                    current_tokens.shape[1] - 1,
+                    dtype=torch.long,
+                    device=current_tokens.device,
+                )
 
     def _generate_tokens(
         self,
@@ -2901,6 +3312,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         forced_eos_token_id: Optional[int] = None,
         suppress_processors: Sequence[Any] = (),
         encoder_outputs: Optional[Any] = None,
+        prompt_position_ids: Optional[torch.Tensor] = None,
     ) -> Generator[Tuple[torch.Tensor, torch.Tensor, bool], None, None]:
         """Core generation loop. Yields (sampled_tokens, raw_logits, all_finished) per step.
 
@@ -2912,6 +3324,24 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         the running sequence each step and folded into the finished-sequence mask alongside
         EOS, so when it is ``None`` the loop runs the EOS-only path unchanged.
         """
+        last_prompt_positions = None
+        if (
+            initial_attention_mask is not None
+            and not is_encoder_decoder
+            and not use_stateful_cache
+            and not _generate_from_embeds
+            and pixel_values is None
+            and not multimodal_kwargs
+        ):
+            columns = torch.arange(
+                initial_attention_mask.shape[1], device=initial_attention_mask.device
+            )
+            last_prompt_positions = columns.masked_fill(initial_attention_mask == 0, -1).amax(
+                dim=-1
+            )
+            if bool((last_prompt_positions < 0).any()):
+                raise ValueError("Each prompt row must have at least one attended token.")
+
         _hf_kv_cache = None
         # A prior multimodal forward caches mrope deltas on the wrapped model, and a
         # text-only generation would inherit them through the KV-cache position path
@@ -2943,11 +3373,20 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         # Pure-SSM models (Mamba-1/2) take the stateful cache as `cache_params`;
         # modern hybrids (Bamba, NemotronH, FalconH1) take `past_key_values` and
         # would receive a duplicate cache_params via **kwargs cascade otherwise.
+        # transformers >= 5.24 names it `cache` on both.
         stateful_cache_kwarg = "cache_params"
         if use_stateful_cache:
             forward_params = inspect.signature(self.original_model.forward).parameters
-            if "cache_params" not in forward_params:
+            if "cache" in forward_params:
+                stateful_cache_kwarg = "cache"
+            elif "cache_params" not in forward_params:
                 stateful_cache_kwarg = "past_key_values"
+
+        # Vision models apply their own per-step token_type_ids rules (Gemma 3 drops
+        # them after prefill), so only text generation carries them past the prompt.
+        prompt_token_type_ids = multimodal_kwargs.get("token_type_ids")
+        if pixel_values is not None or not isinstance(prompt_token_type_ids, torch.Tensor):
+            prompt_token_type_ids = None
 
         for gen_step_idx in tqdm.tqdm(range(max_new_tokens), disable=not verbose):
             with torch.no_grad():
@@ -2996,6 +3435,14 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                             forward_kwargs["pixel_values"] = pixel_values
                         if multimodal_kwargs:
                             forward_kwargs.update(multimodal_kwargs)
+                    if prompt_token_type_ids is not None:
+                        forward_kwargs["token_type_ids"] = _extend_prompt_token_type_ids(
+                            prompt_token_type_ids, current_tokens
+                        )
+                    if prompt_position_ids is not None:
+                        forward_kwargs["position_ids"] = _extend_prompt_position_ids(
+                            prompt_position_ids, current_tokens, initial_attention_mask
+                        )
                     if use_stateful_cache:
                         forward_kwargs[stateful_cache_kwarg] = mamba_cache
                         forward_kwargs["use_cache"] = True
@@ -3018,10 +3465,14 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                             input_seq_pos = input_tokens.shape[1] + gen_step_idx - 1
                             cache_position = torch.tensor([input_seq_pos], device=self.cfg.device)
                             forward_kwargs["cache_position"] = cache_position
-                            if "position_ids" in forward_kwargs:
-                                forward_kwargs["position_ids"] = forward_kwargs["position_ids"][
-                                    :, -1:
-                                ]
+                            if stateful_cache_kwarg == "cache_params":
+                                # As HF's generate does for pure SSMs: the one-token step
+                                # would otherwise mask with the full running-length mask.
+                                forward_kwargs.pop("attention_mask", None)
+                            # HF >= 5.4 ignores cache_position; Bamba then puts the token at 0.
+                            self._set_decode_step_position_ids(
+                                forward_kwargs, running_attention_mask, current_tokens
+                            )
                             logits = self(
                                 current_tokens[:, -1:],
                                 return_type="logits",
@@ -3044,32 +3495,13 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                                     dtype=torch.long,
                                     device=device,
                                 )
-                            # Gated as a whole (#1626): every branch below supplies
-                            # position_ids, so gating only the prompt derivation
-                            # above would divert a refused model into the
-                            # total_len - 1 fallback, which counts pad slots and is
-                            # wrong per row for a left-padded batch. A model that
-                            # owns its position derivation gets the mask alone,
-                            # matching the uncached path.
-                            if self._accepts_derived_position_ids():
-                                if "position_ids" in forward_kwargs:
-                                    forward_kwargs["position_ids"] = forward_kwargs["position_ids"][
-                                        :, -1:
-                                    ]
-                                elif running_attention_mask is not None:
-                                    # total_len - 1 counts pad slots, so it is wrong
-                                    # for a left-padded prompt. Derive the new token's
-                                    # position from the mask instead.
-                                    forward_kwargs["position_ids"] = utils.get_offset_position_ids(
-                                        0, running_attention_mask.long()
-                                    )[:, -1:]
-                                else:
-                                    forward_kwargs["position_ids"] = torch.full(
-                                        (batch_size, 1),
-                                        total_len - 1,
-                                        dtype=torch.long,
-                                        device=device,
-                                    )
+                            if "token_type_ids" in forward_kwargs:
+                                forward_kwargs["token_type_ids"] = forward_kwargs["token_type_ids"][
+                                    :, -1:
+                                ]
+                            self._set_decode_step_position_ids(
+                                forward_kwargs, running_attention_mask, current_tokens
+                            )
                             logits = self(
                                 current_tokens[:, -1:],
                                 return_type="logits",
@@ -3087,6 +3519,10 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                         _hf_kv_cache = self._last_hf_cache or _hf_kv_cache
                         del self._last_hf_cache
                 raw_logits = logits[:, -1, :]
+                if gen_step_idx == 0 and last_prompt_positions is not None:
+                    # Decode from the last real prompt token, not a right pad.
+                    rows = torch.arange(logits.shape[0], device=logits.device)
+                    raw_logits = logits[rows, last_prompt_positions.to(logits.device), :]
                 # Clone so processors may edit scores in place without leaking into raw_logits.
                 final_logits = raw_logits.clone()
 
@@ -3217,6 +3653,36 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             return False
         return use_past_kv_cache
 
+    def _refuse_alibi_prompt_mask_gaps(
+        self, api_name: str, prompt_mask: Optional[torch.Tensor]
+    ) -> None:
+        """Reject a prompt mask with a masked column after an attended one on column-index ALiBi."""
+        adapter = self.__dict__.get("adapter")
+        if prompt_mask is None or not getattr(adapter, "alibi_from_column_index", False):
+            return
+        attended = prompt_mask != 0
+        # Left padding is the only layout whose attended columns keep their ALiBi distances.
+        if bool((attended.cummax(dim=-1).values != attended).any()):
+            raise ValueError(
+                "Right-padded or gapped prompts are not supported in generation on ALiBi "
+                f"models: a {api_name}() prompt row has a masked column after an attended "
+                "one. Left-pad the batch instead, or generate the rows separately."
+            )
+
+    def _refuse_stateful_right_padding(
+        self, where: str, prompt_mask: Optional[torch.Tensor]
+    ) -> None:
+        """Reject a prompt mask with a row that ends in masked columns on a stateful model."""
+        if prompt_mask is None or not bool((prompt_mask[:, -1] == 0).any()):
+            return
+        # The recurrent state has already run over the trailing pads, so no choice
+        # of logit column recovers the row.
+        raise ValueError(
+            f"Right-padded prompts are not supported on stateful models in {where}: a "
+            "prompt row ends in masked columns. Left-pad the batch instead, or generate "
+            "the rows separately."
+        )
+
     def _ensure_generation_supported(self, api_name: str) -> None:
         """Reject autoregressive generation for forward-only architectures."""
         if not self.adapter.supports_generation:
@@ -3231,6 +3697,79 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 f"TransformerBridge.{api_name}() generation is not supported by "
                 f"the {architecture} architecture.{hint}"
             )
+
+    def _padded_prompt_mask(
+        self,
+        api_name: str,
+        tokens: torch.Tensor,
+        padding_side: str,
+        prepend_bos: Optional[bool],
+    ) -> Optional[torch.Tensor]:
+        """Read a padded token prompt's mask off the pad token; None when nothing is padded."""
+        # Without a tokenizer or pad id the argument would be inert; say so rather than
+        # quietly generate with the pads as context.
+        if not isinstance(self.tokenizer, PreTrainedTokenizerBase):
+            raise ValueError(
+                f"{api_name}(padding_side=...) reads the padding off the pad token, "
+                "which needs a tokenizer; this bridge has none. Pass "
+                "attention_mask=... to state the padding directly instead."
+            )
+        if self.tokenizer.pad_token_id is None:
+            raise ValueError(
+                f"{api_name}(padding_side=...) reads the padding off the pad token, "
+                "but this tokenizer has no pad_token_id. Set one, or pass "
+                "attention_mask=... to state the padding directly instead."
+            )
+        prepend = self.cfg.default_prepend_bos if prepend_bos is None else prepend_bos
+        mask = utils.get_attention_mask(self.tokenizer, tokens, prepend, padding_side=padding_side)
+        if (
+            padding_side == "right"
+            and prepend
+            and self.tokenizer.bos_token_id == self.tokenizer.pad_token_id
+            and tokens.shape[-1] > 0
+        ):
+            # A BOS-only row otherwise looks entirely like trailing padding.
+            mask[..., 0] = 1
+        # An all-ones mask is what the model assumes anyway; skipping it keeps the
+        # unpadded path byte-identical.
+        return None if bool(mask.all()) else mask
+
+    def _prompt_position_ids(
+        self,
+        api_name: str,
+        position_ids: torch.Tensor,
+        input_tokens: torch.Tensor,
+        unsupported_input: bool,
+    ) -> torch.Tensor:
+        """Validate explicit prompt positions and move them to the prompt's device."""
+        if unsupported_input:
+            raise NotImplementedError(
+                f"Explicit position_ids in {api_name}() are supported only for decoder-only "
+                "text inputs. Encoder-decoder, stateful/SSM, inputs_embeds and pixel_values "
+                "inputs do not take a position schedule."
+            )
+        if (
+            position_ids.ndim != 2
+            or position_ids.shape[0] not in (1, input_tokens.shape[0])
+            or position_ids.shape[1] != input_tokens.shape[1]
+            or position_ids.shape[1] == 0
+        ):
+            raise ValueError(
+                "position_ids must have shape [batch, prompt_pos] (or [1, prompt_pos]) "
+                "covering exactly the prompt tokens."
+            )
+        if position_ids.dtype not in (torch.int32, torch.int64):
+            raise ValueError("position_ids must have integer dtype (int32 or int64).")
+        return position_ids.to(input_tokens.device)
+
+    def _decode_generated_tokens(
+        self, output_tokens: torch.Tensor, input_type: str
+    ) -> str | list[str]:
+        assert self.tokenizer is not None
+        if input_type == "str":
+            return self.tokenizer.decode(output_tokens[0], skip_special_tokens=True)
+        decoded = [self.tokenizer.decode(row, skip_special_tokens=True) for row in output_tokens]
+        return decoded[0] if len(decoded) == 1 else decoded
 
     def generate(
         self,
@@ -3259,6 +3798,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         stopping_criteria: Optional[Any] = None,
         attention_mask: Optional[torch.Tensor] = None,
         forced_bos_token_id: Optional[int] = None,
+        position_ids: Optional[torch.Tensor] = None,
         **multimodal_kwargs,
     ) -> (
         str
@@ -3277,11 +3817,20 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         Args:
             input: Text string, list of strings, or tensor of tokens. Audio seq2seq models
                 (e.g. Whisper) take the audio features tensor instead and decode from
-                ``decoder_input`` (one row, shared by every clip, or one per clip), which
-                defaults to the tokenizer's prefix tokens. The audio is encoded once per
-                call, so encoder hooks fire once and decoder hooks fire every step. The
-                default return is the decoder tokens, prompt included, and
-                ``return_type="str"`` gives the transcripts.
+                ``decoder_input`` (one row, shared by every clip, or one per clip). Without
+                it, the prompt is built as HF's Whisper generate builds it, from the
+                ``language`` (a code, name or token, or one per clip; detected from the
+                audio when omitted on a multilingual checkpoint) and ``task``
+                ("transcribe" or "translate") keyword arguments, each defaulting to the
+                generation config's value as in HF; ``return_timestamps=True``
+                drops <|notimestamps|> and applies Whisper's timestamp rules. The audio is
+                encoded once per call, so encoder hooks fire once (twice when the language
+                is detected) and decoder hooks fire every step. The default return is the
+                decoder tokens, prompt included, and ``return_type="str"`` gives the
+                transcripts. For audio longer than one 30-second window, use
+                :meth:`hf_generate` with the processor's untruncated features and
+                attention mask: HF's long-form decoding runs through the bridge's
+                components, so their hooks fire on every window.
             max_new_tokens: Maximum number of tokens to generate
             stop_at_eos: If True, stop generating tokens when the model outputs eos_token
             eos_token_id: The token ID to use for end of sentence
@@ -3302,10 +3851,11 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 Defaults to None (uses ``cfg.default_prepend_bos``, typically True).
                 Pass ``prepend_bos=False`` when the input is pre-formatted chat-template
                 text that already contains the BOS token to avoid double-BOS.
-                Ignored when input is already a token tensor.
-            padding_side: Which side to pad when tokenizing multiple strings of different
-                lengths. For batched list inputs, left-padding is forced internally for
-                correct generation behavior. Defaults to None (tokenizer default).
+                Never prepended to a token tensor, where it only tells ``padding_side``
+                whether the prompt was tokenized with one.
+            padding_side: For a token tensor, the side it was already padded on: the prompt
+                mask is then read off the pad token (see ``attention_mask``). Ignored for
+                string input, which the bridge pads itself.
             return_type: The type of output to return - 'input', 'str', or 'tokens'
             verbose: Not used in Bridge (kept for API compatibility)
             output_logits: If True, return a ModelOutput with sequences and a tuple of raw
@@ -3361,10 +3911,23 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 paths the mask is forwarded to the model as-is rather than grown per
                 step, which is what processors emitting one alongside
                 ``pixel_values`` expect.
+                For ordinary decoder-only text generation, the first token is
+                sampled from each row's last attended prompt token, and every
+                row must contain at least one attended token. Stateful models in cached
+                generation raise on right padding (a row ending in masked columns).
+                MPT, whose ALiBi distances ignore the mask, raises on right padding or a
+                masked gap inside a prompt row.
             forced_bos_token_id: Optional token id seeded as the first decoder token
                 after ``decoder_start`` on encoder-decoder models. Multilingual
                 translators (M2M100/MBart/NLLB) select their target language this way.
                 Raises ValueError on decoder-only models.
+            position_ids: Optional integer ``[batch, prompt_pos]`` positions for
+                decoder-only text generation; a single row may broadcast over the batch.
+                Preserve these prompt coordinates and extend each row by one from its
+                last attended position per generated token, overriding mask-derived
+                positions.
+                Cache replay uses the same positions. Encoder-decoder, stateful/SSM,
+                inputs_embeds and multimodal inputs are not supported.
 
         Returns:
             Generated sequence as string, list of strings, or tensor depending on input type and return_type.
@@ -3385,8 +3948,6 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             chat templates.
         """
         self._ensure_generation_supported("generate")
-        # padding_side is handled internally: for batched list inputs, left-padding
-        # is forced to ensure correct generation. See _is_batched_list logic below.
 
         # Stateful dispatch is decided after input parsing so we can fall back
         # to hf_generate() for input types the stateful loop doesn't handle.
@@ -3400,10 +3961,14 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             self.original_model.config, "is_encoder_decoder", False
         )
         audio_decoder_prompt: Optional[torch.Tensor] = None
+        audio_timestamps = False
+        _list_prompt_mask: Optional[torch.Tensor] = None
         if getattr(self.cfg, "is_audio_seq2seq", False):
-            input_tokens, audio_decoder_prompt = self._audio_generation_inputs(
-                input, multimodal_kwargs, max_new_tokens
-            )
+            (
+                input_tokens,
+                audio_decoder_prompt,
+                audio_timestamps,
+            ) = self._audio_generation_inputs(input, multimodal_kwargs, max_new_tokens)
             input_type = "audio"
         elif isinstance(input, str):
             if _encdec_early:
@@ -3434,7 +3999,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 # flush-right and logits[:, -1, :] is always the last real token.
                 # Passed as a kwarg rather than assigned: a raise between assignment
                 # and restore would pin the shared tokenizer left for the session.
-                input_tokens = self.to_tokens(
+                input_tokens, _list_prompt_mask = self._to_tokens_and_mask(
                     input,
                     prepend_bos=prepend_bos,
                     padding_side="left" if _is_batched_list else None,
@@ -3451,12 +4016,29 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             input_tokens = input.to(self.cfg.device)
             input_type = "tokens"
 
+        if position_ids is not None:
+            position_ids = self._prompt_position_ids(
+                "generate",
+                position_ids,
+                input_tokens,
+                unsupported_input=bool(
+                    _encdec_early
+                    or is_stateful_model
+                    or _generate_from_embeds
+                    or pixel_values is not None
+                ),
+            )
+
         # Without one of these a pre-padded tensor generates as though its pads were
         # real context, shifting every real token's position (#1612). An explicit
         # mask wins; otherwise the padding is read off the tokens, but only when the
         # caller asked for that by passing padding_side. Deriving a mask on the
         # default path would silently change behaviour for every existing caller,
         # and would demand a real tokenizer where today none is required.
+        if attention_mask is None and padding_side is not None and input_type == "tokens":
+            attention_mask = self._padded_prompt_mask(
+                "generate", input_tokens, padding_side, prepend_bos
+            )
         initial_attention_mask: Optional[torch.Tensor] = attention_mask
         if initial_attention_mask is not None and (
             _generate_from_embeds
@@ -3477,36 +4059,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                     "covering exactly the prompt tokens; generate() extends it itself."
                 )
             initial_attention_mask = initial_attention_mask.to(self.cfg.device)
-        elif padding_side is not None and input_type == "tokens":
-            # Reading the padding off the tokens needs a tokenizer with a pad id.
-            # Without one the argument would be inert, leaving exactly the bug this
-            # fixes — silently, on a bridge booted without a tokenizer. Say so
-            # rather than generate something quietly wrong.
-            if not isinstance(self.tokenizer, PreTrainedTokenizerBase):
-                raise ValueError(
-                    "generate(padding_side=...) reads the padding off the pad token, "
-                    "which needs a tokenizer; this bridge has none. Pass "
-                    "attention_mask=... to state the padding directly instead."
-                )
-            if self.tokenizer.pad_token_id is None:
-                raise ValueError(
-                    "generate(padding_side=...) reads the padding off the pad token, "
-                    "but this tokenizer has no pad_token_id. Set one, or pass "
-                    "attention_mask=... to state the padding directly instead."
-                )
-            _prepend = self.cfg.default_prepend_bos if prepend_bos is None else prepend_bos
-            _orig_side = self.tokenizer.padding_side
-            self.tokenizer.padding_side = padding_side
-            try:
-                initial_attention_mask = utils.get_attention_mask(
-                    self.tokenizer, input_tokens, _prepend
-                ).to(self.cfg.device)
-            finally:
-                self.tokenizer.padding_side = _orig_side
-            # An all-ones mask is what the model assumes anyway; skipping it keeps
-            # the unpadded path byte-identical to before.
-            if initial_attention_mask is not None and bool(initial_attention_mask.all()):
-                initial_attention_mask = None
+            self._refuse_alibi_prompt_mask_gaps("generate", initial_attention_mask)
 
         # Determine return type
         if return_type == "input":
@@ -3614,6 +4167,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             and pixel_values is None
             and not multimodal_kwargs
         )
+        if use_stateful_cache:
+            self._refuse_stateful_right_padding("cached generation", initial_attention_mask)
 
         # stop_strings / stopping_criteria are applied inside the hooked _generate_tokens
         # loop, so they are supported only on the standard decoder-only text path. Reject
@@ -3694,6 +4249,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                     "The HF generation fallback has no equivalent frequency penalty."
                 )
             hf_kwargs: dict[str, Any] = {
+                # HF validates these, so a misspelled kwarg raises instead of vanishing.
+                **multimodal_kwargs,
                 "max_new_tokens": max_new_tokens,
                 "do_sample": do_sample,
                 "temperature": temperature,
@@ -3712,7 +4269,29 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             # would let the model attend to pad positions on the stateful fallback.
             if initial_attention_mask is not None:
                 hf_kwargs["attention_mask"] = initial_attention_mask
-            return self.hf_generate(input, **hf_kwargs)
+            if is_encoder_decoder or _generate_from_embeds or pixel_values is not None:
+                return self.hf_generate(input, **hf_kwargs)
+
+            # Reuse the prepared prompt so BOS handling, padding and the returned
+            # input tokens all describe the same HF generation call.
+            if initial_attention_mask is None and _list_prompt_mask is not None:
+                hf_kwargs["attention_mask"] = _list_prompt_mask
+            hf_kwargs["return_dict_in_generate"] = output_logits
+            if output_logits:
+                hf_kwargs["output_logits"] = True
+            fallback_result = self.hf_generate(input_tokens, return_type="tokens", **hf_kwargs)
+            from transformers.utils import ModelOutput
+
+            if isinstance(fallback_result, ModelOutput) and "past_key_values" in fallback_result:
+                # Match the hooked loop's result and release the cache, which on hybrids
+                # holds a KV cache for as long as the caller keeps the result.
+                fallback_result = type(fallback_result)(
+                    **{k: v for k, v in fallback_result.items() if k != "past_key_values"}
+                )
+            if not output_logits and return_type == "str":
+                assert isinstance(fallback_result, torch.Tensor)
+                fallback_result = self._decode_generated_tokens(fallback_result, input_type)
+            return (fallback_result, input_tokens) if return_input_tokens else fallback_result
 
         # SSM cache is built once and mutated in place across forward calls.
         # Adapter owns the cache-type choice; new SSMs just override
@@ -3750,6 +4329,10 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 input_tokens, forced_bos_token_id, decoder_prompt=audio_decoder_prompt
             )
             suppress_processors = self._encdec_suppress_processors(decoder_tokens.shape[1])
+            if audio_timestamps:
+                suppress_processors.append(
+                    self._whisper_timestamp_processor(decoder_tokens.shape[1])
+                )
             if audio_decoder_prompt is not None:
                 # Encode the audio once, as HF's generate does: re-encoding every frame
                 # for each new token dominates the cost. Encoder hooks fire on this pass.
@@ -3785,7 +4368,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 mamba_conv_kernel=mamba_conv_kernel,
                 is_encoder_decoder=is_encoder_decoder,
                 batched_prompt_mask=(
-                    self._left_padded_prompt_mask(input, input_tokens, prepend_bos)
+                    _list_prompt_mask
                     if _is_batched_list
                     and isinstance(input, list)
                     and not is_encoder_decoder
@@ -3809,6 +4392,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 ),
                 suppress_processors=suppress_processors,
                 encoder_outputs=audio_encoder_outputs,
+                prompt_position_ids=position_ids,
             ):
                 sampled_tokens_list.append(sampled_tokens.unsqueeze(1))
                 if logits_seq_list is not None:
@@ -3858,15 +4442,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                     logits=_logits_to_tuple(logits_seq_list),
                 )
         elif return_type == "str":
-            assert self.tokenizer is not None
-            if input_type == "str":
-                result = self.tokenizer.decode(output_tokens[0], skip_special_tokens=True)
-            else:
-                decoded_texts = [
-                    self.tokenizer.decode(tokens, skip_special_tokens=True)
-                    for tokens in output_tokens
-                ]
-                result = decoded_texts[0] if len(decoded_texts) == 1 else decoded_texts
+            result = self._decode_generated_tokens(output_tokens, input_type)
         else:  # return_type == "tokens"
             result = output_tokens
 
@@ -3876,6 +4452,11 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         if return_cache:
             # Replay the loop's final mask so the cache sees the context and positions
             # generation did.
+            cache_forward_kwargs: Dict[str, Any] = {}
+            if position_ids is not None:
+                cache_forward_kwargs["position_ids"] = _extend_prompt_position_ids(
+                    position_ids, output_tokens, initial_attention_mask
+                )
             _, cache = self.run_with_cache(
                 output_tokens,
                 names_filter=names_filter,
@@ -3885,6 +4466,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                     if initial_attention_mask is not None
                     else None
                 ),
+                **cache_forward_kwargs,
             )
             if return_input_tokens:
                 return result, cache, input_tokens
@@ -3984,6 +4566,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         stopping_criteria: Optional[Any] = None,
         attention_mask: Optional[torch.Tensor] = None,
         forced_bos_token_id: Optional[int] = None,
+        position_ids: Optional[torch.Tensor] = None,
     ) -> Generator[Union[torch.Tensor, str, List[str]], None, None]:
         """Stream tokens from the model as they are generated.
 
@@ -4008,9 +4591,11 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 Defaults to None (uses ``cfg.default_prepend_bos``, typically True).
                 Pass ``prepend_bos=False`` when the input is pre-formatted chat-template
                 text that already contains the BOS token to avoid double-BOS.
-                Ignored when input is already a token tensor.
-            padding_side: Which side to pad for batched list inputs. Left-padding
-                is forced internally for batched generation.
+                Never prepended to a token tensor, where it only tells ``padding_side``
+                whether the prompt was tokenized with one.
+            padding_side: For a token tensor, the side it was already padded on: the prompt
+                mask is then read off the pad token, as in generate(). Ignored for string
+                input, which the bridge pads itself.
             return_type: 'input' (match input type), 'str', or 'tokens'.
             verbose: Show progress bar.
             stop_strings: Optional string or list of strings. A sequence stops once its
@@ -4019,14 +4604,22 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             stopping_criteria: Optional transformers StoppingCriteria, list, or
                 StoppingCriteriaList, called as criterion(input_ids, scores) each step
                 (scores is the step's logits). See generate() for the full contract.
-            attention_mask: Optional ``[batch, pos]`` 0/1 mask over the prompt,
-                required to generate correctly from an already-padded token tensor.
-                Extended by one attended column per generated token on decoder-only
-                models; forwarded to the encoder as-is on encoder-decoder models.
-                See generate() for the full contract.
+            attention_mask: Optional ``[batch, pos]`` 0/1 mask over the prompt. An
+                already-padded token tensor needs this or ``padding_side`` to generate
+                correctly; the mask wins when both are passed. Extended by one attended
+                column per generated token on decoder-only models; forwarded to the
+                encoder as-is on encoder-decoder models. On decoder-only text models the
+                first token is sampled from each row's last attended prompt token. MPT
+                raises on right padding or a masked gap inside a prompt row, and stateful
+                models (Mamba and similar) raise on right padding. See generate() for the
+                full contract.
             forced_bos_token_id: Optional token id seeded as the first decoder token
                 after ``decoder_start`` on encoder-decoder models, overriding any
                 generation_config default. Raises ValueError on decoder-only models.
+            position_ids: Optional integer ``[batch, prompt_pos]`` prompt positions for
+                decoder-only text generation, extended per generated token as in
+                generate(). Encoder-decoder, stateful/SSM and inputs_embeds inputs are
+                not supported.
 
         Yields:
             Token tensors [batch, seq_len], or decoded text when return_type='str' -
@@ -4052,6 +4645,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             self.original_model.config, "is_encoder_decoder", False
         )
         encoder_attention_mask = None
+        _list_prompt_mask: Optional[torch.Tensor] = None
         if _encdec_early:
             use_past_kv_cache = False
         if isinstance(input, str):
@@ -4072,7 +4666,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 encoder_attention_mask = encoded.get("attention_mask")
             else:
                 # Pass the side as a kwarg, as generate() does, instead of mutating the tokenizer.
-                input_tokens = self.to_tokens(
+                input_tokens, _list_prompt_mask = self._to_tokens_and_mask(
                     input,
                     prepend_bos=prepend_bos,
                     padding_side="left" if _is_batched_list else None,
@@ -4084,6 +4678,18 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             input_tokens = input.to(self.cfg.device)
             input_type = "tokens"
 
+        if position_ids is not None:
+            position_ids = self._prompt_position_ids(
+                "generate_stream",
+                position_ids,
+                input_tokens,
+                unsupported_input=bool(
+                    _encdec_early
+                    or getattr(self.cfg, "is_stateful", False)
+                    or (isinstance(input, torch.Tensor) and input.is_floating_point())
+                ),
+            )
+
         if return_type == "input":
             return_type = "str" if input_type in ["str", "list"] else "tokens"
 
@@ -4092,6 +4698,11 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
 
         # An explicit mask wins over any tokenizer-derived one (mirrors generate()):
         # the encoder consumes it as-is, a decoder-only prompt mask is grown per step.
+        # Without one, padding_side on token input stands in for the mask it implies.
+        if attention_mask is None and padding_side is not None and input_type == "tokens":
+            attention_mask = self._padded_prompt_mask(
+                "generate_stream", input_tokens, padding_side, prepend_bos
+            )
         initial_attention_mask: Optional[torch.Tensor] = None
         if attention_mask is not None:
             if _encdec_early:
@@ -4105,6 +4716,10 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                         "extends it itself."
                     )
                 initial_attention_mask = attention_mask.to(self.cfg.device)
+                self._refuse_alibi_prompt_mask_gaps("generate_stream", initial_attention_mask)
+                # Each step recomputes the whole sequence, so the state runs over the pads.
+                if getattr(self.cfg, "is_stateful", False):
+                    self._refuse_stateful_right_padding("generate_stream()", initial_attention_mask)
 
         batch_size = input_tokens.shape[0]
 
@@ -4246,7 +4861,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                     mamba_conv_kernel=0,
                     is_encoder_decoder=_encdec_early,
                     batched_prompt_mask=(
-                        self._left_padded_prompt_mask(input, input_tokens, prepend_bos)
+                        _list_prompt_mask
                         if _is_batched_list
                         and isinstance(input, list)
                         and not _encdec_early
@@ -4273,6 +4888,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                         if decoder_tokens is not None
                         else ()
                     ),
+                    prompt_position_ids=position_ids,
                 )
             ):
                 new_tokens = sampled_tokens.unsqueeze(-1)
@@ -4415,9 +5031,11 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             {
                 "max_new_tokens": max_new_tokens,
                 "do_sample": do_sample,
-                "pad_token_id": self.tokenizer.eos_token_id,
             }
         )
+        # Without a tokenizer, HF takes the pad id from the model's generation_config.
+        if self.tokenizer is not None:
+            generation_kwargs["pad_token_id"] = self.tokenizer.eos_token_id
         # Temperature only matters when sampling. Whisper's generate samples whenever a
         # temperature above 0 is passed, so a greedy call must not send one.
         if do_sample:
@@ -4436,7 +5054,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             generation_kwargs["eos_token_id"] = (
                 eos_token_id if isinstance(eos_token_id, int) else list(eos_token_id)
             )
-        elif self.tokenizer.eos_token_id is not None:
+        elif self.tokenizer is not None and self.tokenizer.eos_token_id is not None:
             generation_kwargs["eos_token_id"] = self.tokenizer.eos_token_id
 
         if pixel_values is not None:
@@ -4549,6 +5167,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
     def to(self, *args, **kwargs) -> "TransformerBridge":
         """Move model to device and/or change dtype.
 
+        ``cfg.device`` and ``cfg.dtype`` follow the parameters, here and through every other
+        cast or move that reaches the bridge (``half()``, a parent module's ``to()``).
+
         Args:
             args: Positional arguments for nn.Module.to
             kwargs: Keyword arguments for nn.Module.to
@@ -4594,20 +5215,46 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             )
             target_device = None
 
-        if target_device is not None:
-            move_to_and_update_config(self, target_device, print_details)
-        if target_dtype is not None:
-            move_to_and_update_config(self, target_dtype, print_details)
+        try:
+            if target_device is not None:
+                move_to_and_update_config(self, target_device, print_details)
+            if target_dtype is not None:
+                move_to_and_update_config(self, target_dtype, print_details)
 
-        # Move the original model with all original args/kwargs (with print_details removed).
-        # When we've nulled target_device for multi-GPU safety, strip device args so the
-        # underlying module isn't moved either.
-        if target_device is None and (len(args) > 0 or "device" in kwargs):
-            kwargs.pop("device", None)
-            # Filter positional args: drop devices/strings, keep dtypes.
-            args = tuple(a for a in args if not isinstance(a, (torch.device, str)))
-        self.original_model = self.original_model.to(*args, **kwargs)
+            # A device move dropped for a multi-device model must not reach the
+            # wrapped module either.
+            if target_device is None and (len(args) > 0 or "device" in kwargs):
+                kwargs.pop("device", None)
+                args = tuple(a for a in args if not isinstance(a, (torch.device, str)))
+            self.original_model = self.original_model.to(*args, **kwargs)
+        finally:
+            # cfg is written before the move, so a move torch refuses would leave it wrong,
+            # and a tensor or int target is never parsed above.
+            self._sync_cfg_to_parameters()
         return self
+
+    def _apply(self, fn: Any, recurse: bool = True) -> "TransformerBridge":
+        """Re-read cfg after the traversal: half(), a parent's to() and the like skip to()."""
+        super()._apply(fn, recurse=recurse)
+        self._sync_cfg_to_parameters()
+        return self
+
+    def _sync_cfg_to_parameters(self) -> None:
+        """Make cfg.dtype and cfg.device describe the wrapped model, when there is one."""
+        try:
+            model, cfg = self.original_model, self.cfg
+        except AttributeError:
+            # Non-torch drivers and __new__ scaffolds have no local module to read.
+            return
+        sync_cfg_to_parameters(cfg, model)
+
+    def _to_backend(
+        self, backend: str, device: Optional[Union[int, torch.device]]
+    ) -> "TransformerBridge":
+        """Shared body of cuda(), xpu(), ipu() and mtia(): an int is that backend's index."""
+        if isinstance(device, int):
+            return self.to(f"{backend}:{device}")
+        return self.to(backend if device is None else device)
 
     def cuda(self, device: Optional[Union[int, torch.device]] = None) -> "TransformerBridge":
         """Move model to CUDA.
@@ -4618,12 +5265,40 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         Returns:
             Self for chaining
         """
-        if isinstance(device, int):
-            return self.to(f"cuda:{device}")
-        elif device is None:
-            return self.to("cuda")
-        else:
-            return self.to(device)
+        return self._to_backend("cuda", device)
+
+    def xpu(self, device: Optional[Union[int, torch.device]] = None) -> "TransformerBridge":
+        """Move model to XPU.
+
+        Args:
+            device: XPU device
+
+        Returns:
+            Self for chaining
+        """
+        return self._to_backend("xpu", device)
+
+    def ipu(self, device: Optional[Union[int, torch.device]] = None) -> "TransformerBridge":
+        """Move model to IPU.
+
+        Args:
+            device: IPU device
+
+        Returns:
+            Self for chaining
+        """
+        return self._to_backend("ipu", device)
+
+    def mtia(self, device: Optional[Union[int, torch.device]] = None) -> "TransformerBridge":
+        """Move model to MTIA.
+
+        Args:
+            device: MTIA device
+
+        Returns:
+            Self for chaining
+        """
+        return self._to_backend("mtia", device)
 
     def cpu(self) -> "TransformerBridge":
         """Move model to CPU.
@@ -4700,7 +5375,26 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
     def set_use_hook_mlp_in(self, use_hook_mlp_in: bool) -> None:
         """Toggle the ``hook_mlp_in`` HookPoint (the MLP-branch entry: pre-ln2, or
         the MLP input on post-norm blocks), matching legacy semantics.
+
+        Raises ``NotImplementedError`` on parallel blocks with no pre-MLP norm, where
+        ``hook_mlp_in`` has nothing to capture; ``blocks.N.mlp.hook_in`` carries the MLP input there.
         """
+        if use_hook_mlp_in and hasattr(self, "blocks"):
+            uncaptured = {
+                idx: type(block).__name__
+                for idx, block in enumerate(self.blocks)
+                if isinstance(block, BlockBridge)
+                and "hook_mlp_in" not in block.hook_aliases
+                and block._mlp_in_capture_target() is None
+            }
+            if uncaptured:
+                raise NotImplementedError(
+                    f"use_hook_mlp_in: blocks {list(uncaptured)} "
+                    f"({sorted(set(uncaptured.values()))}) have no pre-MLP norm for "
+                    "hook_mlp_in to capture (attention and MLP read the same input in "
+                    "parallel), so it would never fire there. Hook blocks.N.mlp.hook_in "
+                    "for the MLP input instead."
+                )
         self.cfg._set_bridge_managed_hook_flag("use_hook_mlp_in", use_hook_mlp_in)
         if not hasattr(self, "blocks"):
             return

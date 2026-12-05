@@ -13,6 +13,9 @@ HF forward and are deliberately NOT mapped by the adapter; the top-level-keys
 test pins that scope (no "gate" / per-step components).
 """
 
+import sys
+from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -28,6 +31,7 @@ from transformer_lens.model_bridge.generalized_components import (
     RotaryEmbeddingBridge,
     UnembeddingBridge,
 )
+from transformer_lens.model_bridge.supported_architectures import ouro
 from transformer_lens.model_bridge.supported_architectures.ouro import (
     OuroArchitectureAdapter,
 )
@@ -249,6 +253,39 @@ class TestOuroSetupComponentTesting:
         adapter.setup_component_testing(fake_hf_model(rotary_emb), bridge_model=bridge_model)
 
         assert bridge_model.blocks[0].attn.rotary_emb is rotary_emb
+
+
+class TestOuroPrepareLoadingMaskKeyword:
+    """The remote forward passes mask-builder keywords that transformers 5.9 renamed or dropped."""
+
+    @pytest.fixture
+    def planted(self, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+        """A stand-in for transformers_modules.<repo>.modeling_ouro."""
+        module = ModuleType("transformers_modules.fake.modeling_ouro")
+
+        def create_causal_mask(config: Any, inputs_embeds: Any, attention_mask: Any = None) -> Any:
+            return ("mask", inputs_embeds)
+
+        setattr(module, "create_causal_mask", create_causal_mask)
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+        monkeypatch.setattr(ouro, "force_import_remote_class", lambda *a, **k: object())
+        return module
+
+    def test_old_keywords_are_accepted(
+        self, adapter: OuroArchitectureAdapter, planted: ModuleType
+    ) -> None:
+        adapter.prepare_loading("fake/ouro", {})
+        mask = planted.create_causal_mask(config=None, input_embeds="x", cache_position=[0, 1])
+        assert mask == ("mask", "x")
+        assert planted.create_causal_mask(config=None, inputs_embeds="y") == ("mask", "y")
+
+    def test_a_second_boot_does_not_wrap_again(
+        self, adapter: OuroArchitectureAdapter, planted: ModuleType
+    ) -> None:
+        adapter.prepare_loading("fake/ouro", {})
+        wrapped = planted.create_causal_mask
+        adapter.prepare_loading("fake/ouro", {})
+        assert planted.create_causal_mask is wrapped
 
 
 class TestOuroFactoryRegistration:

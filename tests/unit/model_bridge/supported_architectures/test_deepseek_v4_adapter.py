@@ -123,6 +123,6 @@ def test_config_and_processing_guards(adapter: DeepSeekV4ArchitectureAdapter) ->
     assert not adapter.cfg.rmsnorm_uses_offset
     assert adapter.cfg.positional_embedding_type == "rotary"
     assert adapter.cfg.gated_mlp
-    assert adapter.applicable_phases == [2, 4]
+    assert adapter.applicable_phases == [1, 2, 3, 4]
     assert not adapter.supports_fold_ln
     assert not adapter.supports_center_writing_weights

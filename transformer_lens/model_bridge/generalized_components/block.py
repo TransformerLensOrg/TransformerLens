@@ -4,10 +4,8 @@ This module contains the bridge component for transformer blocks.
 """
 from __future__ import annotations
 
-import inspect
-import re
-import weakref
-from typing import Any, Callable, Dict, Optional, cast
+import functools
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 import torch
 
@@ -19,11 +17,13 @@ from transformer_lens.model_bridge.generalized_components.base import (
 
 # Layer-type variant submodule names. Tuple for deterministic iteration order.
 # Extend here when adding new hybrid variant types.
-VARIANT_SUBMODULE_NAMES: tuple[str, ...] = ("attn", "linear_attn", "mamba", "mixer", "ssm")
+VARIANT_SUBMODULE_NAMES: tuple[str, ...] = ("attn", "linear_attn", "mamba", "mixer", "ssm", "conv")
 _VARIANT_SUBMODULE_SET: frozenset[str] = frozenset(VARIANT_SUBMODULE_NAMES)
 
 # Infrastructure modules excluded from submodule introspection.
-_BLOCK_INTERNAL_MODULES: frozenset[str] = frozenset({"hook_in", "hook_out", "_original_component"})
+_BLOCK_INTERNAL_MODULES: frozenset[str] = frozenset(
+    {"hook_in", "hook_out", "hook_mlp_in", "_original_component"}
+)
 
 # Norm-module prefixes excluded from layer_types() labels.
 _NORM_PREFIXES: tuple[str, ...] = ("ln", "layer_norm", "norm", "rms")
@@ -39,6 +39,7 @@ class BlockBridge(GeneralizedComponent):
     is_list_item: bool = True
     hook_out_is_single_residual_stream: bool = True
     mlp_input_includes_attn: bool = True
+    _reads_forward_params: bool = True
     # hook_mlp_in is a direct HookPoint on this class (not aliased) so it can
     # fire on the MLP-branch entry (pre-ln2, or the MLP input on post-norm
     # blocks); see __init__. The normalized mlp input stays at block.mlp.hook_in.
@@ -128,6 +129,19 @@ class BlockBridge(GeneralizedComponent):
         # blocks) when use_hook_mlp_in is set. See #1317.
         self.hook_mlp_in = HookPoint()
 
+    @staticmethod
+    def universal_submodules(modules: Mapping[str, Any]) -> List[str]:
+        """Names in a block's ``_modules`` that are neither a mixer, a norm, nor a hook."""
+        # Static so it also reads blocks that are not BlockBridges (SSM, opaque).
+        return [
+            name
+            for name, module in modules.items()
+            if name not in _VARIANT_SUBMODULE_SET
+            and name not in _BLOCK_INTERNAL_MODULES
+            and not name.startswith(_NORM_PREFIXES)
+            and not isinstance(module, HookPoint)
+        ]
+
     def _wire_ln1_module(self) -> None:
         """Keep the raw ln1 execution reference outside the ownership tree."""
         from transformer_lens.model_bridge.generalized_components.attention import (
@@ -171,41 +185,36 @@ class BlockBridge(GeneralizedComponent):
             and getattr(attn, "supports_split_qkv_fork", False)
             and getattr(ln1, "original_component", None) is not None
         ):
-            attn_ref = cast(AttentionBridge, weakref.proxy(attn))
-
-            def _capture_pre_ln1(_module: torch.nn.Module, args: tuple) -> None:
-                if args and isinstance(args[0], torch.Tensor):
-                    attn_ref._captured_pre_ln_residual = args[0]
-
-            handle = ln1.register_forward_pre_hook(_capture_pre_ln1)
+            handle = ln1.register_forward_pre_hook(self._capture_pre_ln1)
             self._capture_hook_handles.append(handle)
 
         # hook_mlp_in must capture the MLP-branch entry point: ln2's input on
         # pre-norm blocks, the MLP's own input on post-norm blocks (where ln2
         # follows the MLP and its input is the raw MLP output).
-        if self.mlp_reads_resid_directly:
-            capture_target = self.submodules.get("mlp") if self.submodules else None
-        else:
-            capture_target = self.submodules.get("ln2") if self.submodules else None
-        if (
-            capture_target is not None
-            and getattr(capture_target, "original_component", None) is not None
-        ):
-            hook_mlp_in = self.hook_mlp_in
-            block_ref = weakref.proxy(self)
-
-            def _capture_mlp_in(_module: torch.nn.Module, args: tuple) -> Any:
-                if not block_ref._read_use_hook_mlp_in():
-                    return None
-                if args and isinstance(args[0], torch.Tensor):
-                    hooked = hook_mlp_in(args[0])
-                    return (hooked,) + args[1:]
-                return None
-
-            handle = capture_target.register_forward_pre_hook(_capture_mlp_in)
+        capture_target = self._mlp_in_capture_target()
+        if capture_target is not None:
+            handle = capture_target.register_forward_pre_hook(self._capture_mlp_in)
             self._capture_hook_handles.append(handle)
 
         self._capture_hooks_wired = True
+
+    def _mlp_in_capture_target(self) -> Optional[torch.nn.Module]:
+        """The submodule whose input feeds ``hook_mlp_in``; None when the block has none."""
+        key = "mlp" if self.mlp_reads_resid_directly else "ln2"
+        target = self.submodules.get(key) if self.submodules else None
+        if target is None or getattr(target, "original_component", None) is None:
+            return None
+        return target
+
+    # Bound-method hooks (not closures): torch.compile traces them, and deepcopy rebinds them.
+    def _capture_pre_ln1(self, _module: torch.nn.Module, args: tuple) -> None:
+        if args and isinstance(args[0], torch.Tensor):
+            self.attn._captured_pre_ln_residual = args[0]
+
+    def _capture_mlp_in(self, _module: torch.nn.Module, args: tuple) -> Any:
+        if self._read_use_hook_mlp_in() and args and isinstance(args[0], torch.Tensor):
+            return (self.hook_mlp_in(args[0]),) + args[1:]
+        return None
 
     def _teardown_capture_hooks(self) -> None:
         """Remove the capture hooks installed by _maybe_wire_capture_hooks (and subclass extensions)."""
@@ -321,44 +330,30 @@ class BlockBridge(GeneralizedComponent):
             and isinstance(kwargs["hidden_states"], torch.Tensor)
         )
 
-    def _extract_layer_idx(self) -> Optional[int]:
-        """Parse this block's layer index from its name (TL/GPT-2/LLaMA patterns)."""
-        if self.name is None:
-            return None
-        match = re.search(r"(?:^|\.)(?:blocks|h|layers)\.(\d+)", self.name)
-        return int(match.group(1)) if match else None
-
     def _check_stop_at_layer(self, *args: Any, **kwargs: Any) -> None:
-        """Check if execution should stop before this block. Raises StopAtLayerException.
-
-        The _stop_at_layer_idx attribute is set by the bridge's forward method.
-        Supports TL/GPT-2/LLaMA naming patterns for layer index extraction.
-        """
-        if getattr(self, "_stop_at_layer_idx", None) is None:
+        """Raise StopAtLayerException with the hooked input if the bridge armed this block."""
+        layer_idx = getattr(self, "_stop_at_layer_idx", None)
+        if layer_idx is None:
             return
-        layer_idx = self._extract_layer_idx()
-        if layer_idx is not None and layer_idx == self._stop_at_layer_idx:
-            if len(args) > 0 and isinstance(args[0], torch.Tensor):
-                input_tensor = args[0]
-            elif "hidden_states" in kwargs and isinstance(kwargs["hidden_states"], torch.Tensor):
-                input_tensor = kwargs["hidden_states"]
-            else:
-                raise ValueError(f"Cannot find input tensor to stop at layer {layer_idx}")
-            input_tensor = self.hook_in(input_tensor)
-            raise StopAtLayerException(input_tensor)
+        if len(args) > 0 and isinstance(args[0], torch.Tensor):
+            input_tensor = args[0]
+        elif "hidden_states" in kwargs and isinstance(kwargs["hidden_states"], torch.Tensor):
+            input_tensor = kwargs["hidden_states"]
+        else:
+            raise ValueError(f"Cannot find input tensor to stop at layer {layer_idx}")
+        input_tensor = self.hook_in(input_tensor)
+        raise StopAtLayerException(input_tensor)
 
     def _maybe_inject_start_residual(self, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
         """If this is the start_at_layer block, swap in the caller's residual.
 
-        Mirror of ``_check_stop_at_layer``: the bridge's forward stashes the
-        residual-stream input on the block via ``_start_residual`` and sets
+        Mirror of ``_check_stop_at_layer``: the bridge's forward arms only the start
+        block, stashing the residual-stream input via ``_start_residual`` and setting
         ``_start_at_layer_idx``. This block replaces its incoming hidden states
         with that residual; ``_hook_input_hidden_states`` then fires ``hook_in``
         on it, so ``hook_resid_pre`` reflects the injected value.
         """
         if getattr(self, "_start_at_layer_idx", None) is None:
-            return args, kwargs
-        if self._extract_layer_idx() != self._start_at_layer_idx:
             return args, kwargs
         residual = getattr(self, "_start_residual", None)
         if residual is None:
@@ -398,15 +393,9 @@ class BlockBridge(GeneralizedComponent):
             return kwargs
 
         try:
-            # Get the signature of the original component's forward method
-            sig = inspect.signature(self.original_component.forward)
-            param_list = list(sig.parameters.keys())
+            param_names, accepts_var_keyword = self._original_forward_params()
+            param_list = list(param_names)
             valid_params = set(param_list)
-
-            # Check if the signature accepts **kwargs (VAR_KEYWORD)
-            accepts_var_keyword = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
 
             # If it accepts **kwargs, pass everything through
             if accepts_var_keyword:
@@ -520,10 +509,17 @@ class ScaledResidualBlockBridge(BlockBridge):
         residual_contribution_scale: float = 1.0,
         scaled_attn_submodule: str = "attn",
         scaled_mlp_submodule: Optional[str] = "mlp",
+        mlp_contribution_scale: Optional[float] = None,
+        mixer_contribution_scales: Optional[Dict[str, float]] = None,
     ):
         """scaled_mlp_submodule=None when no single submodule feeds the MLP-side
         add (GraniteMoeHybrid sums moe + shared_mlp inline) — hook_mlp_out then
-        stays absent rather than firing with a partial tensor."""
+        stays absent rather than firing with a partial tensor.
+
+        ``residual_contribution_scale`` scales the attention side, and the MLP side
+        unless ``mlp_contribution_scale`` is given. ``mixer_contribution_scales`` maps
+        a sequence mixer that runs beside attention (Falcon-H1's ``mamba``) to the
+        multiplier HF applies after its ``hook_out``."""
         super().__init__(
             name,
             config=config,
@@ -538,6 +534,16 @@ class ScaledResidualBlockBridge(BlockBridge):
                 f"must be nonzero (the write path divides by it)."
             )
         self.residual_contribution_scale = scale
+        mlp_scale = scale if mlp_contribution_scale is None else float(mlp_contribution_scale)
+        if mlp_scale == 0.0:
+            raise ValueError(
+                f"ScaledResidualBlockBridge at '{name}': mlp_contribution_scale "
+                f"must be nonzero (the write path divides by it)."
+            )
+        self.mlp_contribution_scale = mlp_scale
+        self.mixer_contribution_scales = {
+            k: float(v) for k, v in (mixer_contribution_scales or {}).items()
+        }
         self.scaled_attn_submodule = scaled_attn_submodule
         self.scaled_mlp_submodule = scaled_mlp_submodule
         attn = self.submodules.get(scaled_attn_submodule) if self.submodules else None
@@ -585,10 +591,10 @@ class ScaledResidualBlockBridge(BlockBridge):
         if self._capture_hooks_wired:
             return
         super()._maybe_wire_capture_hooks()
-        targets = [(self.scaled_attn_submodule, "hook_attn_out")]
+        targets = [(self.scaled_attn_submodule, "hook_attn_out", self.residual_contribution_scale)]
         if self.scaled_mlp_submodule is not None:
-            targets.append((self.scaled_mlp_submodule, "hook_mlp_out"))
-        for sub_name, hook_name in targets:
+            targets.append((self.scaled_mlp_submodule, "hook_mlp_out", self.mlp_contribution_scale))
+        for sub_name, hook_name, scale in targets:
             hook_point = getattr(self, hook_name, None)
             sub = self.submodules.get(sub_name) if self.submodules else None
             if (
@@ -597,28 +603,26 @@ class ScaledResidualBlockBridge(BlockBridge):
                 or getattr(sub, "original_component", None) is None
             ):
                 continue
-            handle = sub.register_forward_hook(self._make_scaled_contribution_hook(hook_point))
+            handle = sub.register_forward_hook(
+                functools.partial(self._scaled_contribution_hook, hook_name, scale)
+            )
             self._capture_hook_handles.append(handle)
 
-    def _make_scaled_contribution_hook(
-        self, hook_point: HookPoint
-    ) -> Callable[[torch.nn.Module, tuple, Any], Any]:
-        """Build a forward hook exposing ``output * scale`` through hook_point."""
-        scale = self.residual_contribution_scale
-
-        def _hook(_module: torch.nn.Module, _args: tuple, output: Any) -> Any:
-            if not hook_point.has_hooks(dir="both"):
-                return None
-            is_tuple = isinstance(output, tuple)
-            out = output[0] if is_tuple else output
-            if not isinstance(out, torch.Tensor):
-                return None
-            new = self._hook_scaled_output(out, hook_point, scale)
-            if new is out:
-                return None
-            return ((new,) + output[1:]) if is_tuple else new
-
-        return _hook
+    def _scaled_contribution_hook(
+        self, hook_name: str, scale: float, _module: torch.nn.Module, _args: tuple, output: Any
+    ) -> Any:
+        """Forward hook exposing ``output * scale`` through ``self.<hook_name>``."""
+        hook_point = getattr(self, hook_name)
+        if not hook_point.has_hooks(dir="both"):
+            return None
+        is_tuple = isinstance(output, tuple)
+        out = output[0] if is_tuple else output
+        if not isinstance(out, torch.Tensor):
+            return None
+        new = self._hook_scaled_output(out, hook_point, scale)
+        if new is out:
+            return None
+        return ((new,) + output[1:]) if is_tuple else new
 
 
 class DelegatedAttentionBlockBridge(BlockBridge):

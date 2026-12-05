@@ -363,7 +363,8 @@ class TestToMethodGuardsMultiDevice:
             assert next(gpt2_bridge.original_model.parameters()).dtype == torch.float64
         finally:
             gpt2_bridge.cfg.n_devices = original_n_devices
-            gpt2_bridge.original_model.to(original_dtype)
+            # Through the bridge, so the session fixture's cfg.dtype comes back with it.
+            gpt2_bridge.to(original_dtype, print_details=False)
 
 
 class TestRunWithCacheGuardsMultiDevice:

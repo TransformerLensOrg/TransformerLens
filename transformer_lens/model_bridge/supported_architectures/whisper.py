@@ -27,9 +27,14 @@ class WhisperArchitectureAdapter(BartFamilyArchitectureAdapter):
     (set the language and task with ``bridge.tokenizer.set_prefix_tokens``). Returns
     decoder logits under teacher forcing.
 
-    Transcription: ``bridge.generate(input_features, return_type="str")`` decodes from
-    the same prefix (or ``decoder_input``), applying the checkpoint's
-    ``suppress_tokens`` and ``begin_suppress_tokens`` as HF's generate does.
+    Transcription: ``bridge.generate(input_features, return_type="str")`` builds the
+    prompt as HF's Whisper generate does, from ``language`` / ``task`` (call kwargs,
+    then the generation config) or language detection; see
+    ``TransformerBridge._audio_decoder_prompt``. The tokenizer prefix is only a
+    fallback, used when neither sets a language or task and the tokenizer names a
+    language, or the checkpoint has no language tokens. ``decoder_input`` overrides
+    the prompt. The checkpoint's ``suppress_tokens`` and ``begin_suppress_tokens``
+    apply as in HF's generate.
 
     Encoder front end (channel-first, so its hooks declare position on dim 2):
 

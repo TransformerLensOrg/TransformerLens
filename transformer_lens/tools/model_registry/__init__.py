@@ -30,6 +30,8 @@ from .schemas import (
     ArchitectureStats,
     ModelEntry,
     ModelMetadata,
+    OrganizationGap,
+    OrganizationGapsReport,
     ScanInfo,
     SupportedModelsReport,
 )
@@ -146,6 +148,8 @@ HF_SUPPORTED_ARCHITECTURES: set[str] = {
     "Mamba2ForCausalLM",
     "MarianMTModel",
     "MBartForConditionalGeneration",
+    "MiniCPMForCausalLM",
+    "MiniCPM3ForCausalLM",
     "MiniMaxM2ForCausalLM",
     "NemotronForCausalLM",
     "NemotronHForCausalLM",
@@ -311,6 +315,8 @@ CANONICAL_AUTHORS_BY_ARCH: dict[str, list[str]] = {
     "MambaForCausalLM": ["state-spaces"],
     "MarianMTModel": ["Helsinki-NLP"],
     "MBartForConditionalGeneration": ["facebook"],
+    "MiniCPMForCausalLM": ["openbmb"],
+    "MiniCPM3ForCausalLM": ["openbmb"],
     "MiniMaxM2ForCausalLM": ["MiniMaxAI"],
     "NemotronForCausalLM": ["nvidia"],
     "NemotronHForCausalLM": ["nvidia"],
@@ -368,6 +374,58 @@ CANONICAL_AUTHORS_BY_ARCH: dict[str, list[str]] = {
     "Zamba2ForCausalLM": ["Zyphra"],
 }
 
+# Hub namespaces of research organizations whose unsupported architectures get the
+# authorship boost in relevancy.py. Unlike CANONICAL_AUTHORS_BY_ARCH this is not keyed
+# by architecture: it has to recognize an org's *next* architecture before any adapter
+# exists. Matched case-insensitively. Candidates for promotion are listed in
+# data/organization_gaps.json; after editing, run `hf_scraper --rescore`.
+PREFERRED_AUTHORS: set[str] = {
+    # Industry labs
+    "google",
+    "google-bert",
+    "google-t5",
+    "deepmind",
+    "facebook",
+    "meta-llama",
+    "FacebookAI",
+    "microsoft",
+    "openai",
+    "openai-community",
+    "nvidia",
+    "apple",
+    "amazon",
+    "ibm-granite",
+    "ibm-research",
+    "ibm-ai-platform",
+    "Salesforce",
+    "mistralai",
+    "CohereLabs",
+    "stabilityai",
+    "LiquidAI",
+    "HuggingFaceTB",
+    "HuggingFaceM4",
+    "deepseek-ai",
+    "Qwen",
+    "tencent",
+    "baidu",
+    "ByteDance",
+    "ByteDance-Seed",
+    "zai-org",
+    "moonshotai",
+    "MiniMaxAI",
+    "tiiuae",
+    # Academic and non-profit labs
+    "allenai",
+    "EleutherAI",
+    "bigscience",
+    "bigcode",
+    "state-spaces",
+    "internlm",
+    "OpenGVLab",
+    "openbmb",
+    "BAAI",
+}
+
 # Model-name prefixes that require trust_remote_code=True to load (custom
 # modeling code on the HF Hub).
 REMOTE_CODE_MODEL_PREFIXES: tuple[str, ...] = (
@@ -385,12 +443,17 @@ REMOTE_CODE_MODEL_PREFIXES: tuple[str, ...] = (
     "microsoft/phi-2",
     "microsoft/phi-4",
     "openai/gpt-oss-",
+    # MiniCPMForCausalLM — ships own modeling_minicpm.py. Not a bare "openbmb/MiniCPM":
+    # MiniCPM3 is native in transformers and must not load with trust_remote_code.
+    "openbmb/MiniCPM-",
+    "openbmb/MiniCPM4",
     "poolside/",  # LagunaForCausalLM — ships own modeling_laguna.py
     "Qwen/Qwen-",
     "Qwen/Qwen3-",
     "swiss-ai/Apertus-",
     "internlm/",  # InternLM2ForCausalLM — ships own modeling_internlm2.py
     "GSAI-ML/LLaDA",  # LLaDAModelLM — ships configuration_llada.py/modeling_llada.py
+    "tomg-group-umd/huginn-",  # RavenForCausalLM — ships own raven_modeling_minimal.py
 )
 
 __all__ = [
@@ -398,6 +461,7 @@ __all__ = [
     "HF_SUPPORTED_ARCHITECTURES",
     "ARCHITECTURE_ALIASES",
     "CANONICAL_AUTHORS_BY_ARCH",
+    "PREFERRED_AUTHORS",
     "REMOTE_CODE_MODEL_PREFIXES",
     # Exceptions
     "ModelRegistryError",
@@ -414,6 +478,8 @@ __all__ = [
     "ArchitectureAnalysis",
     "SupportedModelsReport",
     "ArchitectureGapsReport",
+    "OrganizationGap",
+    "OrganizationGapsReport",
     # Verification
     "VerificationRecord",
     "VerificationHistory",

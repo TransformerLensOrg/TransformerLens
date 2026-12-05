@@ -93,6 +93,10 @@ class ArchitectureAdapter:
     # would silently corrupt results rather than be masked out.
     supports_batched_generation: bool = True
 
+    # Whether ALiBi distances come from absolute column indexes rather than the
+    # attention mask (MPT), so a masked column before an attended one shifts them.
+    alibi_from_column_index: bool = False
+
     # Name of a native non-autoregressive sampler on the wrapped model, exposed
     # via bridge.diffusion_generate() (e.g. Dream's "diffusion_generate",
     # LLaDA2's/Gidd's "generate"). None means the architecture has none.
@@ -110,6 +114,15 @@ class ArchitectureAdapter:
     # component harness's synthesized probes — e.g. fused top-k routers whose
     # forward sorts/scatters. They stay hookable at runtime.
     component_test_skip_suffixes: tuple = ()
+
+    # What the adapter leaves unexposed on purpose: HF module path pattern or hook
+    # name -> one-line reason. The adapter coverage check lists each as a declared
+    # gap; a declaration explains a gap and never hides it or lifts a failure.
+    declared_coverage_gaps: Dict[str, str] = {}
+
+    # Block norms fold_ln leaves holding their gain while it folds the rest: bridge
+    # name within a block -> reason. Weight processing warns about each one.
+    fold_ln_unfolded_norms: Dict[str, str] = {}
 
     # Whether run_with_cache should request attention tensors from Hugging Face.
     # Set False when an adapter reconstructs those tensors but the HF wrapper
@@ -294,11 +307,25 @@ class ArchitectureAdapter:
     def apply_output_logits_transform(self, logits: torch.Tensor) -> torch.Tensor:
         """Apply the architecture's declared post-unembedding transform.
 
-        Most causal decoders only apply the shared optional Gemma-style soft cap.
-        Adapters with additional scaling override this method instead of relying
-        on similarly named configuration fields used by unrelated architectures.
+        Scales the logits by ``output_logits_scale()``, then applies the shared
+        optional Gemma-style soft cap. Adapters with a constant output scale
+        override ``output_logits_scale`` rather than this method, so linear
+        readouts that use the scale stay in sync with the forward path.
         """
+        scale = self.output_logits_scale()
+        if scale != 1.0:
+            logits = logits * scale
         return apply_softcap(logits, getattr(self.cfg, "output_logits_soft_cap", None))
+
+    def output_logits_scale(self) -> float:
+        """Return the constant factor applied to the logits before any soft cap.
+
+        ``apply_output_logits_transform`` multiplies by it, and linear readouts
+        such as ``ActivationCache.logit_attrs`` multiply ``W_U`` directions by it
+        so their attributions add up to the model's logits. Adapters whose
+        architecture scales the logits override this instead of the transform.
+        """
+        return 1.0
 
     def validate_output_logits_transform(self) -> None:
         """Validate that the adapter can reproduce its post-unembedding path."""
@@ -370,7 +397,9 @@ class ArchitectureAdapter:
 
         This method allows architectures to apply custom transformations to weights
         before standard weight processing (fold_layer_norm, center_writing_weights, etc.).
-        For example, Gemma models scale embeddings by sqrt(d_model).
+        For example, Cohere folds ``logit_scale`` into the unembedding here. Gemma's
+        ``sqrt(d_model)`` embedding scale is not a fold: HF applies it at runtime, so
+        folding it as well would double-scale.
 
         Args:
             state_dict: The state dictionary, keyed in TransformerLens format. The caller

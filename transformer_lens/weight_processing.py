@@ -1800,6 +1800,17 @@ class ProcessWeights:
                 UserWarning,
             )
             fold_ln = False
+        unfolded_norms = getattr(adapter, "fold_ln_unfolded_norms", None) if adapter else None
+        if fold_ln and unfolded_norms:
+            import warnings
+
+            for name, reason in unfolded_norms.items():
+                warnings.warn(
+                    f"{type(adapter).__name__} does not fold blocks.N.{name}: {reason}. "
+                    f"blocks.N.{name} keeps its gain, so its output is not unit-scale "
+                    "after processing; the other norms are folded.",
+                    UserWarning,
+                )
         if fold_ln and layout is not None:
             state_dict = ProcessWeights.fold_layer_norm_with_layout(
                 state_dict, layout, center_weights=is_layer_norm
@@ -1844,6 +1855,20 @@ class ProcessWeights:
             state_dict = ProcessWeights.center_writing_weights(state_dict, cfg, adapter=adapter)
         if center_unembed:
             state_dict = ProcessWeights.center_unembed(state_dict, cfg=cfg, adapter=adapter)
+        # Folding assumes attention rows sum to 1; attention sinks (GPT-OSS) break that.
+        if (
+            fold_value_biases
+            and adapter
+            and not getattr(adapter, "supports_fold_value_biases", True)
+        ):
+            import warnings
+
+            warnings.warn(
+                f"{type(adapter).__name__} does not support fold_value_biases; "
+                "value biases stay unfolded.",
+                UserWarning,
+            )
+            fold_value_biases = False
         if fold_value_biases and layout is not None:
             state_dict = ProcessWeights.fold_value_biases_with_layout(
                 state_dict, layout, center_outputs=should_center_writing_weights

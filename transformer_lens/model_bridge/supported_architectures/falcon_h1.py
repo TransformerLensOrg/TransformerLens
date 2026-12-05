@@ -16,21 +16,24 @@ Architecture overview:
   ``key_multiplier``, ``ssm_*_multiplier``, ``mlp_multipliers``,
   ``lm_head_multiplier`` …). HF applies all of these in its own forward, so in
   raw (passthrough) mode the bridge inherits them for free — no weight folding is
-  needed for forward parity. Folding would only matter for compatibility mode.
+  needed for forward parity. Compatibility mode folds the norms through
+  ``residual_layout()``.
 
 Key adapter decisions:
-- ``BlockBridge`` is the block container: the block has two norms
+- ``ScaledResidualBlockBridge`` is the block container: the block has two norms
   (``input_layernorm`` + ``pre_ff_layernorm``) and a real post-attention
   residual, so transformer-shaped hooks (``hook_resid_mid`` via ``ln2``) are
   meaningful — unlike single-norm SSM blocks that need ``SSMBlockBridge``.
-  ``BlockBridge.forward`` delegates the whole block to HF, so the parallel
-  attn+mamba combine happens natively.
+  The forward delegates the whole block to HF, so the parallel attn+mamba
+  combine happens natively. ``hook_attn_out`` exposes the attention output times
+  ``attention_out_multiplier``, and the residual decompositions add the Mamba
+  output times ``ssm_out_multiplier``.
 - ``SSM2MixerBridge`` wraps the Mamba-2 mixer (passthrough forward). Its inner
   ``in_proj`` / ``conv1d`` / ``out_proj`` are mapped for hookability; the gated
   ``inner_norm`` is optional (absent when ``mamba_rms_norm=false``).
-- ``applicable_phases = []``: ``verify_models`` is transformer-shaped and does
-  not meaningfully cover SSM hybrids. Correctness is gated by the integration
-  parity test instead (the standard set for Mamba/Mamba2/NemotronH).
+- ``applicable_phases = [1, 2, 3, 4]``, as for Mamba/Mamba2/NemotronH: P1 is exact
+  vs raw HF (passthrough mixers). The integration parity suite also covers the
+  0.5B checkpoint.
 - Generation uses the **standard transformer KV-cache path**, not the bridge's
   stateful-Mamba loop. Falcon-H1's HF forward carries both attention KV and the
   Mamba conv/recurrent state inside one unified ``past_key_values`` cache, so the
@@ -41,11 +44,11 @@ Key adapter decisions:
 
 from typing import Any
 
-import torch
-
-from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
+from transformer_lens.model_bridge.architecture_adapter import (
+    ArchitectureAdapter,
+    ResidualLayout,
+)
 from transformer_lens.model_bridge.generalized_components import (
-    BlockBridge,
     DepthwiseConv1DBridge,
     EmbeddingBridge,
     GatedRMSNormBridge,
@@ -53,6 +56,7 @@ from transformer_lens.model_bridge.generalized_components import (
     PositionEmbeddingsAttentionBridge,
     RMSNormalizationBridge,
     RotaryEmbeddingBridge,
+    ScaledResidualBlockBridge,
     SSM2MixerBridge,
     UnembeddingBridge,
 )
@@ -84,10 +88,9 @@ class FalconH1ArchitectureAdapter(ArchitectureAdapter):
     _testing_hybrid = True
     _testing_eager = None
 
-    # verify_models is transformer-shaped and would need a dedicated refactor to
-    # cover SSM hybrids. Forward-pass correctness lives in the integration test:
-    # tests/integration/model_bridge/test_falcon_h1_adapter.py
-    applicable_phases: list[int] = []
+    # Passthrough mixers: P1 is exact vs raw HF; the Mamba-2 internals are skipped in
+    # isolation (they take d_inner, not d_model) and covered by forward_pass_logits.
+    applicable_phases: list[int] = [1, 2, 3, 4]
 
     def __init__(self, cfg: Any) -> None:
         super().__init__(cfg)
@@ -119,10 +122,26 @@ class FalconH1ArchitectureAdapter(ArchitectureAdapter):
         # forward parity.
         self.weight_processing_conversions = {}
 
+        mlp = self._gated_mlp(name="feed_forward")
+        # feed_forward scales the gate pre-activation by mlp_multipliers[0] and down_proj's
+        # output by mlp_multipliers[1]; hook_mlp_out includes the latter, the neuron
+        # expansion (post @ W_out) does not.
+        mlp_multipliers = getattr(self.cfg, "mlp_multipliers", None) or (1.0, 1.0)
+        mlp._gate_pre_activation_scale = float(mlp_multipliers[0])
+        mlp._neuron_contribution_scale = float(mlp_multipliers[1])
+
         self.component_mapping = {
-            "embed": EmbeddingBridge(name="model.embed_tokens"),
+            # HF multiplies the embeddings by embedding_multiplier before block 0.
+            "embed": EmbeddingBridge(
+                name="model.embed_tokens",
+                output_contribution_scale=getattr(self.cfg, "embedding_multiplier", 1.0),
+            ),
             "rotary_emb": RotaryEmbeddingBridge(name="model.rotary_emb", config=self.cfg),
-            "blocks": BlockBridge(
+            # HF scales the attention and Mamba outputs inline before their shared residual
+            # add, so hook_attn_out exposes the scaled attention contribution and the
+            # decompositions scale the Mamba output by ssm_out_multiplier. The MLP's
+            # multipliers are inside feed_forward.
+            "blocks": ScaledResidualBlockBridge(
                 name="model.layers",
                 submodules={
                     "ln1": RMSNormalizationBridge(name="input_layernorm", config=self.cfg),
@@ -152,14 +171,39 @@ class FalconH1ArchitectureAdapter(ArchitectureAdapter):
                             "out_proj": LinearBridge(name="out_proj"),
                         },
                     ),
-                    "mlp": self._gated_mlp(name="feed_forward"),
+                    "mlp": mlp,
+                },
+                residual_contribution_scale=getattr(self.cfg, "attention_out_multiplier", 1.0),
+                mlp_contribution_scale=1.0,
+                mixer_contribution_scales={
+                    "mamba": getattr(self.cfg, "ssm_out_multiplier", 1.0),
                 },
             ),
             "ln_final": RMSNormalizationBridge(name="model.final_layernorm", config=self.cfg),
             "unembed": UnembeddingBridge(name="lm_head", config=self.cfg),
         }
 
-    def apply_output_logits_transform(self, logits: torch.Tensor) -> torch.Tensor:
+    def residual_layout(self) -> ResidualLayout:
+        """Norm readers of every block: ln1 feeds the attention Q/K/V and the Mamba in_proj.
+
+        The decoder-only fold assumes per-head 3-D Q/K/V and attention as ln1's only
+        reader; here the weights keep HF's 2-D layout and the Mamba branch reads the
+        same norm, so folding Q/K/V alone would leave the mixer on an unscaled input.
+        Every multiplier is a scalar or scales a projection's output, so it commutes
+        with the fold. Value biases stay where they are: K/V are grouped, so b_V does
+        not line up with o_proj's columns.
+        """
+        norm_readers: dict[str, list[str]] = {}
+        for i in range(self.cfg.n_layers):
+            block = f"blocks.{i}"
+            norm_readers[f"{block}.ln1"] = [
+                *(f"{block}.attn.{p}" for p in "qkv"),
+                f"{block}.mamba.in_proj",
+            ]
+            norm_readers[f"{block}.ln2"] = [f"{block}.mlp.gate", f"{block}.mlp.in"]
+        norm_readers["ln_final"] = ["unembed"]
+        return ResidualLayout(norm_readers=norm_readers)
+
+    def output_logits_scale(self) -> float:
         """Match Falcon-H1's post-unembedding multiplier."""
-        multiplier = float(getattr(self.cfg, "lm_head_multiplier", 1.0))
-        return super().apply_output_logits_transform(logits * multiplier)
+        return float(getattr(self.cfg, "lm_head_multiplier", 1.0))

@@ -14,6 +14,7 @@ from transformers import (
     PreTrainedModel,
     PreTrainedTokenizerBase,
 )
+from transformers.utils.output_capturing import maybe_install_capturing_hooks
 
 # Module import (not a name import): architecture_adapter_factory imports model_bridge,
 # which imports this module, so its names may not be defined yet at this point.
@@ -27,9 +28,25 @@ from transformer_lens.model_bridge.sources._bridge_builder import (
 from transformer_lens.model_bridge.sources._hf_format import (
     determine_architecture_from_hf_config,
 )
+from transformer_lens.model_bridge.sources.tl_legacy import TL_LEGACY_MODEL_NAMES
+from transformer_lens.model_bridge.sources.tl_legacy import boot as _boot_tl_legacy
 from transformer_lens.tools.model_registry.registry_io import resolve_model_alias
 from transformer_lens.utilities import get_device
 from transformer_lens.utilities.attn_implementation import force_eager_attention
+from transformer_lens.utilities.multi_gpu import (
+    MIXED_OFFLOAD_GPU_ERROR,
+    count_unique_devices,
+    find_embedding_device,
+    find_misplaced_modules,
+    first_parameter_device,
+    is_mixed_offload_gpu,
+    maybe_cast_floating_buffers,
+    maybe_cast_floating_params,
+    model_floating_dtype,
+    place_on_device,
+    report_device,
+    resolve_device_map,
+)
 
 from .helpers import (
     _resolve_checkpoint_to_revision,
@@ -43,11 +60,49 @@ warnings.filterwarnings("ignore", message=".*generation flags.*not valid.*")
 logging.getLogger("transformers").setLevel(logging.ERROR)
 
 
+def _route_to_tl_legacy(
+    model_name: str,
+    *,
+    device: str | torch.device | None,
+    dtype: torch.dtype | None,
+    tokenizer: PreTrainedTokenizerBase | None,
+    checkpoint_index: int | None,
+    checkpoint_value: int | None,
+    unsupported: dict[str, Any],
+) -> TransformerBridge:
+    """Load a legacy TransformerLens-format repo via ``boot_tl_legacy``.
+
+    These repos have no HF ``model_type``, so ``AutoConfig`` can't read them.
+    Options ``boot_tl_legacy`` can't honor raise rather than being dropped.
+    """
+    passed = sorted(name for name, value in unsupported.items() if value is not None)
+    if passed:
+        raise ValueError(
+            f"{model_name!r} is a legacy TransformerLens-format repo, loaded with "
+            f"TransformerBridge.boot_tl_legacy, which doesn't support: {', '.join(passed)}. "
+            "Remove these arguments or call boot_tl_legacy directly."
+        )
+    logging.warning(
+        f"{model_name!r} is a legacy TransformerLens-format repo, so boot_transformers is "
+        "loading it with TransformerBridge.boot_tl_legacy. Call "
+        f"TransformerBridge.boot_tl_legacy({model_name!r}) directly to avoid this warning."
+    )
+    return _boot_tl_legacy(
+        model_name,
+        checkpoint_index=checkpoint_index,
+        checkpoint_value=checkpoint_value,
+        device=device,
+        # boot_transformers' None means float32 for a fresh load, as here.
+        dtype=dtype if dtype is not None else torch.float32,
+        tokenizer=tokenizer,
+    )
+
+
 def boot(
     model_name: str,
     hf_config_overrides: dict | None = None,
     device: str | torch.device | None = None,
-    dtype: torch.dtype = torch.float32,
+    dtype: torch.dtype | None = None,
     tokenizer: PreTrainedTokenizerBase | None = None,
     load_weights: bool = True,
     trust_remote_code: bool = False,
@@ -77,24 +132,34 @@ def boot(
     shows ~1e-3 fp32 drift from kernel-level op reordering, not a bridge bug.
 
     Args:
-        model_name: The name of the model to load.
+        model_name: The name of the model to load. The known legacy TransformerLens-format
+            repos (``TL_LEGACY_MODEL_NAMES``: e.g. ``NeelNanda/GELU_1L512W_C4_Code``) and their
+            aliases are loaded with ``boot_tl_legacy`` instead, with a warning. Other repos in
+            those namespaces load as ordinary HF models. Only ``device``, ``dtype``,
+            ``tokenizer`` and the checkpoint arguments apply to them; HF loading options
+            (``device_map``, ``revision``, ``load_weights=False``, ...) raise. Passing
+            ``hf_model`` skips this routing.
         hf_config_overrides: Optional overrides applied to the HuggingFace config before model load.
         device: The device to use. If None, will be determined automatically. Mutually exclusive
-            with ``device_map``.
-        dtype: The dtype to use for the model.
+            with ``device_map``. An explicit device moves a pre-loaded ``hf_model`` unless a
+            ``device_map`` or quantizer owns its placement.
+        dtype: The dtype to load or cast the model to. ``None`` means float32 for a fresh
+            load and, for a pre-loaded ``hf_model``, the dtype it already has. After boot,
+            ``cfg.dtype`` reports the parameters' actual dtype.
         tokenizer: Optional pre-initialized tokenizer to use; if not provided one will be created.
         load_weights: If False, build the model with ``from_config`` instead of loading the
-            checkpoint: real parameters with the architecture's random initialisation, on the CPU,
-            in the config's dtype and in training mode. ``device`` is recorded in ``cfg.device``
-            but not applied, and neither are ``dtype`` nor ``device_map``; move, cast and
-            ``eval()`` the model before running it on another device or in another dtype.
+            checkpoint: real parameters with the architecture's random initialisation, moved to
+            ``device``, built in ``dtype`` and in evaluation mode, as with loaded weights.
+            ``device_map`` is not applied; the parameters stay on torch's default device.
         model_class: Optional HuggingFace model class to use instead of the default auto-detected
             class. When the class name matches a key in SUPPORTED_ARCHITECTURES, the corresponding
             adapter is selected automatically (e.g., BertForNextSentencePrediction).
         hf_model: Optional pre-loaded HuggingFace model to use instead of loading one. Useful for
             models loaded with custom configurations (e.g., quantization via BitsAndBytesConfig).
-            When provided, load_weights is ignored, and without ``device=`` the bridge reads
-            ``cfg.device`` from the model's weights.
+            When provided, load_weights is ignored; an explicit ``dtype`` is applied to its
+            floating parameters (quantized models excepted) and an explicit ``device`` moves it
+            unless a device_map or quantizer owns its placement, in which case the request must
+            match. Without ``device=`` the bridge reads ``cfg.device`` from the model's weights.
         device_map: HuggingFace-style device map (``"auto"``, ``"balanced"``, dict, etc.) for
             dispatched inference. Explicit maps may include CPU and disk targets; meta targets
             are still rejected when ``load_weights=True`` (meta has no real data to offload from,
@@ -138,6 +203,28 @@ def boot(
             f"DEPRECATED: You are using a deprecated, model_name alias '{model_name}'. TransformerLens will now load the official transformers model name, '{official_name}' instead.\n Please update your code to use the official name by changing model_name from '{model_name}' to '{official_name}'.\nSince TransformerLens v3, all model names should be the official transformers model names.\nThe aliases may be removed in a future version of TransformerLens, so please do the update now."
         )
         model_name = official_name
+    # A pre-loaded hf_model is HF-format by construction, whatever its repo name.
+    if hf_model is None and model_name in TL_LEGACY_MODEL_NAMES:
+        return _route_to_tl_legacy(
+            model_name,
+            device=device,
+            dtype=dtype,
+            tokenizer=tokenizer,
+            checkpoint_index=checkpoint_index,
+            checkpoint_value=checkpoint_value,
+            unsupported={
+                "hf_config_overrides": hf_config_overrides,
+                "load_weights": None if load_weights else False,
+                "model_class": model_class,
+                "n_ctx": n_ctx,
+                "revision": revision,
+                "code_revision": code_revision,
+                "device_map": device_map,
+                "n_devices": n_devices,
+                "max_memory": max_memory,
+                "offload_folder": offload_folder,
+            },
+        )
     if checkpoint_index is not None or checkpoint_value is not None:
         if revision is not None:
             raise ValueError(
@@ -217,6 +304,11 @@ def boot(
     if hf_config_overrides:
         hf_config.__dict__.update(hf_config_overrides)
     architecture = determine_architecture_from_hf_config(hf_config)
+    # None means "as loaded": float32 for a fresh load, while a pre-loaded model keeps its
+    # own dtype, which cfg.dtype reads back after construction.
+    requested_dtype = dtype
+    if dtype is None:
+        dtype = torch.float32
     bridge_config = build_bridge_config_from_hf(hf_config, architecture, model_name, dtype)
     bridge_config.trust_remote_code = trust_remote_code
     adapter = architecture_adapter_factory.ArchitectureAdapterFactory.select_architecture_adapter(
@@ -246,21 +338,11 @@ def boot(
     # Resolve device_map before defaulting `device` — the two are mutually exclusive and the
     # resolver raises on conflict. If n_devices>1 is passed it's translated into a device_map +
     # max_memory pair here so downstream code only needs to check the resolved values.
-    from transformer_lens.utilities.multi_gpu import (
-        MIXED_OFFLOAD_GPU_ERROR,
-        count_unique_devices,
-        find_embedding_device,
-        find_misplaced_modules,
-        is_mixed_offload_gpu,
-        maybe_cast_floating_params,
-        resolve_device_map,
-    )
-
     resolved_device_map, resolved_max_memory = resolve_device_map(
         n_devices, device_map, device, max_memory
     )
     if resolved_device_map is None:
-        # hf_model is never moved; without device= cfg.device is read from it below.
+        # Without device= a pre-loaded hf_model keeps its placement, read back below.
         if device is None and hf_model is None:
             device = get_device()
         adapter.cfg.device = None if device is None else str(device)
@@ -313,14 +395,25 @@ def boot(
                 "Set load_weights=False for config inspection only "
                 "(the map is not applied; parameters load on CPU via from_config)."
             )
+    no_weights_device: str | torch.device | None = None
     if hf_model is not None:
-        # Pre-loaded weights stay untouched (quantized models with custom device_map are
-        # why this branch takes the model as-is), but attn-impl selection is runtime
-        # dispatch — safe to switch in place. Without it, transformers' default sdpa
-        # returns attn_weights=None and hook_pattern / hook_attn_scores silently never
-        # fire. An explicit adapter/user choice wins, matching the load path above.
+        # The attention implementation is chosen at runtime, so switching it in place is safe
+        # on a pre-loaded model. Without it, transformers' default sdpa returns
+        # attn_weights=None and hook_pattern / hook_attn_scores silently never fire. An
+        # explicit adapter or user choice wins, matching the load path above.
         if getattr(adapter.cfg, "attn_implementation", None) is None:
             force_eager_attention(hf_model)
+        # Only an explicit dtype casts; the default means "as loaded". The helpers skip
+        # quantized models, whose dtype is the quantizer's to choose. Parameters and
+        # buffers are cast before the move, so the device receives the narrower dtype and a
+        # float64 buffer, which MPS cannot hold, is never sent there.
+        if requested_dtype is not None:
+            maybe_cast_floating_params(hf_model, requested_dtype)
+            maybe_cast_floating_buffers(hf_model, requested_dtype)
+        # An explicit device moves the model unless a device_map or quantizer owns its
+        # placement, where a conflicting request is an error rather than a recorded lie.
+        if device is not None:
+            adapter.cfg.device = place_on_device(hf_model, device)
     elif not load_weights:
         from_config_kwargs = {}
         if trust_remote_code:
@@ -329,8 +422,27 @@ def boot(
         # text-only extraction); honor that here so the no-weights path uses the
         # same config the load-weights path would.
         prepared_config = model_kwargs.get("config", hf_config)
+        # Build in the requested dtype, as from_pretrained does on the weights path, so
+        # buffers created at init (e.g. XGLM's sinusoidal table) follow it too
+        init_kwargs = {"dtype": dtype, "attn_implementation": model_kwargs["attn_implementation"]}
         with contextlib.redirect_stdout(None):
-            hf_model = model_class.from_config(prepared_config, **from_config_kwargs)
+            if isinstance(model_class, type) and issubclass(model_class, PreTrainedModel):
+                # A concrete class has no from_config; _from_config is what the Auto one calls.
+                hf_model = model_class._from_config(prepared_config, **init_kwargs)
+            else:
+                hf_model = model_class.from_config(
+                    prepared_config, **init_kwargs, **from_config_kwargs
+                )
+        # Match the weights path: from_pretrained returns an eval-mode model, from_config doesn't
+        hf_model.eval()
+        maybe_cast_floating_params(hf_model, dtype)
+        # Moved once the bridge is built: splitting fused QKV at boot reads the weight values,
+        # which a meta-device model doesn't have. The model is built on torch's default
+        # device, which need not be the CPU. device_map stays unapplied.
+        if resolved_device_map is None and device is not None:
+            built_on = first_parameter_device(hf_model) or torch.get_default_device()
+            if built_on != torch.device(device):
+                no_weights_device = device
     else:
         # Only Auto classes resolve remote code, so only they accept code_revision;
         # a concrete PreTrainedModel subclass rejects it with a TypeError. The pin
@@ -369,6 +481,11 @@ def boot(
         # Re-casting would overwrite those choices along with quantizer-owned storage,
         # whose width is the quantizer's to choose (FP8 *or* float32 scales).
         maybe_cast_floating_params(hf_model, dtype)
+    # transformers installs its output-capturing hooks on the first forward that records
+    # outputs, under a threading.Lock that torch.compile can't trace. Booting by name sets
+    # output_attentions, so that first forward would break the compiled graph; installing
+    # the hooks up front avoids it. They do nothing unless outputs are being recorded.
+    maybe_install_capturing_hooks(hf_model)
     # Derive cfg.device / cfg.n_devices from hf_device_map when present. Covers fresh loads
     # with a resolved device_map AND pre-loaded models with caller-dispatched device_map="auto".
     hf_device_map_post = getattr(hf_model, "hf_device_map", None)
@@ -414,11 +531,22 @@ def boot(
         adapter.cfg.device = str(embedding_device)
         adapter.cfg.n_devices = count_unique_devices(hf_model)
     elif adapter.cfg.device is None:
-        # Pre-loaded single-device model with no hf_device_map — fall back to first param.
-        try:
-            adapter.cfg.device = str(next(hf_model.parameters()).device)
-        except StopIteration:
-            adapter.cfg.device = "cpu"
+        # Nothing placed the model here (a pre-loaded one without device=, or a no-weights
+        # build whose device_map is not applied): read its placement back.
+        adapter.cfg.device = report_device(hf_model, None)
+    # cfg.dtype reports what the parameters are, not what was asked for: a quantizer may
+    # override the request.
+    actual_dtype = model_floating_dtype(hf_model)
+    if actual_dtype is not None:
+        if requested_dtype is not None and actual_dtype != requested_dtype:
+            logging.warning(
+                "dtype=%s was requested but the model's parameters are %s after load; "
+                "cfg.dtype reports %s.",
+                requested_dtype,
+                actual_dtype,
+                actual_dtype,
+            )
+        adapter.cfg.dtype = actual_dtype
     # Verify the n_ctx override actually took effect on the loaded model. If HF's config class
     # silently dropped or normalized the value, warn so the user isn't misled.
     if n_ctx is not None and _n_ctx_field is not None and hf_model is not None:
@@ -469,6 +597,8 @@ def boot(
 
     driver = TransformersDriver(hf_model, adapter, tokenizer)
     bridge = TransformerBridge(hf_model, adapter, tokenizer, driver=driver)
+    if no_weights_device is not None:
+        bridge.to(no_weights_device, print_details=False)
     load_modality_processor(bridge, adapter.cfg, model_name, trust_remote_code, _hf_token)
     # Mirror the legacy loader: record which training checkpoint this is, so
     # checkpoint sweeps (e.g. induction-head formation) can read it back.
