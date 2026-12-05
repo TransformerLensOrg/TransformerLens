@@ -1,9 +1,13 @@
 """Integration tests for the Bamba hybrid architecture adapter."""
 
+import copy
+
 import pytest
 import torch
+from transformers import AutoModelForCausalLM, BambaConfig
 
 from transformer_lens.model_bridge.bridge import TransformerBridge
+from transformer_lens.model_bridge.sources import build_bridge_from_module
 
 MODEL = "hmellor/tiny-random-BambaForCausalLM"
 
@@ -80,6 +84,43 @@ class TestBambaStatefulGeneration:
         assert isinstance(out, str)
         assert out.startswith("Hello world")
         assert len(out) > len("Hello world")
+
+    def test_cached_generation_matches_hf(self):
+        """Decode steps pass position_ids: without them Bamba starts every new token at 0."""
+        hf_config = BambaConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            attn_layer_indices=[1],
+            mamba_n_heads=8,
+            mamba_d_state=16,
+            mamba_chunk_size=16,
+        )
+        torch.manual_seed(0)
+        model = AutoModelForCausalLM.from_config(hf_config, attn_implementation="eager").eval()
+        with torch.no_grad():
+            # Large enough weights that greedy decoding does not repeat one token.
+            for param in model.parameters():
+                param.add_(0.2 * torch.randn_like(param))
+        reference = copy.deepcopy(model)
+        bridge = build_bridge_from_module(model, "BambaForCausalLM", hf_config=hf_config).eval()
+        prompt = torch.tensor([[5, 17, 42, 9, 77, 31]])
+        with torch.no_grad():
+            expected = reference.generate(
+                prompt, max_new_tokens=8, do_sample=False, eos_token_id=[]
+            )
+            tokens = bridge.generate(
+                prompt,
+                max_new_tokens=8,
+                do_sample=False,
+                stop_at_eos=False,
+                verbose=False,
+                return_type="tokens",
+            )
+        assert tokens.tolist() == expected.tolist()
 
 
 class TestBambaHFDelegation:

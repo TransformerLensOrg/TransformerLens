@@ -3311,6 +3311,16 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                                 forward_kwargs["position_ids"] = forward_kwargs["position_ids"][
                                     :, -1:
                                 ]
+                            elif self._accepts_derived_position_ids():
+                                # HF >= 5.4 ignores cache_position; Bamba then puts the token at 0.
+                                if running_attention_mask is not None:
+                                    forward_kwargs["position_ids"] = utils.get_offset_position_ids(
+                                        0, running_attention_mask.long()
+                                    )[:, -1:]
+                                else:
+                                    forward_kwargs["position_ids"] = cache_position.expand(
+                                        batch_size, 1
+                                    )
                             logits = self(
                                 current_tokens[:, -1:],
                                 return_type="logits",
