@@ -219,3 +219,45 @@ class TestApplyRepetitionPenalty:
         original = logits.clone()
         _apply_repetition_penalty(logits, torch.tensor([[0, 1]]), penalty=2.0)
         assert torch.equal(logits, original)
+
+
+class TestTopKAndTopPTogether:
+    """top_k and top_p set together filter by both, in HuggingFace's order (top_k, then top_p).
+
+    sample_logits applied only top_k and silently dropped top_p, while generate's
+    HuggingFace paths (hf_generate, the stateful fallback) apply both, so one call
+    sampled from different distributions depending on the path.
+    """
+
+    @staticmethod
+    def _kept_tokens(monkeypatch, logits: torch.Tensor, **kwargs) -> set[int]:
+        seen = {}
+        real = torch.distributions.categorical.Categorical
+
+        def recording(logits=None, **kw):
+            seen["logits"] = logits
+            return real(logits=logits, **kw)
+
+        monkeypatch.setattr(torch.distributions.categorical, "Categorical", recording)
+        sample_logits(logits.clone(), **kwargs)
+        return set(torch.isfinite(seen["logits"][0]).nonzero().flatten().tolist())
+
+    def test_matches_hf_top_k_then_top_p(self, monkeypatch):
+        from transformers.generation.logits_process import (
+            TopKLogitsWarper,
+            TopPLogitsWarper,
+        )
+
+        # Probabilities fall off steeply, so top_p keeps fewer tokens than top_k does.
+        logits = torch.tensor([[4.0, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0]])
+        hf = TopPLogitsWarper(top_p=0.8)(None, TopKLogitsWarper(top_k=5)(None, logits.clone()))
+        expected = set(torch.isfinite(hf[0]).nonzero().flatten().tolist())
+
+        kept = self._kept_tokens(monkeypatch, logits, top_k=5, top_p=0.8)
+
+        assert kept == expected
+        assert len(kept) < 5, "top_p must narrow the top_k set here"
+
+    def test_top_k_still_binds_when_top_p_keeps_more(self, monkeypatch):
+        logits = torch.tensor([[4.0, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0]])
+        assert self._kept_tokens(monkeypatch, logits, top_k=2, top_p=0.99) == {0, 1}
