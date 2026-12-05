@@ -331,6 +331,18 @@ class TestOptMLPHookShapes:
         assert seen["mlp_out"] == (self.BATCH, self.SEQ, self.D_MODEL), seen
         assert seen["ln2"] == (self.BATCH, self.SEQ, self.D_MODEL), seen
 
+    def test_ln2_scale_and_normalized_fire_3d(self) -> None:
+        block = self._wired_block()
+        ln2 = block.submodules["ln2"]
+        seen: dict = {}
+        ln2.hook_scale.add_hook(lambda t, hook: seen.__setitem__("scale", tuple(t.shape)))
+        ln2.hook_normalized.add_hook(lambda t, hook: seen.__setitem__("normalized", tuple(t.shape)))
+        with torch.no_grad():
+            block(torch.randn(self.BATCH, self.SEQ, self.D_MODEL))
+
+        assert seen["scale"] == (self.BATCH, self.SEQ, 1), seen
+        assert seen["normalized"] == (self.BATCH, self.SEQ, self.D_MODEL), seen
+
     def test_editing_hook_write_lands_positionally(self) -> None:
         """The revert half: a 3D write from a hook must reach HF's 2D math at
         the right positions — this is what flat hooks silently corrupt."""
