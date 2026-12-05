@@ -298,7 +298,8 @@ def induction_loss(
     d_vocab_out = getattr(model.cfg, "d_vocab_out", -1)
     if d_vocab_out > 0:
         upper = min(upper, d_vocab_out)
-    lower = 100 if upper > 100 else 0
+    # Keep at least 100 choices when possible without changing the usual lower bound.
+    lower = min(100, max(0, upper - 100))
     first_half_tokens = torch.randint(lower, upper, (batch_size, subseq_len)).to(device)
     repeated_tokens = einops.repeat(first_half_tokens, "b p -> b (2 p)")
 
