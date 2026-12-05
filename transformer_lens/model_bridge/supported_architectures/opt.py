@@ -23,6 +23,9 @@ from transformer_lens.model_bridge.generalized_components import (
     UnembeddingBridge,
 )
 
+# NormalizationBridge fires hook_scale and hook_normalized inside the flattened region too.
+_FLATTENED_HOOKS = ("hook_in", "hook_out", "hook_scale", "hook_normalized")
+
 
 class _UnflattenTokens(BaseTensorConversion):
     """Restore [batch, seq, d] on hooks inside OPT's flattened region.
@@ -90,7 +93,7 @@ class _OptBlockBridge(BlockBridge):
                 continue
             members = [component, *getattr(component, "submodules", {}).values()]
             for member in members:
-                for hook_name in ("hook_in", "hook_out"):
+                for hook_name in _FLATTENED_HOOKS:
                     hook_point = getattr(member, hook_name, None)
                     conversion = getattr(hook_point, "hook_conversion", None)
                     if isinstance(conversion, _UnflattenTokens):
@@ -105,7 +108,7 @@ class OptArchitectureAdapter(ArchitectureAdapter):
         """Attach _UnflattenTokens to the component's (and submodules') hooks."""
         members = [component, *getattr(component, "submodules", {}).values()]
         for member in members:
-            for hook_name in ("hook_in", "hook_out"):
+            for hook_name in _FLATTENED_HOOKS:
                 hook_point = getattr(member, hook_name, None)
                 if hook_point is not None and hook_point.hook_conversion is None:
                     hook_point.hook_conversion = _UnflattenTokens()

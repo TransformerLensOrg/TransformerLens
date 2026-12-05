@@ -154,9 +154,6 @@ def test_transformer_bridge_hook_shapes(model_name: str):
     _, cache = bridge.run_with_cache(tokens, device="cpu")
     keys = sorted(_to_list(cache.keys()))
 
-    # OPT reshapes to (batch*seq, d_model) internally for efficiency
-    is_opt_model = "opt" in model_name.lower()
-
     mismatches: list[tuple[str, Tuple[int, ...], Tuple[int, ...]]] = []
     checked = 0
     for name in keys:
@@ -210,17 +207,6 @@ def test_transformer_bridge_hook_shapes(model_name: str):
         tensor = cache[name]
         assert isinstance(tensor, torch.Tensor), f"Non-tensor cached for {name}"
         got = tuple(tensor.shape)
-
-        # OPT flattens batch and sequence dimensions for MLP/LayerNorm
-        if is_opt_model and got != exp:
-            is_flattened_hook = (".ln" in name and ".hook" in name and ".attn.ln" not in name) or (
-                ".mlp." in name and "hook" in name
-            )
-
-            if is_flattened_hook and len(exp) == 3 and len(got) == 2:
-                if got == (batch * pos, exp[2]):
-                    checked += 1
-                    continue
 
         if got != exp:
             mismatches.append((name, exp, got))
