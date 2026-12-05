@@ -1069,6 +1069,23 @@ def test_intervention_hooks_use_bridge_names_and_run(
         assert not torch.allclose(intervened, baseline)
 
 
+def test_steering_scale_is_per_sequence_not_pooled_over_the_batch(
+    toy_model: _ToyBridge, fitted_lens: JacobianLens
+) -> None:
+    """A prompt's steering must not depend on which other prompts share its batch."""
+    layer = 1
+    [(_, hook)] = fitted_lens.steering_hooks(toy_model, 3, layers=[layer], alpha=1.0)
+    info = SimpleNamespace(name=f"blocks.{layer}.hook_out")
+    generator = torch.Generator().manual_seed(0)
+    small = torch.randn(1, SEQ_LEN, D_MODEL, generator=generator)
+    large = 100 * torch.randn(1, SEQ_LEN, D_MODEL, generator=generator)
+
+    alone = hook(small.clone(), info)
+    batched = hook(torch.cat([small, large]).clone(), info)[:1]
+
+    torch.testing.assert_close(batched, alone)
+
+
 # Repeated tokens make the vectors rank-deficient; the basis must not gain an unrelated direction.
 @pytest.mark.parametrize("tokens", [[3, 5, 7], [3, 3, 5], [3, 5, 7, 3]])
 def test_ablation_hooks_remove_every_direction_of_non_orthogonal_tokens(
