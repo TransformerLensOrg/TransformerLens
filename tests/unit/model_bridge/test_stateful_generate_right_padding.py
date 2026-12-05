@@ -1,4 +1,4 @@
-"""Cached generate() on stateful models refuses right-padded prompts and keeps left padding exact."""
+"""Stateful models refuse right-padded prompts in generation; left padding stays exact."""
 
 import copy
 
@@ -170,6 +170,34 @@ def test_right_padded_prompt_raises(models, kwargs):
         _generate(bridge, RIGHT, **kwargs)
 
 
+def _stream(bridge, prompt, **kwargs):
+    with torch.no_grad():
+        chunks = list(
+            bridge.generate_stream(
+                prompt,
+                max_new_tokens=NEW_TOKENS,
+                max_tokens_per_yield=NEW_TOKENS,
+                do_sample=False,
+                stop_at_eos=False,
+                verbose=False,
+                return_type="tokens",
+                **kwargs,
+            )
+        )
+    return torch.cat(chunks, dim=-1)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"attention_mask": RIGHT_MASK}, {"padding_side": "right"}],
+    ids=["explicit_mask", "padding_side"],
+)
+def test_right_padded_prompt_raises_in_generate_stream(models, kwargs):
+    bridge, _ = models
+    with pytest.raises(ValueError, match="Right-padded prompts are not supported on stateful"):
+        _stream(bridge, RIGHT, **kwargs)
+
+
 CONTROLS = {
     "unpadded": (torch.tensor([LONG]), {}),
     "all_ones_mask": (
@@ -202,3 +230,11 @@ def test_unpadded_and_left_padded_match_hf(models, case):
     assert torch.equal(result.sequences, expected.sequences)
     for actual, reference_logits in zip(result.logits, expected.logits):
         torch.testing.assert_close(actual, reference_logits, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("case", list(CONTROLS))
+def test_generate_stream_matches_generate_without_right_padding(models, case):
+    bridge, _ = models
+    prompt, kwargs = CONTROLS[case]
+    expected = _generate(bridge, prompt, **kwargs).sequences
+    assert torch.equal(_stream(bridge, prompt, **kwargs), expected)

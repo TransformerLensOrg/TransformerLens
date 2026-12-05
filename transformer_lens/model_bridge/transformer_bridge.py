@@ -3669,6 +3669,20 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 "one. Left-pad the batch instead, or generate the rows separately."
             )
 
+    def _refuse_stateful_right_padding(
+        self, where: str, prompt_mask: Optional[torch.Tensor]
+    ) -> None:
+        """Reject a prompt mask with a row that ends in masked columns on a stateful model."""
+        if prompt_mask is None or not bool((prompt_mask[:, -1] == 0).any()):
+            return
+        # The recurrent state has already run over the trailing pads, so no choice
+        # of logit column recovers the row.
+        raise ValueError(
+            f"Right-padded prompts are not supported on stateful models in {where}: a "
+            "prompt row ends in masked columns. Left-pad the batch instead, or generate "
+            "the rows separately."
+        )
+
     def _ensure_generation_supported(self, api_name: str) -> None:
         """Reject autoregressive generation for forward-only architectures."""
         if not self.adapter.supports_generation:
@@ -4153,18 +4167,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             and pixel_values is None
             and not multimodal_kwargs
         )
-        if (
-            use_stateful_cache
-            and initial_attention_mask is not None
-            and bool((initial_attention_mask[:, -1] == 0).any())
-        ):
-            # The recurrent state has already run over the trailing pads, so no choice
-            # of logit column recovers the row.
-            raise ValueError(
-                "Right-padded prompts are not supported on stateful models in cached "
-                "generation: a prompt row ends in masked columns. Left-pad the batch "
-                "instead, or generate the rows separately."
-            )
+        if use_stateful_cache:
+            self._refuse_stateful_right_padding("cached generation", initial_attention_mask)
 
         # stop_strings / stopping_criteria are applied inside the hooked _generate_tokens
         # loop, so they are supported only on the standard decoder-only text path. Reject
@@ -4606,8 +4610,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 column per generated token on decoder-only models; forwarded to the
                 encoder as-is on encoder-decoder models. On decoder-only text models the
                 first token is sampled from each row's last attended prompt token. MPT
-                raises on right padding or a masked gap inside a prompt row. See
-                generate() for the full contract.
+                raises on right padding or a masked gap inside a prompt row, and stateful
+                models (Mamba and similar) raise on right padding. See generate() for the
+                full contract.
             forced_bos_token_id: Optional token id seeded as the first decoder token
                 after ``decoder_start`` on encoder-decoder models, overriding any
                 generation_config default. Raises ValueError on decoder-only models.
@@ -4712,6 +4717,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                     )
                 initial_attention_mask = attention_mask.to(self.cfg.device)
                 self._refuse_alibi_prompt_mask_gaps("generate_stream", initial_attention_mask)
+                # Each step recomputes the whole sequence, so the state runs over the pads.
+                if getattr(self.cfg, "is_stateful", False):
+                    self._refuse_stateful_right_padding("generate_stream()", initial_attention_mask)
 
         batch_size = input_tokens.shape[0]
 
