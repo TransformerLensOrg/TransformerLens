@@ -295,6 +295,21 @@ class TestMambaStatefulGeneration:
             f"prompt_len={prompt_len}: bridge={bridge_out.tolist()} vs " f"HF={hf_out.tolist()}"
         )
 
+    def test_left_padded_batch_matches_hf(self, mamba_bridge):
+        """A left-padded batch must decode as HF's generate() does with the same mask."""
+        tokens = torch.tensor([[1, 2, 3, 4, 5], [0, 0, 0, 6, 7]])
+        mask = torch.tensor([[1, 1, 1, 1, 1], [0, 0, 0, 1, 1]])
+        with torch.no_grad():
+            bridge_out = mamba_bridge.generate(
+                tokens, attention_mask=mask, max_new_tokens=6, do_sample=False
+            )
+            hf_out = mamba_bridge.original_model.generate(
+                tokens, attention_mask=mask, max_new_tokens=6, do_sample=False, pad_token_id=0
+            )
+        assert torch.equal(
+            bridge_out, hf_out
+        ), f"Mismatch: bridge={bridge_out.tolist()} vs HF={hf_out.tolist()}"
+
     def test_hook_modification_affects_generation(self, mamba_bridge):
         """Mutating activations mid-generation must change the generated tokens.
 

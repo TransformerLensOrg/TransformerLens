@@ -27,6 +27,9 @@ class MambaArchitectureAdapter(ArchitectureAdapter):
     # hook/cache self-checks and HF equivalence; P4 is generation.
     applicable_phases: list[int] = [1, 2, 3, 4]
 
+    # HF's prepare_inputs_for_generation drops it after the prompt.
+    stateful_decode_takes_attention_mask: bool = False
+
     def __init__(self, cfg: Any) -> None:
         super().__init__(cfg)
 

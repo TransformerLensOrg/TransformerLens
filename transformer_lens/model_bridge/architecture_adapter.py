@@ -93,6 +93,9 @@ class ArchitectureAdapter:
     # would silently corrupt results rather than be masked out.
     supports_batched_generation: bool = True
 
+    # Whether stateful decode steps get the attention mask (HF's Mamba and Mamba-2 drop it).
+    stateful_decode_takes_attention_mask: bool = True
+
     # Name of a native non-autoregressive sampler on the wrapped model, exposed
     # via bridge.diffusion_generate() (e.g. Dream's "diffusion_generate",
     # LLaDA2's/Gidd's "generate"). None means the architecture has none.
