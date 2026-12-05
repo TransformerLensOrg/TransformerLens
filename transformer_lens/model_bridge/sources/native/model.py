@@ -287,7 +287,9 @@ class NativeAttention(nn.Module):
 
         # attn_scale=1.0 reads like "standard scaling" but is "divide by 1" —
         # i.e. unscaled scores, which saturate softmax for d_head>1.
-        if cfg.use_attn_scale and cfg.attn_scale > 0:
+        if not cfg.use_attn_scale:
+            scale = 1.0
+        elif cfg.attn_scale > 0:
             if self.d_head > 1 and math.isclose(cfg.attn_scale, 1.0, abs_tol=1e-9):
                 raise ValueError(
                     f"attn_scale=1.0 with d_head={self.d_head} (>1) is unscaled "

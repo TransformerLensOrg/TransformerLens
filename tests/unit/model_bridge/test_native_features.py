@@ -169,6 +169,37 @@ def test_attn_scale_custom_nondefault_is_allowed():
     assert bridge.original_model.layers[0].attn.scale == 2.5
 
 
+def _expected_pattern(cache, scale: float) -> torch.Tensor:
+    q = cache["blocks.0.attn.hook_q"]
+    k = cache["blocks.0.attn.hook_k"]
+    scores = torch.einsum("bqhd,bkhd->bhqk", q, k) / scale
+    seq = scores.shape[-1]
+    future = torch.triu(torch.ones(seq, seq, dtype=torch.bool), diagonal=1)
+    return scores.masked_fill(future, float("-inf")).softmax(dim=-1)
+
+
+def test_use_attn_scale_false_leaves_scores_unscaled():
+    cfg = _cfg(d_head=16, initializer_range=0.5)
+    cfg.use_attn_scale = False
+    bridge = TransformerBridge.boot_native(cfg)
+    assert bridge.original_model.layers[0].attn.scale == 1.0
+    inputs = torch.randint(0, cfg.d_vocab, (2, cfg.n_ctx))
+    _, cache = bridge.run_with_cache(inputs)
+    pattern = cache["blocks.0.attn.hook_pattern"]
+    torch.testing.assert_close(pattern, _expected_pattern(cache, 1.0), atol=1e-5, rtol=1e-4)
+    assert not torch.allclose(pattern, _expected_pattern(cache, 4.0), atol=1e-3)
+
+
+def test_use_attn_scale_true_keeps_sqrt_d_head_default():
+    cfg = _cfg(d_head=16, initializer_range=0.5)
+    bridge = TransformerBridge.boot_native(cfg)
+    assert bridge.original_model.layers[0].attn.scale == 4.0
+    inputs = torch.randint(0, cfg.d_vocab, (2, cfg.n_ctx))
+    _, cache = bridge.run_with_cache(inputs)
+    pattern = cache["blocks.0.attn.hook_pattern"]
+    torch.testing.assert_close(pattern, _expected_pattern(cache, 4.0), atol=1e-5, rtol=1e-4)
+
+
 def test_output_logits_soft_cap_bounds_logits():
     """Logits must be bounded by ±cap when output_logits_soft_cap > 0."""
     cap = 5.0
