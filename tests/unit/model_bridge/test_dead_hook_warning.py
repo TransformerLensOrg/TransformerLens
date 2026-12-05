@@ -1,8 +1,7 @@
 """run_with_hooks and hooks() warn once per run about forward hooks that never fired.
 
-A hook can attach to a hook point the forward pass never reaches; the caller then reads
-or edits nothing and nothing says so. Each test that checks a silence pairs it with a dead
-hook that must be named, so none can pass by the warning simply not existing.
+A dead hook sits on a hook point the forward pass never reaches. Each test that checks
+a silence pairs it with a dead hook that must be named, so none passes vacuously.
 """
 
 import copy

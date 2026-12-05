@@ -2189,7 +2189,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         ``(residual, tokens, shortformer_pos_embed, attention_mask)``; feed the
         residual to ``forward(..., start_at_layer=0)`` to resume the pass.
         ``attention_mask`` is the caller's mask, else the tokenizer's for a padded
-        string batch on either padding side, else ``None``.
+        string batch on either padding side, else one read off the pad token for a
+        token tensor when the tokenizer pads left, else ``None``.
 
         ``shortformer_pos_embed`` is always ``None``: no model returns a separate
         positional stream. Shortformer blocks re-derive positions themselves, so a
@@ -2441,7 +2442,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             effective_stop_at_layer = self._resolve_stop_at_layer(stop_at_layer, len(self.blocks))
         if start_at_layer is not None:
             input = self._setup_start_at_layer(input, start_at_layer)
-        # A float input other than a waveform or image goes to HF as inputs_embeds, so the
+        # A float input other than audio or an image goes to HF as inputs_embeds, so the
         # token embedding is skipped just as on a resumed run.
         skip_embedding = start_at_layer is not None or (
             isinstance(input, torch.Tensor)
@@ -3002,9 +3003,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
     def _detect_audio_language(
         self, features: torch.Tensor, start: int, language_ids: list[int]
     ) -> torch.Tensor:
-        """The most likely language token per clip after <|startoftranscript|>, as HF's
-        Whisper ``detect_language`` picks it. One forward pass through the bridge, so
-        the encoder and decoder hooks fire on it too."""
+        """The most likely language token per clip, as HF's Whisper ``detect_language`` picks
+        it; one forward through the bridge, so encoder and decoder hooks fire on it."""
         start_ids = torch.full((features.shape[0], 1), start, device=features.device)
         with torch.no_grad():
             logits = self(features, decoder_input=start_ids)[:, -1]
@@ -3187,9 +3187,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         return processors
 
     def _whisper_timestamp_processor(self, prompt_length: int) -> Any:
-        """transformers' Whisper timestamp rules, as HF's Whisper generate applies them
-        with return_timestamps: timestamps come in pairs, never decrease, and the first
-        is at most max_initial_timestamp_index."""
+        """HF's Whisper timestamp rules for return_timestamps: timestamps come in pairs,
+        never decrease, and the first is at most max_initial_timestamp_index."""
         generation_config = getattr(self.original_model, "generation_config", None)
         if (
             generation_config is None
@@ -5214,12 +5213,10 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             if target_dtype is not None:
                 move_to_and_update_config(self, target_dtype, print_details)
 
-            # Move the original model with all original args/kwargs (with print_details removed).
-            # When we've nulled target_device for multi-GPU safety, strip device args so the
-            # underlying module isn't moved either.
+            # A device move dropped for a multi-device model must not reach the
+            # wrapped module either.
             if target_device is None and (len(args) > 0 or "device" in kwargs):
                 kwargs.pop("device", None)
-                # Filter positional args: drop devices/strings, keep dtypes.
                 args = tuple(a for a in args if not isinstance(a, (torch.device, str)))
             self.original_model = self.original_model.to(*args, **kwargs)
         finally:

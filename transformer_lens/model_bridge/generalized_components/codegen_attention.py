@@ -297,7 +297,6 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
             q_output, k_output, v_output, **kwargs
         )
 
-        # ---- 5. Output hooks (hook_z via o.hook_in; hook_result per head under use_attn_result) ----
         output = (attn_output, attn_weights)
         output = self._process_output(output)
         return output

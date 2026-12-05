@@ -1,4 +1,4 @@
-"""The shared phase helper must match the inline logic it replaced at each call site."""
+"""The shared phase helper matches the phase logic each verify_models call site needs."""
 
 import pytest
 

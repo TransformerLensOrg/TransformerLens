@@ -47,7 +47,7 @@ def test_output_attentions_and_hidden_states_match_unbridged(model_type):
         expected = reference(TOKENS, output_attentions=True, output_hidden_states=True)
         actual = bridge.original_model(TOKENS, output_attentions=True, output_hidden_states=True)
 
-    # HF output-capture hooks installed after bridging record each layer more than once
+    # Output-capture hooks installed after bridging would record each layer more than once.
     assert len(expected.attentions) == N_LAYERS
     assert len(actual.attentions) == len(expected.attentions)
     assert len(actual.hidden_states) == len(expected.hidden_states)

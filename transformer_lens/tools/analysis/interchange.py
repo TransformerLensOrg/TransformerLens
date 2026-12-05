@@ -712,8 +712,8 @@ def fit_das(
         The learned subspace with its training losses.
 
     Raises:
-        ValueError: If any part of the model is in training mode, or the inputs and targets differ
-            in length.
+        ValueError: If any part of the model is in training mode, the inputs and targets differ
+            in length, or aligned base and source positions differ in width.
     """
     require_eval_mode(model, operation="fit_das")
     if not (len(base_inputs) == len(source_inputs) == len(targets)):

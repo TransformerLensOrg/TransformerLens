@@ -211,8 +211,8 @@ class TestBridgeWithoutWeights:
         assert inv_freqs and all(b.dtype == torch.float32 for b in inv_freqs)
 
     def test_buffers_built_at_init_follow_the_requested_dtype(self):
-        # XGLM computes its sinusoidal position table at init; casting only the
-        # parameters afterwards left it float32 and the first forward pass failed
+        # XGLM computes its sinusoidal position table at init, so casting only the
+        # parameters afterwards would leave it float32
         bridge = self.boot(
             "facebook/xglm-564M",
             hf_config_overrides={"num_layers": 1, "d_model": 16, "ffn_dim": 32},

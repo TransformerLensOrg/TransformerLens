@@ -393,7 +393,6 @@ class BlockBridge(GeneralizedComponent):
             return kwargs
 
         try:
-            # Parameters of the original component's forward, and whether it takes **kwargs
             param_names, accepts_var_keyword = self._original_forward_params()
             param_list = list(param_names)
             valid_params = set(param_list)

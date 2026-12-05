@@ -150,7 +150,7 @@ def boot(
         load_weights: If False, build the model with ``from_config`` instead of loading the
             checkpoint: real parameters with the architecture's random initialisation, moved to
             ``device``, built in ``dtype`` and in evaluation mode, as with loaded weights.
-            ``device_map`` is not applied; the parameters stay on the CPU.
+            ``device_map`` is not applied; the parameters stay on torch's default device.
         model_class: Optional HuggingFace model class to use instead of the default auto-detected
             class. When the class name matches a key in SUPPORTED_ARCHITECTURES, the corresponding
             adapter is selected automatically (e.g., BertForNextSentencePrediction).
@@ -305,8 +305,7 @@ def boot(
         hf_config.__dict__.update(hf_config_overrides)
     architecture = determine_architecture_from_hf_config(hf_config)
     # None means "as loaded": float32 for a fresh load, while a pre-loaded model keeps its
-    # own dtype, which cfg.dtype reads back after construction. A float32 default here
-    # made cfg.dtype misreport a bf16 hf_model.
+    # own dtype, which cfg.dtype reads back after construction.
     requested_dtype = dtype
     if dtype is None:
         dtype = torch.float32
@@ -398,17 +397,16 @@ def boot(
             )
     no_weights_device: str | torch.device | None = None
     if hf_model is not None:
-        # Pre-loaded weights stay put unless device= asks otherwise (quantized models with
-        # custom device_map are why this branch takes the model as-is), but attn-impl
-        # selection is runtime dispatch — safe to switch in place. Without it, transformers'
-        # default sdpa returns attn_weights=None and hook_pattern / hook_attn_scores silently
-        # never fire. An explicit adapter/user choice wins, matching the load path above.
+        # The attention implementation is chosen at runtime, so switching it in place is safe
+        # on a pre-loaded model. Without it, transformers' default sdpa returns
+        # attn_weights=None and hook_pattern / hook_attn_scores silently never fire. An
+        # explicit adapter or user choice wins, matching the load path above.
         if getattr(adapter.cfg, "attn_implementation", None) is None:
             force_eager_attention(hf_model)
         # Only an explicit dtype casts; the default means "as loaded". The helpers skip
-        # quantized models, whose dtype is the quantizer's to choose. Cast before moving,
-        # so a narrower dtype is what reaches the device, and buffers too, or a float64
-        # buffer cannot reach MPS.
+        # quantized models, whose dtype is the quantizer's to choose. Parameters and
+        # buffers are cast before the move, so the device receives the narrower dtype and a
+        # float64 buffer, which MPS cannot hold, is never sent there.
         if requested_dtype is not None:
             maybe_cast_floating_params(hf_model, requested_dtype)
             maybe_cast_floating_buffers(hf_model, requested_dtype)

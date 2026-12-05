@@ -234,8 +234,7 @@ class TestDownloadFileFromHf:
     ) -> None:
         """The json file handle must be closed, not left for the garbage collector.
 
-        The test keeps its own reference to every file object opened for the
-        downloaded path, so a handle that was never closed stays observably open.
+        The test keeps every file object opened for the path, so an unclosed handle stays visible.
         """
         import builtins
 

@@ -1,8 +1,7 @@
 """`pos_slice` leaves MoE activations flattened to `[batch * pos, ...]` whole.
 
-HF sparse blocks flatten tokens before routing, so the router, shared-expert and
-expert hooks carry no position axis; slicing their dim 1 would cut experts or
-features instead. Each case compares the sliced cache against the unsliced one.
+HF sparse blocks flatten tokens before routing, so router, shared-expert and expert hooks
+have no position axis to slice. Each case compares the sliced cache against the unsliced one.
 """
 
 from __future__ import annotations

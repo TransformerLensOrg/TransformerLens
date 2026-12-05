@@ -1,8 +1,7 @@
 """A bridge offers only hook points some forward path can fire.
 
-A registered HookPoint that no path reaches takes a user's hook and silently does
-nothing with it. Each removed name below is checked absent where it could not fire
-and, where the same name can fire, present and firing there.
+A registered HookPoint no path reaches silently ignores a user's hook. Each removed name is
+checked absent where it cannot fire and present and firing where the same name can.
 """
 
 import copy

@@ -375,7 +375,7 @@ class TestBD3LMForwardDefaults:
     def test_missing_timesteps_default_to_zero_when_ignored(
         self, adapter: BD3LMArchitectureAdapter
     ) -> None:
-        # The backbone calls zeros_like(sigma) before using it, so None raised TypeError.
+        # The backbone calls zeros_like(sigma) before using it, so a None sigma raises TypeError.
         model = self._prepared(adapter)
         model.forward(torch.ones(3, 5, dtype=torch.long))
         timesteps = model.calls[-1]["timesteps"]

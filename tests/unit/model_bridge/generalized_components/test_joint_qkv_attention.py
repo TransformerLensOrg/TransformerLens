@@ -569,9 +569,8 @@ class TestJointQKVAttention:
     def test_forward_leaves_no_activations_on_the_bridge(self):
         """A forward pass must not leave the attention pattern on the module.
 
-        A stored pattern keeps the whole forward graph alive after the caller drops the
-        output, and deepcopy refuses non-leaf tensors, so a model could no longer be
-        cloned for paired ablations once a grad-enabled forward had run.
+        A stored pattern keeps the forward graph alive, and deepcopy refuses non-leaf
+        tensors, so the model could not be cloned for paired ablations.
         """
         from transformers import GPT2Config, GPT2LMHeadModel
 

@@ -471,9 +471,8 @@ def scrape_all_models(
             logger.info("Will scan ALL new models (this may take a while)")
 
     try:
-        # Use expand=['config', 'safetensors', 'pipeline_tag', 'tags', 'cardData', 'likes',
-        # 'createdAt'] to get architecture, parameter count, prompt-profile signals, and
-        # authorship signals inline with the listing, avoiding per-model API calls.
+        # ``expand`` returns architecture, parameter count, prompt-profile and authorship
+        # signals inline with the listing, avoiding per-model API calls.
         # With ~1000 models per page, a full
         # scan of 200K+ models needs only ~200 paginated requests (well within the
         # 1000 req / 5 min limit).
@@ -728,7 +727,6 @@ def scrape_all_models(
     logger.info(f"Wrote {len(supported_models)} supported models to supported_models.json")
 
     # Build architecture gaps report (matches ArchitectureGapsReport schema)
-    # Include download, param count and publisher data, then compute relevancy scores
     gaps: list[dict] = [
         {
             "architecture_id": arch,
@@ -860,10 +858,8 @@ def _write_gap_reports(
     # Compute relevancy scores and sort by score descending
     compute_scores_for_gaps(gaps)
 
-    # Guard the load-bearing invariant: each architecture appears at most once in
-    # the gaps list. The merge produces unique-by-arch entries by construction,
-    # but the report header reads from this list — so an explicit dedup keeps the
-    # header consistent if the merge ever drifts.
+    # The merge should already give one entry per architecture; dedup anyway, since the
+    # report header counts from this list.
     seen_archs: set[str] = set()
     deduped: list[dict] = []
     for g in gaps:
@@ -883,9 +879,8 @@ def _write_gap_reports(
         "generated_at": generated_at,
         "scan_info": scan_info,
         "total_unsupported_architectures": len(gaps),
-        # Sum from the merged+deduped list so the header stays consistent with
-        # its own gaps[*].total_models — the prior `sum(unsupported_arch_counts...)`
-        # only reflected this run, while the list also carried prior-scrape data.
+        # Summed from the list, which also carries prior-scrape data, so the header
+        # matches its own gaps[*].total_models rather than this run's counts alone.
         "total_unsupported_models": sum(g["total_models"] for g in gaps),
         "gaps": gaps,
     }

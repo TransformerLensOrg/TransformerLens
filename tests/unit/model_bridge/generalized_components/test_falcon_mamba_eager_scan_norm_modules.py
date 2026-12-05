@@ -1,10 +1,8 @@
 """The eager scan applies FalconMamba's dt/B/C RMS once when the mixer holds it as modules.
 
-From transformers 5.15 the FalconMamba mixer keeps ``rms_eps`` and also carries
-``dt_layernorm`` / ``b_layernorm`` / ``c_layernorm`` modules that apply the same
-parameter-free RMS. The stand-in adds those modules to the installed mixer, whose
-fused path applies the RMS once through ``rms_eps``, so the scan's module branch
-runs on any installed transformers.
+From transformers 5.15 the mixer also carries ``dt_layernorm`` / ``b_layernorm`` /
+``c_layernorm`` modules; the stand-in adds them to the installed mixer so the scan's
+module branch runs on any transformers version.
 """
 
 from __future__ import annotations

@@ -228,7 +228,7 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
             input_ids = args[0] if args else kwargs.get("input_ids")
             if isinstance(input_ids, torch.Tensor):
                 # With time conditioning off the backbone zeroes sigma, but it still
-                # dereferences it first, so a call without timesteps raised instead of running.
+                # dereferences it first, so a call without timesteps would raise.
                 if not time_conditioned and len(args) < 2 and kwargs.get("timesteps") is None:
                     kwargs["timesteps"] = torch.zeros(input_ids.shape[0], device=input_ids.device)
                 # The paired [x_t; x_0] training forward takes exactly 2 * model_length

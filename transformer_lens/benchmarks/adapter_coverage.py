@@ -206,7 +206,7 @@ def _outcome(
     blocking: Sequence[Dict[str, str]] = (),
     gaps: Sequence[Dict[str, str]] = (),
 ) -> BenchmarkResult:
-    """Fail on a blocking finding and note gaps otherwise: misleading blocks, missing does not."""
+    """Fail on a blocking finding, only note a gap: misleading fails, incomplete passes."""
     merged = dict(details or {})
     merged["blocking"] = list(blocking)
     merged["gaps"] = list(gaps)
@@ -633,7 +633,7 @@ def _collapse_indices(path: str) -> str:
 
 
 # --------------------------------------------------------------------------------------
-# A. Structural coverage
+# Structural coverage
 # --------------------------------------------------------------------------------------
 
 _OWNERSHIP_RANK = {"unmapped": 0, "generic": 1, "specific": 2}
@@ -719,7 +719,7 @@ def benchmark_structural_coverage(bridge: TransformerBridge) -> BenchmarkResult:
 
 
 # --------------------------------------------------------------------------------------
-# B. Expected hooks exist and fire
+# Expected hooks exist and fire
 # --------------------------------------------------------------------------------------
 
 
@@ -796,7 +796,7 @@ def _fired_hook_ids(bridge: TransformerBridge, prompt: _Prompt) -> set:
     return fired
 
 
-# Config flags that switch on hooks which are silent by default, and their setters.
+# Config flags that switch on hooks which are silent by default, and the hooks each one gates.
 _HOOK_FLAGS: Dict[str, Tuple[str, ...]] = {
     "use_attn_in": ("hook_attn_in",),
     "use_split_qkv_input": ("hook_q_input", "hook_k_input", "hook_v_input"),
@@ -918,8 +918,8 @@ def benchmark_expected_hooks(
                 ),
                 benchmark_gated_hooks_fire(bridge, reused_input, forward_kwargs=forward_kwargs),
             ]
-            # The ablation benchmark targets block 0's attention value hook, which no block
-            # class promises: a state-space block has none, and that is not a gap.
+            # The ablation benchmark needs a per-head attention hook, which no block class
+            # promises: a state-space block has none, and that is not a gap.
             if "blocks.0.attn.hook_v" in bridge.hook_dict:
                 results.append(
                     benchmark_hook_functionality(
@@ -979,7 +979,7 @@ def benchmark_expected_hooks(
 
 
 # --------------------------------------------------------------------------------------
-# D. Hook consistency
+# Hook consistency
 # --------------------------------------------------------------------------------------
 
 
@@ -1138,7 +1138,7 @@ def _check_logit_readout(
     unembed = getattr(bridge, "unembed", None)
     if key not in cache or unembed is None:
         return {"status": "skip", "reason": "no final residual hook or no unembedding"}
-    # Heads the library's own logit lens refuses to read through, for the same reason.
+    # Readout heads that ln_final and unembed alone would skip; the logit lens refuses them too.
     mounted = [name for name in _READOUT_TRANSFORM_COMPONENTS if hasattr(bridge, name)]
     if mounted:
         return {"status": "skip", "reason": f"the readout passes through {mounted}"}
@@ -1517,7 +1517,7 @@ def benchmark_residual_floor(
 
 
 # --------------------------------------------------------------------------------------
-# Variant models for C and E
+# Variant models for layer-type and scaling-factor coverage
 # --------------------------------------------------------------------------------------
 
 BootVariant = Callable[[nn.Module], TransformerBridge]
@@ -1629,7 +1629,7 @@ def _run_variant(
 
 
 # --------------------------------------------------------------------------------------
-# C. Layer-type coverage
+# Layer-type coverage
 # --------------------------------------------------------------------------------------
 
 
@@ -1983,7 +1983,7 @@ def _fit_vocabulary(tokens: torch.Tensor, model: nn.Module) -> torch.Tensor:
 
 
 # --------------------------------------------------------------------------------------
-# E. Scaling-factor coverage
+# Scaling-factor coverage
 # --------------------------------------------------------------------------------------
 
 
@@ -2091,7 +2091,7 @@ def benchmark_scaling_factor_coverage(
 
 
 # --------------------------------------------------------------------------------------
-# F. Reference comparison
+# Reference comparison
 # --------------------------------------------------------------------------------------
 
 

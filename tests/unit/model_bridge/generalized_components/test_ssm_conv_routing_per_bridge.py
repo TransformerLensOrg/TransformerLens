@@ -1,8 +1,7 @@
 """Each mixer bridge routes a transformers >= 5.15 kernel-style conv call through its conv bridge.
 
-The stand-ins call a module-level ``causal_conv1d_fn`` with their conv's weight, as
-the transformers >= 5.15 mixers do, so each bridge's own routing call site runs on
-any installed transformers.
+The stand-ins call a module-level ``causal_conv1d_fn`` with their conv's weight, as the
+transformers >= 5.15 mixers do, so the routing runs on any installed transformers.
 """
 
 from __future__ import annotations

@@ -775,8 +775,8 @@ def run_benchmark_suite(
     bridge_dtype = dtype
     attn_implementation = None
     try:
-        # Load a lightweight version without weights to get config. Only the adapter config
-        # is read, so it stays on the CPU in the default dtype: no cast, no accelerator move.
+        # Only the adapter config is read, so it stays on the CPU in the default dtype:
+        # no cast, no accelerator move.
         bridge_config_only = TransformerBridge.boot_transformers(
             model_name, device="cpu", load_weights=False, trust_remote_code=trust_remote_code
         )

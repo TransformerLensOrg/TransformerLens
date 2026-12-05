@@ -281,7 +281,7 @@ def compute_token_gradients(
 
     # Determine target: the token at target_idx, predicted from the position before it
     if target_idx is None:
-        target_idx = seq_len - 1  # Last token
+        target_idx = seq_len - 1
     elif target_idx < 0:
         target_idx += seq_len
     if not 1 <= target_idx < seq_len:
@@ -301,7 +301,6 @@ def compute_token_gradients(
         # hook_embed can alias post-normalization embeddings (e.g. Bloom).
         logits = model.run_with_hooks(token_ids, fwd_hooks=[("embed.hook_out", capture_embeddings)])
 
-        # Get target logit and compute gradient
         target_logit = logits[0, target_idx - 1, token_ids[0, target_idx]]
         # autograd.grad, unlike backward(), leaves no .grad buffers on the model's parameters.
         embed_grad = (

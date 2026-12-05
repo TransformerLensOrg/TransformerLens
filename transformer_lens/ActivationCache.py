@@ -500,7 +500,7 @@ class ActivationCache:
         )
         if block_type in ("mlp", "moe"):
             return f"{layer}_mlp_out"
-        # HF names recurrent layers (Mamba, RG-LRU) "linear_attention".
+        # "linear_attention" marks a recurrent mixer (Mamba, Gated DeltaNet), not attention.
         if (
             isinstance(block_type, str)
             and block_type.endswith("attention")
@@ -514,11 +514,9 @@ class ActivationCache:
     ) -> Tuple[List[torch.Tensor], List[str]]:
         """Residual contributions of a non-attention block's mixer, e.g. ``0_linear_attn_out``.
 
-        Scaled by the block's ``residual_contribution_scale`` (Granite's ``residual_multiplier``
-        is applied after ``hook_out``), matching the head and neuron paths, or by the mixer's
-        own entry in ``mixer_contribution_scales`` (Falcon-H1's ``ssm_out_multiplier``).
-        ``subtract_bias`` drops the mixer's output bias first, for decompositions that carry it
-        in their own ``bias`` row.
+        Scaled as the residual add scales it, after ``hook_out``: the mixer's entry in
+        ``mixer_contribution_scales``, else the block's ``residual_contribution_scale``.
+        ``subtract_bias`` drops the output bias for decompositions that carry it in a ``bias`` row.
         """
         components: List[torch.Tensor] = []
         names = self._mixer_out_names(layer)
@@ -645,8 +643,8 @@ class ActivationCache:
     ) -> List[Tuple[List[str], Callable[[], List[torch.Tensor]]]]:
         """:meth:`decompose_resid`'s rows as ``(labels, read)`` groups.
 
-        The labels depend only on the block layout, so they exist before any activation
-        does; ``read`` fetches the group's tensors from the cache.
+        Block-row labels depend only on the block layout; the embedding rows' labels depend on
+        the cached activations. ``read`` fetches the group's tensors from the cache.
         """
         incl_attn = mode != "mlp"
         incl_mlp = mode != "attn" and not self.model.cfg.attn_only
@@ -713,8 +711,9 @@ class ActivationCache:
         mode: Literal["all", "mlp", "attn"] = "all",
         incl_embeds: bool = True,
     ) -> List[str]:
-        """The labels :meth:`decompose_resid` returns for these arguments, read from the
-        block layout alone, so a tool can check a decomposition before running the model."""
+        """The labels :meth:`decompose_resid` returns for these arguments. Block rows come from
+        the block layout alone, so a tool can check them before running the model; the embedding
+        rows (``embed``, ``image_embed``, …) need the cached activations."""
         plan = self._resid_component_plan(
             self._decomposition_layer(layer),
             mode=mode,
@@ -1674,7 +1673,8 @@ class ActivationCache:
             scale, weight, centers, _ = post
             # center(a_n W_out_n) / s * w = (a_n / s) * center(W_out_n) * w
             W_out = self._apply_post_norm_map(W_out, torch.ones(()), weight, centers)
-            # Divide before slicing: an int neuron_slice drops the axis scale's trailing 1 broadcasts over.
+            # Divide before slicing: an int neuron_slice would drop the neuron axis that
+            # scale's trailing size-1 axis broadcasts over.
             neuron_acts = (neuron_acts / scale).to(neuron_acts.dtype)
         if neuron_slice is not None:
             neuron_acts = neuron_slice.apply(neuron_acts, dim=-1)

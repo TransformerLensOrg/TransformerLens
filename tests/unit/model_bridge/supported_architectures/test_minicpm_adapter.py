@@ -1,11 +1,7 @@
 """Unit tests for MiniCPMArchitectureAdapter.
 
-Tests cover:
-- Config flags and the BOS policy
-- Component mapping structure (bridge types and HF module names)
-- The three muP scalings (embedding, residual contribution, logits)
-- The attention bridge's MiniCPM decoder-layer contract
-- prepare_loading's remote-code patches, against a planted fake modeling module
+Covers config flags, BOS policy, component mapping, the three muP scalings, the attention
+bridge's decoder-layer contract and prepare_loading's patches on a planted fake module.
 """
 
 import math

@@ -1,17 +1,11 @@
-"""Tiny MiniCPM integration tests — CI coverage without the checkpoint weights.
+"""Tiny MiniCPM integration tests: CI coverage without the checkpoint weights.
 
-MiniCPM has no transformers-native class, so this fetches only the pinned repos'
-config and modeling code (no weights) and builds shrunk models with random CPU
-weights. That puts the remote-code path — the transformers-v5 patches in
-``prepare_loading`` and the rotary repair in ``prepare_model`` — under CI, which
-the slow real-checkpoint suite (test_minicpm_adapter.py) cannot. Both code
-generations run: MiniCPM4 (LongRoPE, raises on a missing Cache) and MiniCPM 1/2
-(plain RoPE, legacy-cache calls). MiniCPM 1/2 keeps the hub config's
-``rope_scaling``, which v5 normalizes from null to a default-type dict.
-
-The muP scales are non-trivial and pairwise distinct, so dropping or swapping any
-of them breaks parity. The reference is a deep copy taken before the bridge wraps
-the model, never ``bridge.original_model``.
+MiniCPM has no transformers-native class, so this fetches only the pinned repos' config and
+modeling code and builds shrunk random CPU models, putting the remote-code patches in
+``prepare_loading`` and ``prepare_model`` under CI. Both MiniCPM4 (LongRoPE) and MiniCPM 1/2
+(plain RoPE, legacy-cache calls; its null ``rope_scaling`` is normalized to a dict by v5) run.
+The muP scales are pairwise distinct so a dropped or swapped one breaks parity; the reference is
+a deep copy taken before bridging, never ``bridge.original_model``.
 """
 
 import copy

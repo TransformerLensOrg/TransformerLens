@@ -1,8 +1,7 @@
 """SwitchTransformers router hooks on both of transformers' router return orders.
 
-Up to 5.17 the top-1 router returns ``(probs, dispatch_mask, probs)`` and never the
-raw logits; from 5.18 it returns ``(dispatch_mask, probs, logits)``. Stand-in routers
-reproduce each order so both are exercised on any installed transformers.
+The top-1 router returns ``(probs, dispatch_mask, probs)`` up to 5.17 and
+``(dispatch_mask, probs, logits)`` from 5.18; stand-ins reproduce each order.
 """
 
 import copy

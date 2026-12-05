@@ -1,10 +1,8 @@
 """Cached generation through bridges that rebuild attention, on every transformers version.
 
-transformers 5.24 passes the KV cache to attention modules (and T5 blocks) as `cache`
-instead of `past_key_values`, and to recurrent mixers and SSM models as `cache` instead of
-`cache_params`. Bridges that read only the old names left the cache empty or bypassed it,
-so `generate()` (`use_past_kv_cache=True` is the default) gave different tokens from
-Hugging Face's own generation. Tiny programmatic configs, no download.
+transformers 5.24 passes the KV cache as `cache` rather than `past_key_values` (attention, T5
+blocks) or `cache_params` (recurrent mixers, SSM models); `generate()` must match Hugging Face's
+own generation under both names. Tiny programmatic configs, no download.
 """
 
 import copy

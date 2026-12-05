@@ -1,8 +1,7 @@
 """Hooks that fire only below start_at_layer, and embedding hooks on an inputs_embeds run.
 
-A resumed run still computes blocks below ``start_at_layer`` (and GPT-2's position
-embedding) from a placeholder input; block ``start_at_layer`` then swaps in the caller's
-residual, so hooks below it fire on activations that never reach the output.
+A resumed run computes blocks below ``start_at_layer`` (and GPT-2's position embedding) from a
+placeholder input, so hooks there fire on activations that never reach the output.
 """
 
 import copy

@@ -1,8 +1,7 @@
 """hook_functionality must ablate a hook the bridge actually has.
 
-The check hardcoded ``blocks.0.attn.hook_v``, so it errored on LFM2 (layer 0 is
-a conv layer), HRM (stacks are H_blocks/L_blocks) and JetMoE (fused KV, per-head
-output only on hook_z), and on DeepSeek V4, which has no per-head attention hook.
+The target is chosen per bridge: LFM2's layer 0 is a conv layer, HRM's stacks are
+H_blocks/L_blocks, JetMoE has per-head output only on hook_z, DeepSeek V4 has no per-head hook.
 """
 
 import pytest
@@ -49,7 +48,7 @@ def test_hybrid_ablation_runs_on_first_attention_layer() -> None:
 
 
 def test_ablation_is_measured_on_logits_without_a_causal_loss(monkeypatch) -> None:
-    """LLaDA-style adapters refuse return_type="loss"; the check raised instead of measuring."""
+    """LLaDA-style adapters refuse return_type="loss", so ablation is measured on logits."""
     from transformer_lens.benchmarks.hook_registration import (
         benchmark_hook_functionality,
     )

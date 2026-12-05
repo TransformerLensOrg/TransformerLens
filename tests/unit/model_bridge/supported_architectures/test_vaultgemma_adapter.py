@@ -1,8 +1,7 @@
 """Unit tests for VaultGemmaArchitectureAdapter.
 
-VaultGemma is Gemma 2 without the two post-norms, so these tests check the
-parts the subclass changes: the block norm layout, the hook aliases that used
-to point at the post-norms, and compat mode being gated off.
+VaultGemma is Gemma 2 without the two post-norms: these tests check the block norm layout,
+the hook aliases (derived from the post-norms when a block has them), and compat mode gated off.
 """
 
 import pytest

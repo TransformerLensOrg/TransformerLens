@@ -107,7 +107,7 @@ def test_explicit_prepend_bos_wins(name, prepend_bos, request):
 
 
 def test_default_bos_model_matches_explicit_true(gpt2):
-    """For a model that prepends by default, the None default is the old True behaviour."""
+    """For a model that prepends by default, a None prepend_bos behaves as True."""
     tokens_default, ids_default = get_tokens_from_model(gpt2, TEXT)
     tokens_true, ids_true = get_tokens_from_model(gpt2, TEXT, prepend_bos=True)
     assert tokens_default == tokens_true == ["BOS", "a", "b", "c", "a"]

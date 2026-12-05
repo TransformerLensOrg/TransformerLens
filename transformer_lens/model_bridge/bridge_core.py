@@ -1455,7 +1455,7 @@ class BridgeCore:
                             hook_point, hook_fn, actual_hook_name, direction, hook_name_or_filter
                         )
                     else:
-                        # A filter was not targeting each match; it is dead only if none fired.
+                        # A filter's matches share one label, so it is dead only if none fired.
                         filter_label = f"<name filter #{position}>"
                         seen_hooks = set()
                         gated_skipped: List[str] = []
@@ -1618,7 +1618,7 @@ class BridgeCore:
                         hook_point, hook_fn, actual_hook_name, direction, hook_name_or_filter
                     )
                 else:
-                    # A filter was not targeting each match; it is dead only if none fired.
+                    # A filter's matches share one label, so it is dead only if none fired.
                     filter_label = f"<name filter #{position}>"
                     seen_hooks: set = set()
                     gated_skipped: List[str] = []

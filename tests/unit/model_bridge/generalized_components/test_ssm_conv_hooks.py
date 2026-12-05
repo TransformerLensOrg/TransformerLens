@@ -1,16 +1,8 @@
 """Conv hooks of the Mamba-family mixers fire on transformers >= 5.15.
 
-transformers 5.15 rewrote these mixers to pass ``self.conv1d.weight`` to a
-module-level ``causal_conv1d_fn`` instead of calling ``self.conv1d(...)``, so the
-``DepthwiseConv1DBridge`` swapped in for the conv no longer ran. The mixer bridges
-now route that call through the conv bridge (``route_causal_conv1d``).
-
-The first group of tests uses a stand-in mixer shaped like transformers >= 5.15,
-so it checks the routing on any installed transformers. The second group wires
-the real HF mixers: on transformers < 5.15 they call the conv module themselves,
-on >= 5.15 the routing does; either way the hooks fire with the same shapes and
-the output stays bit-exact with HF's (torch path; no causal-conv1d kernel in CI),
-and calls with packed-sequence arguments behave exactly as HF's.
+From 5.15 the mixers pass ``self.conv1d.weight`` to a module-level ``causal_conv1d_fn``, so
+the mixer bridges route that call through the conv bridge (``route_causal_conv1d``). A stand-in
+mixer checks the routing on any transformers; the real HF mixers must stay bit-exact with HF.
 """
 
 from __future__ import annotations
