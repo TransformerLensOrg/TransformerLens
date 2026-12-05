@@ -201,21 +201,26 @@ class NativeRotary(nn.Module):
 
         positions = torch.arange(cfg.n_ctx).float() / position_scale
         freqs = torch.outer(positions, inv_freq)
-        # Llama/HF adjacent-pair format: each (2i, 2i+1) pair rotates together.
-        cos = freqs.cos().repeat_interleave(2, dim=-1)
-        sin = freqs.sin().repeat_interleave(2, dim=-1)
+        self.adjacent_pairs = bool(getattr(cfg, "rotary_adjacent_pairs", False))
+        if self.adjacent_pairs:
+            cos = freqs.cos().repeat_interleave(2, dim=-1)
+            sin = freqs.sin().repeat_interleave(2, dim=-1)
+        else:
+            cos = torch.cat((freqs.cos(), freqs.cos()), dim=-1)
+            sin = torch.cat((freqs.sin(), freqs.sin()), dim=-1)
         self.register_buffer("cos_cached", cos, persistent=False)
         self.register_buffer("sin_cached", sin, persistent=False)
         self.effective_base = base
         self.position_scale = position_scale
 
-    @staticmethod
-    def _rotate_half(x: torch.Tensor) -> torch.Tensor:
-        # Llama-style adjacent-pair rotation: (x0, x1) -> (-x1, x0).
-        x1 = x[..., 0::2]
-        x2 = x[..., 1::2]
-        rot = torch.stack((-x2, x1), dim=-1)
-        return rot.flatten(-2)
+    def _rotate_half(self, x: torch.Tensor) -> torch.Tensor:
+        if self.adjacent_pairs:
+            x1 = x[..., 0::2]
+            x2 = x[..., 1::2]
+            rot = torch.stack((-x2, x1), dim=-1)
+            return rot.flatten(-2)
+        half = x.shape[-1] // 2
+        return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
 
     def apply_rope(
         self,

@@ -595,6 +595,57 @@ def test_rope_scaling_none_or_factor_one_is_noop():
     assert r_f1.position_scale == 1.0
 
 
+def _reference_rope(x: torch.Tensor, cfg: TransformerBridgeConfig) -> torch.Tensor:
+    rotary_dim = cfg.rotary_dim if cfg.rotary_dim is not None else cfg.d_head
+    half = rotary_dim // 2
+    inv_freq = 1.0 / (cfg.rotary_base ** (torch.arange(half).float() * 2 / rotary_dim))
+    angles = torch.outer(torch.arange(x.shape[-2]).float(), inv_freq)
+    if cfg.rotary_adjacent_pairs:
+        first = [2 * i for i in range(half)]
+        second = [2 * i + 1 for i in range(half)]
+    else:
+        first = list(range(half))
+        second = [half + i for i in range(half)]
+    out = x.clone()
+    out[..., first] = x[..., first] * angles.cos() - x[..., second] * angles.sin()
+    out[..., second] = x[..., second] * angles.cos() + x[..., first] * angles.sin()
+    return out
+
+
+@pytest.mark.parametrize("adjacent_pairs", [False, True])
+@pytest.mark.parametrize("rotary_dim", [None, 8])
+def test_rotary_honors_rotary_adjacent_pairs(adjacent_pairs, rotary_dim):
+    cfg = _cfg(
+        positional_embedding_type="rotary",
+        n_heads=4,
+        d_head=16,
+        rotary_dim=rotary_dim,
+        rotary_adjacent_pairs=adjacent_pairs,
+    )
+    rotary = TransformerBridge.boot_native(cfg).original_model.rotary
+    generator = torch.Generator().manual_seed(0)
+    q = torch.randn(2, cfg.n_heads, cfg.n_ctx, cfg.d_head, generator=generator)
+    k = torch.randn(2, cfg.n_heads, cfg.n_ctx, cfg.d_head, generator=generator)
+    q_rot, k_rot = rotary.apply_rope(q, k)
+    torch.testing.assert_close(q_rot, _reference_rope(q, cfg), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(k_rot, _reference_rope(k, cfg), atol=1e-5, rtol=1e-5)
+
+
+def test_rotary_adjacent_pairs_changes_logits():
+    inputs = torch.randint(0, 16, (2, 8))
+    logits = {}
+    for adjacent_pairs in (False, True):
+        cfg = _cfg(
+            positional_embedding_type="rotary",
+            n_heads=4,
+            d_head=16,
+            initializer_range=0.5,
+            rotary_adjacent_pairs=adjacent_pairs,
+        )
+        logits[adjacent_pairs] = TransformerBridge.boot_native(cfg)(inputs, return_type="logits")
+    assert not torch.allclose(logits[False], logits[True], atol=1e-4)
+
+
 def test_rotary_pattern_differs_from_absolute():
     """Sanity that rotary actually changes the attention pattern relative to
     absolute embeddings — would catch silent no-op (e.g. cos/sin buffers
