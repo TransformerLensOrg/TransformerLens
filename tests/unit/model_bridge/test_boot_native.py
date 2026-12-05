@@ -1152,3 +1152,72 @@ class TestPatternHookWrites:
             fwd_hooks=[("blocks.0.attn.hook_pattern", lambda t, hook=None: fired.append(1) or t)],
         )
         assert len(fired) == 1, f"hook fired {len(fired)} times"
+
+
+class TestAttnScoresHook:
+    def _bridge(self):
+        return TransformerBridge.boot_native(_cfg(n_layers=2))
+
+    def _expected_scores(self, cache, layer, d_head):
+        q = cache[f"blocks.{layer}.attn.hook_q"]
+        k = cache[f"blocks.{layer}.attn.hook_k"]
+        scores = torch.einsum("bqhd,bkhd->bhqk", q, k) / d_head**0.5
+        seq = scores.shape[-1]
+        future = torch.triu(torch.ones(seq, seq, dtype=torch.bool), diagonal=1)
+        return scores.masked_fill(future, float("-inf"))
+
+    def test_cache_holds_pre_softmax_scores(self):
+        bridge = self._bridge()
+        tokens = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]])
+        _, cache = bridge.run_with_cache(tokens)
+        for layer in range(bridge.cfg.n_layers):
+            scores = cache[f"blocks.{layer}.attn.hook_attn_scores"]
+            pattern = cache[f"blocks.{layer}.attn.hook_pattern"]
+            expected = self._expected_scores(cache, layer, bridge.cfg.d_head)
+            finite = torch.isfinite(expected)
+            assert torch.equal(torch.isfinite(scores), finite)
+            torch.testing.assert_close(scores[finite], expected[finite], atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(scores.softmax(dim=-1), pattern, atol=1e-6, rtol=1e-5)
+            assert not torch.allclose(scores[finite], pattern[finite])
+
+    def test_cache_holds_pre_softmax_scores_in_compatibility_mode(self):
+        bridge = self._bridge()
+        bridge.enable_compatibility_mode(disable_warnings=True)
+        tokens = torch.tensor([[1, 2, 3, 4]])
+        _, cache = bridge.run_with_cache(tokens)
+        scores = cache["blocks.0.attn.hook_attn_scores"]
+        expected = self._expected_scores(cache, 0, bridge.cfg.d_head)
+        finite = torch.isfinite(expected)
+        torch.testing.assert_close(scores[finite], expected[finite], atol=1e-5, rtol=1e-5)
+
+    def test_score_edits_reach_the_output(self):
+        bridge = self._bridge()
+        tokens = torch.tensor([[1, 2, 3, 4]])
+        base = bridge(tokens, return_type="logits")
+
+        def flatten(scores, hook=None):
+            return torch.where(torch.isfinite(scores), torch.zeros_like(scores), scores)
+
+        with bridge.hooks(fwd_hooks=[("blocks.0.attn.hook_attn_scores", flatten)]):
+            edited, cache = bridge.run_with_cache(tokens)
+        assert not torch.allclose(edited, base)
+        pattern = cache["blocks.0.attn.hook_pattern"]
+        seq = tokens.shape[1]
+        uniform = torch.tril(torch.ones(seq, seq)) / torch.arange(1, seq + 1).unsqueeze(-1)
+        torch.testing.assert_close(pattern, uniform.expand_as(pattern))
+
+    def test_observe_only_stays_bit_exact_and_fires_once(self):
+        bridge = self._bridge()
+        tokens = torch.tensor([[1, 2, 3, 4]])
+        base = bridge(tokens, return_type="logits")
+        fired = []
+
+        def observe(scores, hook=None):
+            fired.append(hook.name)
+            return scores
+
+        observed = bridge.run_with_hooks(
+            tokens, fwd_hooks=[("blocks.0.attn.hook_attn_scores", observe)]
+        )
+        assert torch.equal(observed, base)
+        assert fired == ["blocks.0.attn.hook_attn_scores"]
