@@ -293,8 +293,14 @@ def induction_loss(
     if device is None:
         device = model.cfg.device
     warn_if_mps(device)
-    # Make the repeated sequence
-    first_half_tokens = torch.randint(100, 20000, (batch_size, subseq_len)).to(device)
+    # Sample IDs valid both as inputs and as next-token targets.
+    upper = min(20000, model.cfg.d_vocab)
+    d_vocab_out = getattr(model.cfg, "d_vocab_out", -1)
+    if d_vocab_out > 0:
+        upper = min(upper, d_vocab_out)
+    # Keep at least 100 choices when possible without changing the usual lower bound.
+    lower = min(100, max(0, upper - 100))
+    first_half_tokens = torch.randint(lower, upper, (batch_size, subseq_len)).to(device)
     repeated_tokens = einops.repeat(first_half_tokens, "b p -> b (2 p)")
 
     # Use the provided prepend_bos as an override if it's not None;
