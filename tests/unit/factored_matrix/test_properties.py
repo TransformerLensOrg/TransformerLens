@@ -122,20 +122,68 @@ class TestFactoredMatrixProperties:
         assert first_S is second_S
         assert first_V is second_V
 
+    @pytest.mark.parametrize("grad_enabled", [True, False])
+    def test_svd_caches_with_grad_requiring_factors(self, monkeypatch, grad_enabled):
+        """Grad-requiring factors still cache SVD across plain reads in both grad modes."""
+        a = randn(4, 3, requires_grad=True)
+        b = randn(3, 5, requires_grad=True)
+        m = FactoredMatrix(a, b)
+        calls = 0
+        compute = m._svd_compute
+
+        def counted_compute():
+            nonlocal calls
+            calls += 1
+            return compute()
+
+        monkeypatch.setattr(m, "_svd_compute", counted_compute)
+        with torch.set_grad_enabled(grad_enabled):
+            u, s, v = m.U, m.S, m.V
+            _ = m.norm()
+            _ = m.make_even()
+            u2, s2, v2 = m.svd()
+            assert u2 is u
+            assert s2 is s
+            assert v2 is v
+
+        assert calls == 1
+        assert s.requires_grad is grad_enabled
+
     @pytest.mark.parametrize("warm_cache", [False, True])
-    def test_svd_repeated_backward(self, warm_cache):
+    def test_svd_backward_and_cache_reuse(self, monkeypatch, warm_cache):
+        """Differentiable calls rebuild over a no_grad cache, then reuse the grad-enabled SVD."""
         a = torch.diag(torch.tensor([2.0, 1.0])).requires_grad_()
         b = torch.diag(torch.tensor([3.0, 1.0]))
         matrix = FactoredMatrix(a, b)
         (expected,) = torch.autograd.grad(torch.linalg.matrix_norm(a @ b), a)
 
+        calls = 0
+        compute = matrix._svd_compute
+
+        def counted_compute():
+            nonlocal calls
+            calls += 1
+            return compute()
+
+        monkeypatch.setattr(matrix, "_svd_compute", counted_compute)
+
         if warm_cache:
             with torch.no_grad():
                 matrix.norm()
+            assert calls == 1
 
-        for _ in range(2):
-            (actual,) = torch.autograd.grad(matrix.norm(), a)
-            torch.testing.assert_close(actual, expected)
+        (first_grad,) = torch.autograd.grad(matrix.norm(), a, retain_graph=True)
+        (second_grad,) = torch.autograd.grad(matrix.norm(), a)
+        torch.testing.assert_close(first_grad, expected)
+        torch.testing.assert_close(second_grad, expected)
+        assert calls == (2 if warm_cache else 1)
+
+        with torch.no_grad():
+            a.mul_(2.0)
+        (expected_after_update,) = torch.autograd.grad(torch.linalg.matrix_norm(a @ b), a)
+        (grad_after_update,) = torch.autograd.grad(matrix.norm(), a)
+        torch.testing.assert_close(grad_after_update, expected_after_update)
+        assert calls == (3 if warm_cache else 2)
 
     def test_svd_cache_invalidated_by_in_place_factor_update(self):
         """In-place edits of a factor must not leave S / norm stale (issue #2071)."""

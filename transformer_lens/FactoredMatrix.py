@@ -91,7 +91,7 @@ class FactoredMatrix:
         ``__getitem__``, and eigenvalue methods require both factors to be
         actual torch.Tensor and will raise AttributeError on TensorLike inputs.
         """
-        # (A, version of A, B, version of B, svd result); see svd().
+        # (A, version of A, B, version of B, with_grad, svd result); see svd().
         self._svd_cache: Optional[Tuple[Any, ...]] = None
         # Cast to Tensor for type-checker purposes. At runtime A and B may be
         # TensorLike duck types; the class methods trust the protocol.
@@ -268,23 +268,29 @@ class FactoredMatrix:
         """Singular Value Decomposition: returns ``(U, S, V)`` such that ``U @ S.diag() @ V.transpose(-2, -1) == M``.
 
         The result is cached on the instance and recomputed if a factor is replaced or modified in
-        place (tracked via ``Tensor._version``; edits through ``.data`` are not detected). Inference
-        tensors have no version counter, so for those only replacing a factor is detected.
-        Differentiable calls compute a fresh autograd graph.
+        place (tracked via ``Tensor._version``; edits through ``.data`` are not detected), or if a
+        differentiable call hits a result cached without an autograd graph (for example from
+        ``torch.no_grad()``). Inference tensors have no version counter, so for those only
+        replacing a factor is detected.
         """
         A, B = self.A, self.B
-        if torch.is_grad_enabled() and (A.requires_grad or B.requires_grad):
-            return self._svd_compute()
+        needs_grad = torch.is_grad_enabled() and (A.requires_grad or B.requires_grad)
 
         # Cache lives on the instance (frees with it). It keeps the factors themselves, not ids,
         # so a freed-and-reused id can't give a false hit.
         vA, vB = _version_counter(A), _version_counter(B)
         if self._svd_cache is not None:
-            cA, cvA, cB, cvB, result = self._svd_cache
-            if cA is A and cB is B and cvA == vA and cvB == vB:
+            cA, cvA, cB, cvB, cached_with_grad, result = self._svd_cache
+            if (
+                cA is A
+                and cB is B
+                and cvA == vA
+                and cvB == vB
+                and (cached_with_grad or not needs_grad)
+            ):
                 return result
         result = self._svd_compute()
-        self._svd_cache = (A, vA, B, vB, result)
+        self._svd_cache = (A, vA, B, vB, needs_grad, result)
         return result
 
     @property
