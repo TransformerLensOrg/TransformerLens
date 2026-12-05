@@ -29,16 +29,16 @@ def _weightless_rms(x: torch.Tensor, eps: float) -> torch.Tensor:
 
 # Defined in transformers' modeling_mamba, modeling_falcon_mamba and modeling_jamba from 5.15.
 _SCAN_FNS = ("mamba_selective_scan", "mamba_selective_state_update")
+# Integer dtypes of each width, to compare floating-point tensors bit for bit.
+_BITS = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 
 
-def _same_view(tensor: torch.Tensor, other: torch.Tensor) -> bool:
-    """Whether ``tensor`` views ``other``'s elements (a backward hook returns such an alias)."""
-    return tensor is other or (
-        tensor.data_ptr() == other.data_ptr()
-        and tensor.dtype == other.dtype
-        and tensor.shape == other.shape
-        and tensor.stride() == other.stride()
-    )
+def _unchanged(tensor: torch.Tensor, before: torch.Tensor) -> bool:
+    """Whether ``tensor`` holds ``before``'s bits (unlike ``torch.equal``, NaN matches itself)."""
+    if tensor.shape != before.shape or tensor.dtype != before.dtype:
+        return False
+    bits = _BITS[before.element_size()]
+    return torch.equal(tensor.view(bits), before.view(bits))
 
 
 class _DtProjMatmulMode(TorchFunctionMode):
@@ -50,6 +50,7 @@ class _DtProjMatmulMode(TorchFunctionMode):
         super().__init__()
         self.dt_proj = dt_proj
         self.linear = linear
+        self.fired = False
 
     def __torch_function__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
         kwargs = kwargs or {}
@@ -60,9 +61,17 @@ class _DtProjMatmulMode(TorchFunctionMode):
             or args[0] is not self.linear.weight
             or not isinstance(args[1], torch.Tensor)
             or args[1].dim() != 3
+            # A forward started from a hook inside this one owns its own product.
+            or _thread_dt_routes()[-1].mode is not self
         ):
             return func(*args, **kwargs)
         # The mode is off inside this method, so the hooks run unintercepted.
+        result = self._hooked_product(func, args)
+        self.fired = True
+        return result
+
+    def _hooked_product(self, func: Any, args: Any) -> Any:
+        """Fire the hooks on ``args[0] @ args[1]`` and return what the scan gets in its place."""
         bias = self.linear.bias
         time_step = args[1].transpose(1, 2)
         hooked_in = self.dt_proj.hook_in(time_step)
@@ -70,13 +79,14 @@ class _DtProjMatmulMode(TorchFunctionMode):
         product = func(args[0], hooked_in.transpose(1, 2))
         full = product if bias is None else product + bias.to(product.dtype)[:, None]
         full = full.transpose(1, 2)
-        version = full._version
+        # Compare values: inference tensors have no version counter, and .data edits do not move it.
+        before = full.detach().clone()
         hooked_out = self.dt_proj.hook_out(full)
         routed = hooked_out.transpose(1, 2)
         if bias is not None:
             # The scan adds the bias again (as on transformers' quantized path), so remove it here.
             routed = routed - bias.to(routed.dtype)[:, None]
-        if full._version != version or not _same_view(hooked_out, full):
+        if not _unchanged(hooked_out, before):
             return routed
         # Values unchanged: keep transformers' product (bit-exact), with gradients through routed.
         if not routed.requires_grad:
@@ -113,10 +123,10 @@ class _InstalledScanDispatch:
     @staticmethod
     def _leaving(namespace: Dict[str, Any], scan: Callable[..., Any]) -> Callable[..., Any]:
         def dispatch(*args: Any, **kwargs: Any) -> Any:
-            # Torch function modes are per thread, so leave only the calling thread's.
-            for route in reversed(_thread_dt_routes()):
-                if route.namespace is namespace:
-                    route.leave()
+            # Leave only the calling forward's route: this thread's innermost, once it has fired.
+            routes = _thread_dt_routes()
+            if routes and routes[-1].namespace is namespace and routes[-1].mode.fired:
+                routes[-1].leave()
             return scan(*args, **kwargs)
 
         return dispatch

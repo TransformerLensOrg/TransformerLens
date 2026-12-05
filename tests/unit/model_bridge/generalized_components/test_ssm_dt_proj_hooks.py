@@ -22,6 +22,11 @@ from transformer_lens.model_bridge.generalized_components.ssm_mixer import (
 )
 
 RANK, CHANNELS = 3, 8
+GRAD_MODES = {
+    "no_grad": torch.no_grad,
+    "inference": torch.inference_mode,
+    "grad": torch.enable_grad,
+}
 
 
 # --- Stand-in mixer shaped like transformers >= 5.15 --------------------------------
@@ -44,7 +49,9 @@ class _InlineDtMixer(torch.nn.Module):
         self.dt_proj = torch.nn.Linear(RANK, CHANNELS)
         self.other = torch.nn.Linear(RANK, CHANNELS)
 
-    def forward(self, time_step: torch.Tensor, use_other: bool = False, during=None):
+    def forward(self, time_step: torch.Tensor, use_other: bool = False, during=None, before=None):
+        if before is not None:
+            before()  # as a hook on an earlier submodule of the mixer would
         proj = self.other if use_other else self.dt_proj
         dt = proj.weight @ time_step.transpose(1, 2)  # [batch, channels, seq]
         return mamba_selective_scan(dt, proj.bias.float(), during=during)
@@ -82,15 +89,18 @@ def _keep(store: dict, name: str):
     return hook
 
 
-def test_route_fires_dt_proj_hooks_bit_exact() -> None:
+@pytest.mark.parametrize("grad_mode", ["no_grad", "inference"])
+def test_route_fires_dt_proj_hooks_bit_exact(grad_mode) -> None:
     mixer, reference, dt_proj = _bridged_inline_mixer()
     seen: dict = {}
     dt_proj.hook_in.add_hook(_record(seen, "in"))
     dt_proj.hook_out.add_hook(_record(seen, "out"))
     time_step = torch.randn(2, 5, RANK)
-    with torch.no_grad(), route_dt_proj_matmul(mixer, "dt_proj"):
-        out = mixer(time_step)
-    torch.testing.assert_close(out, reference(time_step), rtol=0.0, atol=0.0)
+    with GRAD_MODES[grad_mode]():
+        with route_dt_proj_matmul(mixer, "dt_proj"):
+            out = mixer(time_step)
+        expected = reference(time_step)
+    torch.testing.assert_close(out, expected, rtol=0.0, atol=0.0)
     torch.testing.assert_close(seen["in"], time_step, rtol=0.0, atol=0.0)
     # hook_out holds what dt_proj(time_step) returns.
     torch.testing.assert_close(seen["out"], reference.dt_proj(time_step))
@@ -139,6 +149,30 @@ def test_route_with_grad_keeps_the_scan_input_bit_exact(monkeypatch, backward_ho
         assert grads["out"].shape == (16, 512, CHANNELS)
 
 
+def test_route_under_inference_mode_keeps_the_scan_input_bit_exact(monkeypatch) -> None:
+    mixer, reference, dt_proj = _bridged_inline_mixer()
+    mixer.bfloat16()
+    reference.bfloat16()
+    seen: dict = {}
+    dt_proj.hook_out.add_hook(_record(seen, "out"))
+    scanned: list = []
+
+    def recording_scan(dt, delta_bias=None, during=None):
+        scanned.append(dt + delta_bias.to(dt.dtype)[..., None])
+        return F.softplus(scanned[-1])
+
+    monkeypatch.setattr(sys.modules[__name__], "mamba_selective_scan", recording_scan)
+    # bfloat16 as above, where the bias round trip changes some elements; a NaN is no edit either.
+    time_step = torch.randn(16, 512, RANK).bfloat16()
+    time_step[0, 0, 0] = float("nan")
+    with torch.inference_mode():
+        with route_dt_proj_matmul(mixer, "dt_proj"):
+            mixer(time_step)
+        reference(time_step)
+    torch.testing.assert_close(scanned[0], scanned[1], rtol=0.0, atol=0.0, equal_nan=True)
+    assert seen["out"].shape == (16, 512, CHANNELS)
+
+
 def test_route_detached_hook_out_stops_the_gradient() -> None:
     mixer, reference, dt_proj = _bridged_inline_mixer()
     dt_proj.hook_out.add_hook(lambda tensor, hook: tensor.detach())
@@ -162,24 +196,29 @@ def test_route_finds_the_scan_behind_a_wrapped_forward() -> None:
     torch.testing.assert_close(seen["out"], reference.dt_proj(time_step))
 
 
-def test_route_hook_out_patch_reaches_output() -> None:
+def _fill_in_place(tensor, hook):
+    tensor.fill_(0.5)
+
+
+def _fill_through_data(tensor, hook):
+    tensor.data.fill_(0.5)
+
+
+PATCHES = {
+    "returned": lambda tensor, hook: torch.full_like(tensor, 0.5),
+    "in_place": _fill_in_place,
+    "data": _fill_through_data,
+}
+
+
+@pytest.mark.parametrize("patch", PATCHES)
+@pytest.mark.parametrize("grad_mode", GRAD_MODES)
+def test_route_hook_out_patch_reaches_output(grad_mode, patch) -> None:
     mixer, _, dt_proj = _bridged_inline_mixer()
-    dt_proj.hook_out.add_hook(lambda tensor, hook: torch.full_like(tensor, 0.5))
-    with torch.no_grad(), route_dt_proj_matmul(mixer, "dt_proj"):
+    dt_proj.hook_out.add_hook(PATCHES[patch])
+    with GRAD_MODES[grad_mode](), route_dt_proj_matmul(mixer, "dt_proj"):
         out = mixer(torch.randn(2, 5, RANK))
     torch.testing.assert_close(out, F.softplus(torch.full_like(out, 0.5)))
-
-
-def test_route_in_place_hook_out_patch_reaches_output() -> None:
-    mixer, _, dt_proj = _bridged_inline_mixer()
-
-    def zero_in_place(tensor, hook):
-        tensor.zero_()
-
-    dt_proj.hook_out.add_hook(zero_in_place)
-    with torch.no_grad(), route_dt_proj_matmul(mixer, "dt_proj"):
-        out = mixer(torch.randn(2, 5, RANK))
-    torch.testing.assert_close(out, F.softplus(torch.zeros_like(out)))
 
 
 def test_route_hook_in_patch_reaches_output() -> None:
@@ -285,6 +324,58 @@ def test_route_keeps_concurrent_forwards_apart() -> None:
     assert sys.modules[__name__].mamba_selective_scan is scan_before
 
 
+@pytest.mark.parametrize("inner", ["same", "other", "unbridged"])
+@pytest.mark.parametrize("start", ["mixer", "dt_proj"])
+def test_route_nested_forward_hooks_only_its_own_product(start, inner) -> None:
+    """Each nested forward fires its own dt_proj hooks once, at its own depth."""
+    mixer, reference, dt_proj = _bridged_inline_mixer()
+    bridges = {"outer": dt_proj}
+    if inner == "same":
+        inner_mixer = mixer
+    elif inner == "other":
+        inner_mixer, _, bridges["inner"] = _bridged_inline_mixer()
+    else:  # no route of its own, as a plain HF model run from a hook
+        inner_mixer = copy.deepcopy(reference)
+    time_step = torch.randn(2, 5, RANK)
+    fired: list = []
+    outputs: dict = {}
+    depth = 0
+
+    def run_inner() -> None:
+        nonlocal depth
+        if depth == 0:
+            depth = 1
+            with route_dt_proj_matmul(inner_mixer, "dt_proj"):
+                outputs["inner"] = inner_mixer(time_step)
+            depth = 0
+
+    def record(label: str, side: str):
+        return lambda tensor, hook: fired.append((depth, label, side))
+
+    for label, bridge in bridges.items():
+        bridge.hook_in.add_hook(record(label, "in"))
+        bridge.hook_out.add_hook(record(label, "out"))
+    if start == "dt_proj":
+        dt_proj.hook_out.add_hook(lambda tensor, hook: run_inner())
+    modes_before = torch.overrides._get_current_function_mode_stack()
+    scan_before = sys.modules[__name__].mamba_selective_scan
+    with torch.no_grad():
+        with route_dt_proj_matmul(mixer, "dt_proj"):
+            outputs["outer"] = mixer(time_step, before=run_inner if start == "mixer" else None)
+        expected = reference(time_step)
+
+    inner_fired = {
+        "same": [(1, "outer", "in"), (1, "outer", "out")],
+        "other": [(1, "inner", "in"), (1, "inner", "out")],
+        "unbridged": [],
+    }
+    assert sorted(fired) == [(0, "outer", "in"), (0, "outer", "out")] + inner_fired[inner]
+    torch.testing.assert_close(outputs["outer"], expected, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(outputs["inner"], expected, rtol=0.0, atol=0.0)
+    assert torch.overrides._get_current_function_mode_stack() == modes_before
+    assert sys.modules[__name__].mamba_selective_scan is scan_before
+
+
 def test_route_is_a_no_op_without_a_dt_proj_bridge() -> None:
     torch.manual_seed(0)
     mixer = _InlineDtMixer()
@@ -355,8 +446,9 @@ HF_MIXERS = [
 ]
 
 
+@pytest.mark.parametrize("grad_mode", ["no_grad", "inference"])
 @pytest.mark.parametrize("arch,build", HF_MIXERS)
-def test_hf_mixer_dt_proj_hooks_bit_exact(arch, build) -> None:
+def test_hf_mixer_dt_proj_hooks_bit_exact(arch, build, grad_mode) -> None:
     torch.manual_seed(0)
     hf_module = build().eval()
     reference = copy.deepcopy(hf_module)
@@ -366,7 +458,7 @@ def test_hf_mixer_dt_proj_hooks_bit_exact(arch, build) -> None:
     bridge.dt_proj.hook_out.add_hook(_record(seen, "out"))
 
     x = torch.randn(2, 7, 32)
-    with torch.no_grad():
+    with GRAD_MODES[grad_mode]():
         out = bridge(x)
         expected = reference(x)
 
@@ -374,7 +466,8 @@ def test_hf_mixer_dt_proj_hooks_bit_exact(arch, build) -> None:
     linear = bridge.dt_proj.original_component
     assert seen["in"].shape == (2, 7, linear.in_features)
     assert seen["out"].shape == (2, 7, linear.out_features)
-    torch.testing.assert_close(seen["out"], F.linear(seen["in"], linear.weight, linear.bias))
+    with GRAD_MODES[grad_mode]():  # inference tensors cannot enter autograd
+        torch.testing.assert_close(seen["out"], F.linear(seen["in"], linear.weight, linear.bias))
 
 
 @pytest.mark.parametrize("arch,build", HF_MIXERS)
