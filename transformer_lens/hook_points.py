@@ -182,6 +182,10 @@ class HookPoint(nn.Module):
         # component sets it when it fires a hook on a layout whose position axis
         # is elsewhere, e.g. [batch, heads, pos, d_head] or [batch, channels, pos].
         self.pos_dim: Optional[int] = None
+        # True on hooks that may fire on tokens flattened to [batch * pos, ...]
+        # (MoE routing and expert internals); a 2-D activation there has no
+        # position axis, so ``pos_slice`` leaves it whole.
+        self.tokens_flattened: bool = False
 
     def __repr__(self) -> str:
         bits = [f"name={self.name!r}"] if self.name is not None else []

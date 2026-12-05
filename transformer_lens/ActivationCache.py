@@ -165,6 +165,9 @@ class ActivationCache:
         self.has_batch_dim = has_batch_dim
         self.has_embed = "hook_embed" in self.cache_dict
         self.has_pos_embed = "hook_pos_embed" in self.cache_dict
+        # Shortformer positions feed each layer's queries and keys, never the residual stream.
+        if getattr(getattr(model, "cfg", None), "positional_embedding_type", None) == "shortformer":
+            self.has_pos_embed = False
         # The prompt's own token ids, set by run_with_cache. Gemma swaps image and audio
         # placeholders for padding before embedding, so `embed.hook_in` no longer shows them.
         self.input_ids: Optional[torch.Tensor] = None
@@ -463,9 +466,7 @@ class ActivationCache:
     def _has_mlp(self, layer: int) -> bool:
         """Whether block ``layer`` writes an MLP output separate from its mixer."""
         from transformer_lens.model_bridge.generalized_components.block import (
-            _BLOCK_INTERNAL_MODULES,
-            _NORM_PREFIXES,
-            _VARIANT_SUBMODULE_SET,
+            BlockBridge,
         )
 
         if self.model.cfg.attn_only:
@@ -475,12 +476,7 @@ class ActivationCache:
             return True
         # Mamba / NemotronH blocks hold only norms and a mixer. Anything else that writes to the
         # residual stream (e.g. a MoE without an `mlp` slot) keeps the `mlp_out` contract.
-        return any(
-            name not in _VARIANT_SUBMODULE_SET
-            and name not in _BLOCK_INTERNAL_MODULES
-            and not name.startswith(_NORM_PREFIXES)
-            for name in modules
-        )
+        return bool(BlockBridge.universal_submodules(modules))
 
     def _mixer_role(self, layer: int) -> Literal["attn", "mlp"]:
         """Residual slot a non-attention block's mixer fills.
@@ -504,7 +500,12 @@ class ActivationCache:
         )
         if block_type in ("mlp", "moe"):
             return f"{layer}_mlp_out"
-        if block_type in ("attention", "full_attention", "sliding_attention"):
+        # HF names recurrent layers (Mamba, RG-LRU) "linear_attention".
+        if (
+            isinstance(block_type, str)
+            and block_type.endswith("attention")
+            and block_type != "linear_attention"
+        ):
             return f"{layer}_attn_out"
         return f"{layer}_{name}_out"
 
@@ -548,6 +549,9 @@ class ActivationCache:
         """``None`` / ``-1`` mean the full stack: the residual entering the unembedding."""
         if layer is None or layer == -1:
             return int(self.model.cfg.n_layers)
+        # Counting back from the end is unsupported; it would silently stack too few layers.
+        if layer < -1:
+            raise ValueError(f"layer must be >= -1 (-1/None mean n_layers); got {layer}.")
         return layer
 
     def _placeholder_masks(self) -> Dict[str, torch.Tensor]:
@@ -852,10 +856,7 @@ class ActivationCache:
         """
         if not isinstance(pos_slice, Slice):
             pos_slice = Slice(pos_slice)
-        if layer is None or layer == -1:
-            # Default to the residual stream immediately pre unembed
-            layer = self.model.cfg.n_layers
-        assert isinstance(layer, int)
+        layer = self._decomposition_layer(layer)
         labels = []
         components_list = []
         for l in range(layer + 1):
@@ -1593,15 +1594,37 @@ class ActivationCache:
                 The sub layer type of the activation, passed to utils.get_act_name. Can normally be
                 inferred.
         """
-        if layer is None or layer == -1:
-            # Default to the residual stream immediately pre unembed
-            layer = self.model.cfg.n_layers
+        layer = self._decomposition_layer(layer)
 
         components = []
         for l in range(layer):
             components.append(self[(activation_name, l, sublayer_type)])
 
         return torch.stack(components, dim=0)
+
+    def _check_neurons_expandable(
+        self,
+        layer: int,
+        alternative: str = "Use expand_neurons=False or decompose_resid instead.",
+    ) -> None:
+        """Raise when block ``layer`` writes an MLP output with no single ``W_out`` to expand."""
+        from transformer_lens.model_bridge.generalized_components.moe import MoEBridge
+
+        modules = self._block_modules(layer)
+        if modules is None or not self._has_mlp(layer):
+            return
+        if "mlp" not in modules:
+            names = ", ".join(n for n in modules if not n.startswith(("hook", "_")))
+            raise NotImplementedError(
+                f"blocks.{layer} writes an MLP-side output without an `mlp` submodule "
+                f"({names}), so its neurons cannot be expanded. {alternative}"
+            )
+        mlp = modules["mlp"]
+        if isinstance(mlp, MoEBridge) and not mlp.bound_dense:
+            raise NotImplementedError(
+                f"blocks.{layer}.mlp is a mixture-of-experts layer with per-expert weights, "
+                f"so its neurons cannot be expanded. {alternative}"
+            )
 
     def get_neuron_results(
         self,
@@ -1637,6 +1660,7 @@ class ActivationCache:
         if not isinstance(pos_slice, Slice):
             pos_slice = Slice(pos_slice)
 
+        self._check_neurons_expandable(layer, f"Read blocks.{layer}.hook_mlp_out instead.")
         neuron_acts = self[("post", layer, "mlp")]
         block = self.model.blocks[layer]
         W_out = block.mlp.W_out
@@ -1878,14 +1902,7 @@ class ActivationCache:
         # Mamba / NemotronH blocks without an MLP have no neurons.
         mlp_layers = [l for l in range(layer) if self._has_mlp(l)]
         for l in mlp_layers:
-            modules = self._block_modules(l)
-            if modules is not None and "mlp" not in modules:
-                names = ", ".join(n for n in modules if not n.startswith(("hook", "_")))
-                raise NotImplementedError(
-                    f"blocks.{l} writes an MLP-side output without an `mlp` submodule "
-                    f"({names}), so its neurons cannot be expanded. Use "
-                    "expand_neurons=False or decompose_resid instead."
-                )
+            self._check_neurons_expandable(l)
         labels = [f"L{l}N{h}" for l in mlp_layers for h in neuron_labels]
         if mlp_input and layer < self.model.cfg.n_layers:
             stream = "resid_mid" if self._mlp_input_includes_attn(layer) else "resid_pre"
@@ -2134,10 +2151,7 @@ class ActivationCache:
                 cached-scale LN so the same memory benefit holds. Output last-dim is squeezed
                 for a 1D projection; ``num_outputs`` for 2D.
         """
-        if layer is None or layer == -1:
-            # Default to the residual stream immediately pre unembed
-            layer = self.model.cfg.n_layers
-        assert layer is not None  # keep mypy happy
+        layer = self._decomposition_layer(layer)
 
         if not isinstance(pos_slice, Slice):
             pos_slice = Slice(pos_slice)

@@ -192,7 +192,7 @@ def download_file_from_hf(
     if file_path.endswith(".pth") or force_is_torch:
         return torch.load(file_path, map_location="cpu", weights_only=False)
     elif file_path.endswith(".json"):
-        with open(file_path, "r") as f:
+        with open(file_path, "r", encoding="utf-8") as f:
             return json.load(f)
     else:
         print("File type not supported:", file_path.split(".")[-1])
@@ -378,7 +378,7 @@ def _fast_tokenizer_from_file(model_id: str, **kwargs: Any) -> Any:
     except Exception:
         return None  # no serialized fast tokenizer: nothing to rebuild from
 
-    with open(config_file) as handle:
+    with open(config_file, encoding="utf-8") as handle:
         config = json.load(handle)
 
     # A role may be a bare string or a full AddedToken dict.

@@ -316,6 +316,12 @@ def _check_pool(pool: object) -> None:
         raise ValueError(f'pool must be None or "mean", got {pool!r}')
 
 
+def _first_row(positions: torch.Tensor, bad: torch.Tensor) -> str:
+    """The shape and the first offending row, so the error stays short for a large batch."""
+    i = int(bad.nonzero()[0, 0])
+    return f"positions of shape {tuple(positions.shape)}, row {i}: {positions[i].tolist()}"
+
+
 def _slots(positions: torch.Tensor, act: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """For ``[batch, k]`` positions: the indices with padding set to 0, and the mask of real slots."""
     if positions.ndim != 2 or positions.shape[0] != act.shape[0]:
@@ -325,24 +331,29 @@ def _slots(positions: torch.Tensor, act: torch.Tensor) -> tuple[torch.Tensor, to
         )
     index = positions.to(act.device).long()
     real = index != PAD_POSITION
-    if (index[real] < 0).any():
+    negative = (real & (index < 0)).any(1)
+    if negative.any():
         raise ValueError(
             "[batch, k] positions must be non-negative: -1 means the last position only in [batch] "
-            f"positions. Pad shorter rows with PAD_POSITION; got {positions.tolist()}"
+            f"positions. Pad shorter rows with PAD_POSITION; {_first_row(positions, negative)}"
         )
     n_pos = act.shape[1]
-    if (index[real] >= n_pos).any():
+    too_far = (real & (index >= n_pos)).any(1)
+    if too_far.any():
         raise ValueError(
             f"[batch, k] positions must be below the sequence length {n_pos}; "
-            f"got {positions.tolist()}"
+            f"{_first_row(positions, too_far)}"
         )
     if not real.any(1).all():
         raise ValueError("every row of [batch, k] positions needs at least one position")
     # Fill padding with distinct negatives so only repeated real positions compare equal
     fill = -1 - torch.arange(index.shape[1], device=index.device).expand_as(index)
     ordered = torch.where(real, index, fill).sort(1).values
-    if (ordered[:, 1:] == ordered[:, :-1]).any():
-        raise ValueError(f"a row of [batch, k] positions repeats a position: {positions.tolist()}")
+    repeats = (ordered[:, 1:] == ordered[:, :-1]).any(1)
+    if repeats.any():
+        raise ValueError(
+            f"a row of [batch, k] positions repeats a position: {_first_row(positions, repeats)}"
+        )
     return index.masked_fill(~real, 0), real
 
 
@@ -380,8 +391,9 @@ def _select(
 
 
 def _span_mean(gathered: torch.Tensor, real: torch.Tensor) -> torch.Tensor:
-    weights = real.to(gathered.dtype)[..., None]
-    return (gathered * weights).sum(1) / weights.sum(1)
+    # Padded slots gather position 0; zero them rather than weight them, as inf * 0 is NaN
+    total = gathered.masked_fill(~real[..., None], 0).sum(1)
+    return total / real.sum(1, keepdim=True).to(gathered.dtype)
 
 
 def _intervene(

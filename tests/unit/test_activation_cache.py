@@ -1046,7 +1046,8 @@ def test_accumulated_bias_prefers_parameter_dtype_after_half(
         model = TransformerBridge.boot_native(
             activation_cache.model.cfg, dtype=torch.float32
         ).eval()
-    model.half()
+    # Cast the wrapped model directly: model.half() would take cfg.dtype along.
+    model.original_model.half()
     assert model.cfg.dtype == torch.float32
     assert model.accumulated_bias(0).dtype == torch.float16
     assert model.accumulated_bias(model.cfg.n_layers).dtype == torch.float16

@@ -100,6 +100,7 @@ def test_compatibility_mode_compiles_and_matches_eager(model_type):
     # Processed weights send the gated MLP through the bridge's own forward, not HF's
     bridge = _bridge(model_type)
     bridge.enable_compatibility_mode()
+    assert _graph_breaks(bridge.original_model) <= _graph_breaks(_hf_model(model_type))
     with torch.no_grad():
         eager_logits = bridge(TOKENS)
         bridge.original_model.compile(backend="aot_eager")

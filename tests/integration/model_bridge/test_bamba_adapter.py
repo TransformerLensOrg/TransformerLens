@@ -75,6 +75,31 @@ class TestBambaHooks:
             assert captured.get(name) == (1, seq, d_model), f"{name}: {captured.get(name)}"
 
 
+def _perturbed_tiny_bamba():
+    """Return a random tiny Bamba bridge and an independent HF copy of the same weights."""
+    hf_config = BambaConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        attn_layer_indices=[1],
+        mamba_n_heads=8,
+        mamba_d_state=16,
+        mamba_chunk_size=16,
+    )
+    torch.manual_seed(0)
+    model = AutoModelForCausalLM.from_config(hf_config, attn_implementation="eager").eval()
+    with torch.no_grad():
+        # Large enough weights that greedy decoding does not repeat one token.
+        for param in model.parameters():
+            param.add_(0.2 * torch.randn_like(param))
+    reference = copy.deepcopy(model)
+    bridge = build_bridge_from_module(model, "BambaForCausalLM", hf_config=hf_config).eval()
+    return bridge, reference
+
+
 class TestBambaStatefulGeneration:
     def test_generation_runs_with_past_key_values_cache(self, bridge):
         """Bamba's top-level forward takes past_key_values, not cache_params;
@@ -87,26 +112,7 @@ class TestBambaStatefulGeneration:
 
     def test_cached_generation_matches_hf(self):
         """Decode steps pass position_ids: without them Bamba starts every new token at 0."""
-        hf_config = BambaConfig(
-            vocab_size=128,
-            hidden_size=64,
-            intermediate_size=128,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            num_key_value_heads=2,
-            attn_layer_indices=[1],
-            mamba_n_heads=8,
-            mamba_d_state=16,
-            mamba_chunk_size=16,
-        )
-        torch.manual_seed(0)
-        model = AutoModelForCausalLM.from_config(hf_config, attn_implementation="eager").eval()
-        with torch.no_grad():
-            # Large enough weights that greedy decoding does not repeat one token.
-            for param in model.parameters():
-                param.add_(0.2 * torch.randn_like(param))
-        reference = copy.deepcopy(model)
-        bridge = build_bridge_from_module(model, "BambaForCausalLM", hf_config=hf_config).eval()
+        bridge, reference = _perturbed_tiny_bamba()
         prompt = torch.tensor([[5, 17, 42, 9, 77, 31]])
         with torch.no_grad():
             expected = reference.generate(
@@ -121,6 +127,36 @@ class TestBambaStatefulGeneration:
                 return_type="tokens",
             )
         assert tokens.tolist() == expected.tolist()
+
+    def test_left_padded_cached_generation_matches_hf(self):
+        """A left-padded row's decode positions come from its mask, not its column index."""
+        bridge, reference = _perturbed_tiny_bamba()
+        prompt = torch.tensor([[5, 17, 42, 9, 77, 31], [0, 0, 0, 12, 88, 64]])
+        mask = torch.tensor([[1, 1, 1, 1, 1, 1], [0, 0, 0, 1, 1, 1]])
+        with torch.no_grad():
+            expected = reference.generate(
+                prompt,
+                attention_mask=mask,
+                max_new_tokens=8,
+                do_sample=False,
+                eos_token_id=[],
+                pad_token_id=0,
+                output_logits=True,
+                return_dict_in_generate=True,
+            )
+            result = bridge.generate(
+                prompt,
+                attention_mask=mask,
+                max_new_tokens=8,
+                do_sample=False,
+                stop_at_eos=False,
+                verbose=False,
+                output_logits=True,
+            )
+        assert result.sequences.tolist() == expected.sequences.tolist()
+        # A wrong position can shift the logits without flipping a greedy token.
+        for actual, reference_logits in zip(result.logits, expected.logits, strict=True):
+            torch.testing.assert_close(actual, reference_logits, rtol=1e-4, atol=1e-4)
 
 
 class TestBambaHFDelegation:

@@ -19,6 +19,7 @@ from transformer_lens.model_bridge import TransformerBridge
 from transformer_lens.model_bridge.sources._bridge_builder import (
     build_bridge_from_module,
 )
+from transformer_lens.utilities.lm_utils import lm_cross_entropy_loss
 
 
 def _bridge(n_ctx: int = 6) -> TransformerBridge:
@@ -99,7 +100,8 @@ def test_float16_mean_loss_is_independent_of_batch_size(explicit_labels: bool) -
     mask[:, -4:] = 0
     labels = tokens.clone()
     labels[:, 1] = -100
-    expected = torch.tensor(32.0).log().half()
+    # Each per-token loss is log(32) rounded to float16; their mean is returned in float32.
+    expected = torch.tensor(32.0).log().half().float()
 
     for batch_size in (1, 1024):
         loss = bridge(
@@ -109,6 +111,29 @@ def test_float16_mean_loss_is_independent_of_batch_size(explicit_labels: bool) -
             return_type="loss",
         )
         torch.testing.assert_close(loss, expected)
+
+
+@torch.inference_mode()
+def test_float64_bridge_mean_loss_keeps_float64_precision() -> None:
+    bridge = _bridge(n_ctx=32).double()
+    torch.manual_seed(0)
+    tokens = torch.randint(0, 32, (16, 32))
+
+    loss = bridge(tokens, labels=tokens, return_type="loss")
+    expected = bridge(tokens, labels=tokens, return_type="loss", loss_per_token=True).mean()
+
+    torch.testing.assert_close(loss, expected, rtol=1e-12, atol=0)
+
+
+def test_float64_lm_cross_entropy_mean_keeps_float64_precision() -> None:
+    torch.manual_seed(0)
+    logits = torch.randn(8, 64, 50, dtype=torch.float64) * 3
+    tokens = torch.randint(0, 50, (8, 64))
+
+    loss = lm_cross_entropy_loss(logits, tokens)
+    expected = lm_cross_entropy_loss(logits, tokens, per_token=True).mean()
+
+    torch.testing.assert_close(loss, expected, rtol=1e-12, atol=0)
 
 
 def test_forward_loss_per_token_zeros_masked_transitions() -> None:

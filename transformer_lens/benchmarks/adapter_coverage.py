@@ -1201,7 +1201,8 @@ def _intervention_targets(bridge: TransformerBridge, limit: int) -> List[Tuple[s
     by_layer: Dict[str, List[Tuple[str, str]]] = {}
     layouts: Dict[str, Tuple[str, ...]] = {}
     for path, component in _iter_bridged_components(bridge.original_model):
-        output_hook = names.get(id(component.hook_out))
+        # A component whose output can never fire (rotary embedding) registers no hook_out.
+        output_hook = names.get(id(getattr(component, "hook_out", None)))
         if output_hook is None or not path:
             continue
         match = re.match(r"^(.*?\.\d+)(?:\.|$)", path)
@@ -1300,6 +1301,41 @@ def _check_interventions(
     }
 
 
+def _router_hooks(bridge: TransformerBridge) -> List[str]:
+    """Output hooks of the MoE routers, including a router mapped as a plain linear."""
+    components = dict(_bridge_components(bridge))
+    names = []
+    for name, component in components.items():
+        parent, _, key = name.rpartition(".")
+        owner = components.get(parent)
+        under_moe = owner is not None and issubclass(_library_class(owner), MoEBridge)
+        if issubclass(_library_class(component), MoERouterBridge) or (
+            under_moe and key in ("gate", "router")
+        ):
+            names.append(f"{name}.hook_out")
+    return names
+
+
+def _check_router_outputs(bridge: TransformerBridge, cache: Any) -> Dict[str, Any]:
+    """Each router's hook_out holds per-expert scores, not the experts it picked."""
+    num_experts = getattr(bridge.cfg, "num_experts", None)
+    names = [name for name in _router_hooks(bridge) if name in cache.cache_dict]
+    if not names or not num_experts:
+        return {"status": "skip", "reason": "no router hook fired"}
+    wrong = []
+    for name in names:
+        tensor = cache.cache_dict[name]
+        if not tensor.is_floating_point() or tensor.ndim == 0 or tensor.shape[-1] != num_experts:
+            wrong.append(f"{name} holds {tensor.dtype} {tuple(tensor.shape)}")
+    outcome: Dict[str, Any] = {"status": "fail" if wrong else "pass", "routers": len(names)}
+    if wrong:
+        outcome["reason"] = (
+            f"{wrong[0]}, not floating-point scores over {num_experts} experts"
+            f" ({len(wrong)} router hook(s) affected)"
+        )
+    return outcome
+
+
 def _consistency_parts(
     bridge: TransformerBridge,
     reference: nn.Module,
@@ -1318,6 +1354,7 @@ def _consistency_parts(
         "interventions": _check_interventions(
             bridge, reference, prompt, cache, reference_logits, max_interventions
         ),
+        "router_outputs": _check_router_outputs(bridge, cache),
     }
 
 

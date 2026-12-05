@@ -75,8 +75,9 @@ class TestFalconNewDecoderArchitecture:
     from num_kv_heads (multi_query is ignored), and ln_attn/ln_mlp unless
     num_ln_in_parallel_attn == 1."""
 
+    @pytest.mark.parametrize("bias", [False, True])
     @pytest.mark.parametrize("num_ln_in_parallel_attn", [None, 1])
-    def test_matches_hf_before_and_after_processing(self, num_ln_in_parallel_attn):
+    def test_matches_hf_before_and_after_processing(self, num_ln_in_parallel_attn, bias):
         torch.manual_seed(0)
         # multi_query keeps its default (True), as in the Falcon-40B config.
         config = FalconConfig(
@@ -87,6 +88,7 @@ class TestFalconNewDecoderArchitecture:
             vocab_size=64,
             new_decoder_architecture=True,
             num_ln_in_parallel_attn=num_ln_in_parallel_attn,
+            bias=bias,
             attn_implementation="eager",
         )
         # HF's decoder layer rewrites an unset num_ln_in_parallel_attn on the config it is

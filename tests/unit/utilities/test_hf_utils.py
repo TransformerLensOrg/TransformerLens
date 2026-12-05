@@ -252,10 +252,9 @@ class TestDownloadFileFromHf:
                 opened.append(handle)
             return handle
 
-        monkeypatch.setattr(builtins, "open", tracking_open)
-
-        result = hf_utils.download_file_from_hf("any/repo", "data.json")
-        monkeypatch.undo()
+        with monkeypatch.context() as patch:
+            patch.setattr(builtins, "open", tracking_open)
+            result = hf_utils.download_file_from_hf("any/repo", "data.json")
 
         assert result == {"ok": True}
         assert len(opened) == 1

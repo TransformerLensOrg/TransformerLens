@@ -46,6 +46,8 @@ class _LLaDAAttentionBridge(AttentionBridge):
 
     supports_split_qkv_fork: bool = False
     supports_attn_result: bool = True
+    computes_attention_itself: bool = True
+    fires_rotary_hooks: bool = True
 
     def set_original_component(self, original_component: torch.nn.Module) -> None:
         """Patch the owning block without registering it as a child module."""
@@ -98,10 +100,7 @@ class _LLaDAAttentionBridge(AttentionBridge):
 
         if bool(getattr(block.config, "rope", False)):
             q, k = cast(Any, block.rotary_emb)(q, k)
-        if hasattr(self, "hook_rot_q"):
-            q = self.hook_rot_q(q)
-        if hasattr(self, "hook_rot_k"):
-            k = self.hook_rot_k(k)
+        q, k = self._apply_rotary_hooks(q, k)
 
         key_len = k.shape[-2]
         if attention_bias is not None:

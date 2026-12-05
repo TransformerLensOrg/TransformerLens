@@ -5,7 +5,7 @@ This module contains the bridge component for transformer blocks.
 from __future__ import annotations
 
 import functools
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 import torch
 
@@ -21,7 +21,9 @@ VARIANT_SUBMODULE_NAMES: tuple[str, ...] = ("attn", "linear_attn", "mamba", "mix
 _VARIANT_SUBMODULE_SET: frozenset[str] = frozenset(VARIANT_SUBMODULE_NAMES)
 
 # Infrastructure modules excluded from submodule introspection.
-_BLOCK_INTERNAL_MODULES: frozenset[str] = frozenset({"hook_in", "hook_out", "_original_component"})
+_BLOCK_INTERNAL_MODULES: frozenset[str] = frozenset(
+    {"hook_in", "hook_out", "hook_mlp_in", "_original_component"}
+)
 
 # Norm-module prefixes excluded from layer_types() labels.
 _NORM_PREFIXES: tuple[str, ...] = ("ln", "layer_norm", "norm", "rms")
@@ -127,6 +129,19 @@ class BlockBridge(GeneralizedComponent):
         # blocks) when use_hook_mlp_in is set. See #1317.
         self.hook_mlp_in = HookPoint()
 
+    @staticmethod
+    def universal_submodules(modules: Mapping[str, Any]) -> List[str]:
+        """Names in a block's ``_modules`` that are neither a mixer, a norm, nor a hook."""
+        # Static so it also reads blocks that are not BlockBridges (SSM, opaque).
+        return [
+            name
+            for name, module in modules.items()
+            if name not in _VARIANT_SUBMODULE_SET
+            and name not in _BLOCK_INTERNAL_MODULES
+            and not name.startswith(_NORM_PREFIXES)
+            and not isinstance(module, HookPoint)
+        ]
+
     def _wire_ln1_module(self) -> None:
         """Keep the raw ln1 execution reference outside the ownership tree."""
         from transformer_lens.model_bridge.generalized_components.attention import (
@@ -176,18 +191,20 @@ class BlockBridge(GeneralizedComponent):
         # hook_mlp_in must capture the MLP-branch entry point: ln2's input on
         # pre-norm blocks, the MLP's own input on post-norm blocks (where ln2
         # follows the MLP and its input is the raw MLP output).
-        if self.mlp_reads_resid_directly:
-            capture_target = self.submodules.get("mlp") if self.submodules else None
-        else:
-            capture_target = self.submodules.get("ln2") if self.submodules else None
-        if (
-            capture_target is not None
-            and getattr(capture_target, "original_component", None) is not None
-        ):
+        capture_target = self._mlp_in_capture_target()
+        if capture_target is not None:
             handle = capture_target.register_forward_pre_hook(self._capture_mlp_in)
             self._capture_hook_handles.append(handle)
 
         self._capture_hooks_wired = True
+
+    def _mlp_in_capture_target(self) -> Optional[torch.nn.Module]:
+        """The submodule whose input feeds ``hook_mlp_in``; None when the block has none."""
+        key = "mlp" if self.mlp_reads_resid_directly else "ln2"
+        target = self.submodules.get(key) if self.submodules else None
+        if target is None or getattr(target, "original_component", None) is None:
+            return None
+        return target
 
     # Bound-method hooks (not closures): torch.compile traces them, and deepcopy rebinds them.
     def _capture_pre_ln1(self, _module: torch.nn.Module, args: tuple) -> None:

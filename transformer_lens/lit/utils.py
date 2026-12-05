@@ -18,6 +18,8 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+_NUMPY_FLOAT_DTYPES = (torch.float16, torch.float32, torch.float64)
+
 
 def check_lit_installed() -> bool:
     """Check if LIT (lit-nlp) is installed.
@@ -52,7 +54,11 @@ def tensor_to_numpy(
     if isinstance(tensor, np.ndarray):
         return tensor
     if isinstance(tensor, torch.Tensor):
-        return tensor.detach().cpu().numpy()
+        tensor = tensor.detach().cpu()
+        # NumPy has no bfloat16 or float8 dtypes.
+        if tensor.is_floating_point() and tensor.dtype not in _NUMPY_FLOAT_DTYPES:
+            tensor = tensor.float()
+        return tensor.numpy()
     raise TypeError(f"Expected torch.Tensor or np.ndarray, got {type(tensor)}")
 
 
@@ -88,7 +94,7 @@ def numpy_to_tensor(
 def get_tokens_from_model(
     model: Any,
     text: str,
-    prepend_bos: bool = True,
+    prepend_bos: Optional[bool] = None,
     truncate: bool = True,
     max_length: Optional[int] = None,
 ) -> Tuple[List[str], torch.Tensor]:
@@ -97,7 +103,7 @@ def get_tokens_from_model(
     Args:
         model: TransformerLens model with tokenizer.
         text: Input text to tokenize.
-        prepend_bos: Whether to prepend the BOS token.
+        prepend_bos: Whether to prepend the BOS token. None uses the model's default.
         truncate: Whether to truncate to max_length.
         max_length: Maximum sequence length.
 
@@ -226,17 +232,28 @@ def extract_embeddings_from_cache(
     return tensor_to_numpy(embeddings)
 
 
+def check_decoder_only_for_salience(model: Any) -> None:
+    """Raise ValueError for encoder-decoder models, which token salience does not support."""
+    config = getattr(getattr(model, "original_model", None), "config", None)
+    # `is True` so a mock's auto-created attribute does not count as encoder-decoder.
+    if getattr(config, "is_encoder_decoder", False) is True:
+        raise ValueError(
+            "Token salience is implemented for decoder-only models; encoder-decoder "
+            "models are not supported (the gradient would cover only the encoder input)"
+        )
+
+
 def compute_token_gradients(
     model: Any,
     text: str,
     target_idx: Optional[int] = None,
-    prepend_bos: bool = True,
+    prepend_bos: Optional[bool] = None,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], List[str]]:
     """Compute token-level gradients for salience.
 
-    Uses the gradient of the target logit with respect to raw token embeddings
-    to compute importance scores. The model's forward applies all subsequent
-    embedding processing, including positions, normalization, and scaling.
+    Uses the gradient of the target logit with respect to the embedding
+    component's output to compute importance scores. The model's forward applies
+    all subsequent processing, including positions and normalization.
 
     Args:
         model: TransformerLens model.
@@ -244,7 +261,7 @@ def compute_token_gradients(
         target_idx: Index of the target token. Its logit at the previous
                    position is the salience target. Negative values count
                    from the end. If None, uses the last token.
-        prepend_bos: Whether to prepend BOS token.
+        prepend_bos: Whether to prepend BOS token. None uses the model's default.
 
     Returns:
         Tuple of (grad_l2, grad_dot_input, tokens) where:
@@ -253,8 +270,10 @@ def compute_token_gradients(
         - tokens: List of token strings
 
     Raises:
-        ValueError: If target_idx does not point to a token after the first one.
+        ValueError: If the model is encoder-decoder, or target_idx does not point
+            to a token after the first one.
     """
+    check_decoder_only_for_salience(model)
     # Tokenize
     tokens, token_ids = get_tokens_from_model(model, text, prepend_bos=prepend_bos)
     token_ids = token_ids.unsqueeze(0).to(model.cfg.device)
@@ -284,11 +303,16 @@ def compute_token_gradients(
 
         # Get target logit and compute gradient
         target_logit = logits[0, target_idx - 1, token_ids[0, target_idx]]
-        target_logit.backward()
+        # autograd.grad, unlike backward(), leaves no .grad buffers on the model's parameters.
+        embed_grad = (
+            None
+            if input_embeds is None
+            else torch.autograd.grad(target_logit, input_embeds, allow_unused=True)[0]
+        )
 
-    if input_embeds is None or input_embeds.grad is None:
+    if input_embeds is None or embed_grad is None:
         raise RuntimeError("embed.hook_out did not run, so no embedding gradient was captured")
-    gradients = input_embeds.grad[0]  # [seq_len, d_model]
+    gradients = embed_grad[0]  # [seq_len, d_model]
 
     # Compute gradient L2 norm per token
     grad_l2 = torch.norm(gradients, dim=-1)  # [seq_len]

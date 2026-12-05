@@ -38,7 +38,9 @@ from transformer_lens.utilities.multi_gpu import (
     count_unique_devices,
     find_embedding_device,
     find_misplaced_modules,
+    first_parameter_device,
     is_mixed_offload_gpu,
+    maybe_cast_floating_buffers,
     maybe_cast_floating_params,
     model_floating_dtype,
     place_on_device,
@@ -139,7 +141,8 @@ def boot(
             ``hf_model`` skips this routing.
         hf_config_overrides: Optional overrides applied to the HuggingFace config before model load.
         device: The device to use. If None, will be determined automatically. Mutually exclusive
-            with ``device_map``.
+            with ``device_map``. An explicit device moves a pre-loaded ``hf_model`` unless a
+            ``device_map`` or quantizer owns its placement.
         dtype: The dtype to load or cast the model to. ``None`` means float32 for a fresh
             load and, for a pre-loaded ``hf_model``, the dtype it already has. After boot,
             ``cfg.dtype`` reports the parameters' actual dtype.
@@ -402,11 +405,13 @@ def boot(
         # never fire. An explicit adapter/user choice wins, matching the load path above.
         if getattr(adapter.cfg, "attn_implementation", None) is None:
             force_eager_attention(hf_model)
-        # Only an explicit dtype casts; the default means "as loaded". The helper skips
+        # Only an explicit dtype casts; the default means "as loaded". The helpers skip
         # quantized models, whose dtype is the quantizer's to choose. Cast before moving,
-        # so a narrower dtype is what reaches the device.
+        # so a narrower dtype is what reaches the device, and buffers too, or a float64
+        # buffer cannot reach MPS.
         if requested_dtype is not None:
             maybe_cast_floating_params(hf_model, requested_dtype)
+            maybe_cast_floating_buffers(hf_model, requested_dtype)
         # An explicit device moves the model unless a device_map or quantizer owns its
         # placement, where a conflicting request is an error rather than a recorded lie.
         if device is not None:
@@ -421,20 +426,25 @@ def boot(
         prepared_config = model_kwargs.get("config", hf_config)
         # Build in the requested dtype, as from_pretrained does on the weights path, so
         # buffers created at init (e.g. XGLM's sinusoidal table) follow it too
+        init_kwargs = {"dtype": dtype, "attn_implementation": model_kwargs["attn_implementation"]}
         with contextlib.redirect_stdout(None):
-            hf_model = model_class.from_config(prepared_config, dtype=dtype, **from_config_kwargs)
+            if isinstance(model_class, type) and issubclass(model_class, PreTrainedModel):
+                # A concrete class has no from_config; _from_config is what the Auto one calls.
+                hf_model = model_class._from_config(prepared_config, **init_kwargs)
+            else:
+                hf_model = model_class.from_config(
+                    prepared_config, **init_kwargs, **from_config_kwargs
+                )
         # Match the weights path: from_pretrained returns an eval-mode model, from_config doesn't
         hf_model.eval()
         maybe_cast_floating_params(hf_model, dtype)
         # Moved once the bridge is built: splitting fused QKV at boot reads the weight values,
-        # which a meta-device model doesn't have. from_config builds on the CPU, so a CPU
-        # target needs no move. device_map stays unapplied.
-        if (
-            resolved_device_map is None
-            and device is not None
-            and torch.device(device) != torch.device("cpu")
-        ):
-            no_weights_device = device
+        # which a meta-device model doesn't have. The model is built on torch's default
+        # device, which need not be the CPU. device_map stays unapplied.
+        if resolved_device_map is None and device is not None:
+            built_on = first_parameter_device(hf_model) or torch.get_default_device()
+            if built_on != torch.device(device):
+                no_weights_device = device
     else:
         # Only Auto classes resolve remote code, so only they accept code_revision;
         # a concrete PreTrainedModel subclass rejects it with a TypeError. The pin

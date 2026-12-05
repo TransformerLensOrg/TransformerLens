@@ -510,10 +510,6 @@ def test_block_and_embedding_forwards_reuse_cached_signature(monkeypatch):
     assert not any(module in wrapped for module in seen)
 
 
-if __name__ == "__main__":
-    pytest.main([__file__])
-
-
 def test_call_skips_align_module_device_when_not_offloaded(monkeypatch):
     import transformer_lens.model_bridge.generalized_components.base as base
 
@@ -541,3 +537,7 @@ def test_bridge_over_closure_forward_pickles():
     component.set_original_component(ClosureForwardComponent())
     restored = pickle.loads(pickle.dumps(component))
     assert isinstance(restored.original_component, ClosureForwardComponent)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__])

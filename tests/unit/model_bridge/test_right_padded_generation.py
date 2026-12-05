@@ -4,7 +4,13 @@ import pytest
 import torch
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
-from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
+from transformers import (
+    GPT2Config,
+    GPT2LMHeadModel,
+    LlamaConfig,
+    LlamaForCausalLM,
+    PreTrainedTokenizerFast,
+)
 
 from transformer_lens.model_bridge.sources import build_bridge_from_module
 
@@ -31,16 +37,56 @@ def _options(cached):
     )
 
 
+@pytest.fixture(scope="module")
+def llama_bridge():
+    cfg = LlamaConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+    )
+    cfg._attn_implementation = "eager"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        model = LlamaForCausalLM(cfg).eval()
+    return build_bridge_from_module(
+        model, "LlamaForCausalLM", hf_config=cfg, dtype=torch.float32, device="cpu"
+    ).eval()
+
+
+def _explicit_positions(kind, mask):
+    real = mask.cumsum(dim=-1) + 6
+    if kind == "repeat":
+        return real
+    if kind == "arange":
+        return torch.arange(mask.shape[1])[None] + 6
+    pad_values = torch.tensor([[0, 13, 25, 1, 20]]).expand_as(mask)
+    return torch.where(mask.bool(), real, pad_values)
+
+
 @pytest.mark.parametrize("cached", [False, True])
 @pytest.mark.parametrize("batched", [False, True])
-@pytest.mark.parametrize("explicit_positions", [False, True])
-def test_padded_generation_matches_unpadded(bridge, cached, batched, explicit_positions):
+@pytest.mark.parametrize(
+    "explicit_positions, model",
+    [
+        (None, "bridge"),
+        ("repeat", "bridge"),
+        ("arange", "bridge"),
+        ("arbitrary", "bridge"),
+        ("arange", "llama_bridge"),
+        ("arbitrary", "llama_bridge"),
+    ],
+)
+def test_padded_generation_matches_unpadded(request, cached, batched, explicit_positions, model):
+    bridge = request.getfixturevalue(model)
     padded = torch.tensor([[2, 3, 4, 0, 0], [7, 8, 0, 0, 0], [1, 2, 3, 4, 5]])
     mask = torch.tensor([[1, 1, 1, 0, 0], [1, 1, 0, 0, 0], [1, 1, 1, 1, 1]])
     if not batched:
         padded, mask = padded[:1], mask[:1]
     opts = _options(cached)
-    positions = mask.cumsum(dim=-1) + 6 if explicit_positions else None
+    positions = _explicit_positions(explicit_positions, mask) if explicit_positions else None
     result = bridge.generate(
         padded,
         attention_mask=mask,
@@ -51,7 +97,9 @@ def test_padded_generation_matches_unpadded(bridge, cached, batched, explicit_po
     assert torch.equal(result.sequences[:, : padded.shape[1]], padded)
     assert len(result.logits) == 3
     for row, valid in enumerate(mask.bool()):
-        row_positions = positions[row : row + 1, valid] if positions is not None else None
+        row_positions = (
+            positions.expand_as(mask)[row : row + 1, valid] if positions is not None else None
+        )
         reference = bridge.generate(
             padded[row : row + 1, valid],
             position_ids=row_positions,

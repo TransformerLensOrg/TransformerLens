@@ -60,6 +60,20 @@ CASES = {
             **_SHARED,
         ),
     ),
+    # Greedy picks EOS at the second step, so the reference must not suppress it.
+    "stablelm": (
+        "StableLmForCausalLM",
+        "stablelm",
+        dict(
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=64,
+            **_SHARED,
+        ),
+    ),
 }
 PROMPT = torch.tensor([[5, 17, 42, 9, 77, 31]])
 NEW_TOKENS = 6
@@ -117,15 +131,17 @@ def _build(architecture, model_type, kwargs):
         for param in model.parameters():
             param.add_(0.2 * torch.randn_like(param))
     reference = copy.deepcopy(model)
+    # Never stop and never suppress a token: the bridge side only ignores EOS.
+    reference.generation_config.eos_token_id = None
     bridge = build_bridge_from_module(model, architecture, hf_config=hf_config).eval()
     return reference, bridge
 
 
 def _hf_greedy(reference):
     with torch.no_grad():
-        return reference.generate(
-            PROMPT, max_new_tokens=NEW_TOKENS, min_new_tokens=NEW_TOKENS, do_sample=False
-        )[0, PROMPT.shape[1] :].tolist()
+        return reference.generate(PROMPT, max_new_tokens=NEW_TOKENS, do_sample=False)[
+            0, PROMPT.shape[1] :
+        ].tolist()
 
 
 def _bridge_greedy(bridge, use_cache):
@@ -191,6 +207,7 @@ def test_t5_cached_generation_matches_uncached_and_hf():
     )
     torch.manual_seed(0)
     model = T5ForConditionalGeneration(hf_config).eval()
+    model.generation_config.eos_token_id = None
     with torch.no_grad():
         for param in model.parameters():
             param.add_(0.5 * torch.randn_like(param))
@@ -200,9 +217,9 @@ def test_t5_cached_generation_matches_uncached_and_hf():
         model, "T5ForConditionalGeneration", hf_config=hf_config
     ).eval()
     with torch.no_grad():
-        hf_tokens = reference.generate(
-            source, max_new_tokens=NEW_TOKENS, min_new_tokens=NEW_TOKENS, do_sample=False
-        )[0].tolist()
+        hf_tokens = reference.generate(source, max_new_tokens=NEW_TOKENS, do_sample=False)[
+            0
+        ].tolist()
     generated = {}
     for use_cache in (True, False):
         with torch.no_grad():
@@ -210,7 +227,6 @@ def test_t5_cached_generation_matches_uncached_and_hf():
             tokens = bridge.original_model.generate(
                 source,
                 max_new_tokens=NEW_TOKENS,
-                min_new_tokens=NEW_TOKENS,
                 do_sample=False,
                 use_cache=use_cache,
             )

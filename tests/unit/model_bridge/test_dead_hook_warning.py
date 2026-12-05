@@ -1,7 +1,7 @@
 """run_with_hooks and hooks() warn once per run about forward hooks that never fired.
 
 A hook can attach to a hook point the forward pass never reaches; the caller then reads
-or edits nothing and nothing says so. Each test pairs the silence it checks with a dead
+or edits nothing and nothing says so. Each test that checks a silence pairs it with a dead
 hook that must be named, so none can pass by the warning simply not existing.
 """
 
@@ -181,8 +181,8 @@ def test_cache_callbacks_backward_hooks_and_unrun_contexts_are_not_reported(brid
     assert not _dead_hook_warnings(quiet)
 
 
-def test_codegen_split_qkv_hook_fires_and_only_the_dead_hook_is_reported() -> None:
-    """CodeGen with `use_split_qkv_input` feeds `hook_q_input`; only a hook no forward pass reaches is named."""
+def test_codegen_refuses_hook_mlp_in_instead_of_leaving_a_dead_hook() -> None:
+    """CodeGen's parallel block has no ln2, so enabling `hook_mlp_in` raises rather than never firing."""
     settings: dict[str, Any] = dict(
         vocab_size=128,
         n_embd=64,
@@ -196,21 +196,42 @@ def test_codegen_split_qkv_hook_fires_and_only_the_dead_hook_is_reported() -> No
     )
     config = CodeGenConfig(**settings)
     codegen = _bridge("CodeGenForCausalLM", config)
-    codegen.set_use_split_qkv_input(True)
-    codegen.blocks[0].hook_off_path = HookPoint()
-    codegen.clear_hook_registry()
-    codegen._initialize_hook_registry()
-    assert DEAD in codegen.hook_dict
+    with pytest.raises(NotImplementedError, match="mlp.hook_in"):
+        codegen.set_use_hook_mlp_in(True)
+    assert codegen.cfg.use_hook_mlp_in is False
 
-    fired: list[str] = []
 
-    def _record(tensor: torch.Tensor, *, hook: Any) -> None:
-        fired.append(hook.name)
-
-    with pytest.warns(UserWarning, match="never fired") as records:
-        codegen.run_with_hooks(
-            TOKENS, fwd_hooks=[("blocks.0.hook_q_input", _record), (DEAD, _keep)]
-        )
+def test_a_rejected_reentry_is_not_counted_as_a_run(bridge: Any) -> None:
+    with torch.no_grad():
+        _, cache = bridge.run_with_cache(TOKENS)
+        with pytest.warns(UserWarning, match="never fired") as records:
+            with bridge.hooks(fwd_hooks=[(DEAD, _keep), ("blocks.2.hook_resid_post", _keep)]):
+                bridge(TOKENS, stop_at_layer=1)
+                with pytest.raises(ValueError):
+                    bridge(cache["blocks.0.hook_in"], start_at_layer=99)
     (message,) = _dead_hook_warnings(records)
-    assert DEAD in message and "blocks.0.hook_q_input" not in message
-    assert "blocks.0.hook_q_input" in fired
+    assert DEAD in message and "blocks.2" not in message
+
+
+def test_a_dead_hook_outside_blocks_and_embedding_is_named_on_a_full_run(bridge: Any) -> None:
+    dead = "ln_final.hook_off_path"
+    bridge.ln_final.hook_off_path = HookPoint()
+    bridge.clear_hook_registry()
+    bridge._initialize_hook_registry()
+    with pytest.warns(UserWarning, match="never fired") as records:
+        with bridge.hooks(fwd_hooks=[("ln_final.hook_out", _keep), (dead, _keep)]):
+            bridge(TOKENS)
+    (message,) = _dead_hook_warnings(records)
+    assert dead in message and "ln_final.hook_out" not in message
+
+
+def test_a_dead_embedding_hook_is_named_on_a_stopped_token_run(bridge: Any) -> None:
+    dead = "embed.hook_off_path"
+    bridge.embed.hook_off_path = HookPoint()
+    bridge.clear_hook_registry()
+    bridge._initialize_hook_registry()
+    with pytest.warns(UserWarning, match="never fired") as records:
+        with bridge.hooks(fwd_hooks=[(dead, _keep), ("blocks.2.hook_resid_post", _keep)]):
+            bridge(TOKENS, stop_at_layer=1)
+    (message,) = _dead_hook_warnings(records)
+    assert dead in message and "blocks.2" not in message

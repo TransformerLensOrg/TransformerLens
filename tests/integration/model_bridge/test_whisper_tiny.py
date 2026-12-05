@@ -594,6 +594,77 @@ class TestWhisperTinyLanguageAndTimestamps:
         prefix = bridge.tokenizer.prefix_tokens
         assert tokens[:, : len(prefix)].tolist() == [prefix] * 2
 
+    def test_tokenizer_prefix_with_timestamps(self, multilingual_pair, clips):
+        """English: the tokenizer derives language ids from Whisper's full language list,
+        which only lines up with this vocab for <|en|>."""
+        bridge, reference = multilingual_pair
+        bridge.tokenizer.set_prefix_tokens(language="english", task="transcribe")
+        prompt = _ids(bridge, "<|startoftranscript|>", "<|en|>", "<|transcribe|>")
+        tokens = bridge.generate(
+            clips, do_sample=False, max_new_tokens=6, verbose=False, return_timestamps=True
+        )
+        expected = _hf_whisper_generate(
+            reference, clips, language="en", task="transcribe", return_timestamps=True
+        )
+        assert tokens[:, : len(prompt)].tolist() == [prompt] * 2
+        assert tokens[:, len(prompt) :].tolist() == expected.tolist()
+
+    def test_forced_prompt_with_timestamps(self, multilingual_pair, clips):
+        """Older fine-tunes force <|notimestamps|>; return_timestamps drops it, as in HF."""
+        bridge, reference = multilingual_pair
+        fr, translate, notimestamps = _ids(bridge, "<|fr|>", "<|translate|>", "<|notimestamps|>")
+        for model in (bridge.original_model, reference):
+            model.generation_config.forced_decoder_ids = [
+                [1, fr],
+                [2, translate],
+                [3, notimestamps],
+            ]
+        prompt = _ids(bridge, "<|startoftranscript|>", "<|fr|>", "<|translate|>")
+        self._check(bridge, reference, clips, [prompt] * 2, return_timestamps=True)
+
+    def _configure(self, bridge, reference, **config):
+        """A fine-tuned checkpoint's generation config, legacy forced ids included."""
+        transcribe = _ids(bridge, "<|transcribe|>")[0]
+        for model in (bridge.original_model, reference):
+            model.generation_config.forced_decoder_ids = [[1, None], [2, transcribe]]
+            for key, value in config.items():
+                setattr(model.generation_config, key, value)
+
+    def test_generation_config_language_and_task(self, multilingual_pair, clips):
+        """The configured language replaces detection, which would pick <|en|> here."""
+        bridge, reference = multilingual_pair
+        fr = _ids(bridge, "<|fr|>")[0]
+        assert fr not in reference.detect_language(input_features=clips).tolist()
+        self._configure(bridge, reference, language="<|fr|>", task="translate")
+        prompt = _ids(
+            bridge, "<|startoftranscript|>", "<|fr|>", "<|translate|>", "<|notimestamps|>"
+        )
+        self._check(bridge, reference, clips, [prompt] * 2)
+
+    def test_generation_config_return_timestamps(self, multilingual_pair, clips):
+        bridge, reference = multilingual_pair
+        self._configure(bridge, reference, language="<|en|>", return_timestamps=True)
+        prompt = _ids(bridge, "<|startoftranscript|>", "<|en|>", "<|transcribe|>")
+        self._check(bridge, reference, clips, [prompt] * 2)
+
+    def test_kwargs_override_generation_config(self, multilingual_pair, clips):
+        bridge, reference = multilingual_pair
+        self._configure(
+            bridge, reference, language="<|fr|>", task="translate", return_timestamps=True
+        )
+        prompt = _ids(
+            bridge, "<|startoftranscript|>", "<|en|>", "<|transcribe|>", "<|notimestamps|>"
+        )
+        self._check(
+            bridge,
+            reference,
+            clips,
+            [prompt] * 2,
+            language="en",
+            task="transcribe",
+            return_timestamps=False,
+        )
+
     @pytest.mark.parametrize(
         "kwargs, message",
         [

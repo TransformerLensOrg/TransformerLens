@@ -131,11 +131,14 @@ def test_pattern_rows_leave_mass_for_the_sink(bridge):
         assert (row_sums < 1.0).all(), f"layer {layer}: a pattern row ignored the sink's share"
 
 
-def test_compatibility_mode_keeps_log_probs_with_value_biases():
+# 4 K/V heads is plain multi-head attention, so the benchmark's GQA skip cannot apply.
+@pytest.mark.parametrize("num_key_value_heads", [2, 4])
+def test_compatibility_mode_keeps_log_probs_with_value_biases(num_key_value_heads):
     """Sinks keep part of every softmax row, so a head's value bias reaches its output
     scaled by (1 - sink weight), which differs per position: folding it into o_proj's
     bias, as if the rows summed to 1, changes the predictions."""
     config = _tiny_config()
+    config.num_key_value_heads = num_key_value_heads
     config._attn_implementation = "eager"
     torch.manual_seed(0)
     hf = GptOssForCausalLM(config).eval()
