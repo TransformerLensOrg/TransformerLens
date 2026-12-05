@@ -165,9 +165,6 @@ class ActivationCache:
         self.has_batch_dim = has_batch_dim
         self.has_embed = "hook_embed" in self.cache_dict
         self.has_pos_embed = "hook_pos_embed" in self.cache_dict
-        # Shortformer positions feed each layer's queries and keys, never the residual stream.
-        if getattr(getattr(model, "cfg", None), "positional_embedding_type", None) == "shortformer":
-            self.has_pos_embed = False
         # The prompt's own token ids, set by run_with_cache. Gemma swaps image and audio
         # placeholders for padding before embedding, so `embed.hook_in` no longer shows them.
         self.input_ids: Optional[torch.Tensor] = None
