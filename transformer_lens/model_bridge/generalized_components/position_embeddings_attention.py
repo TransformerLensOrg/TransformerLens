@@ -467,6 +467,7 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
         if position_embeddings is not None:
             position_embeddings = self._apply_position_embedding_hooks(position_embeddings)
             cos, sin = position_embeddings
+            q_dtype, k_dtype = query_states.dtype, key_states.dtype
             apply_rotary_pos_emb: Callable[..., tuple[torch.Tensor, torch.Tensor]]
             if getattr(self.config, "rotary_interleaved_cos_sin", False):
                 # Cohere convention: adjacent pairs, cos/sin already interleaved.
@@ -500,6 +501,8 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
                 key_states = torch.cat([k_rot, k_pass], dim=-1)
             else:
                 query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+            # fp32 cos/sin (OLMo) would promote q/k; HF casts them back to the input dtype.
+            query_states, key_states = query_states.to(q_dtype), key_states.to(k_dtype)
 
         # Ministral-3's llama-4 query scale: HF multiplies Q by
         # 1 + beta*log(1 + floor(pos/original_max)) right after RoPE.

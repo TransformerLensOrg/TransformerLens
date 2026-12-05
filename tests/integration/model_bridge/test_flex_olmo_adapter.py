@@ -33,13 +33,17 @@ def tiny_flex_olmo_config() -> FlexOlmoConfig:
     )
 
 
-def tiny_flex_olmo_bridge() -> tuple[TransformerBridge, FlexOlmoForCausalLM]:
+def tiny_flex_olmo_bridge(
+    dtype: torch.dtype = torch.float32,
+) -> tuple[TransformerBridge, FlexOlmoForCausalLM]:
     torch.manual_seed(42)
     cfg = tiny_flex_olmo_config()
     hf_reference = FlexOlmoForCausalLM(cfg).eval()
     hf_reference.config._attn_implementation = "eager"
     hf_model = FlexOlmoForCausalLM(copy.deepcopy(cfg)).eval()
     hf_model.load_state_dict(hf_reference.state_dict())
+    hf_reference.to(dtype)
+    hf_model.to(dtype)
     bridge = build_bridge_from_module(
         hf_model,
         "FlexOlmoForCausalLM",
@@ -67,6 +71,15 @@ class TestFlexOlmoBridge:
             hf_out = hf_reference(input_ids=input_ids).logits
         max_diff = (bridge_out - hf_out).abs().max().item()
         assert max_diff < 1e-4, f"Bridge vs HF max diff = {max_diff}"
+
+    def test_bfloat16_forward_matches_hf(self) -> None:
+        # FlexOlmo's rotary returns fp32 cos/sin; HF casts the rotated q/k back to bf16.
+        bridge, hf_reference = tiny_flex_olmo_bridge(torch.bfloat16)
+        input_ids = torch.randint(0, 128, (1, 12))
+        with torch.no_grad():
+            hf_out = hf_reference(input_ids=input_ids).logits
+            torch.testing.assert_close(bridge(input_ids), hf_out, rtol=0, atol=0)
+            torch.testing.assert_close(bridge(input_ids, use_cache=False), hf_out, rtol=0, atol=0)
 
     def test_run_with_cache_populates_moe_hooks(self) -> None:
         bridge, _ = tiny_flex_olmo_bridge()
