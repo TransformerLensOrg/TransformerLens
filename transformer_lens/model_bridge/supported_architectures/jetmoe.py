@@ -105,7 +105,8 @@ class _JetMoeAttentionBridge(AttentionBridge):
         except KeyError as e:
             raise KeyError(f"'{router_key}' is not in the cache. {fix}") from e
         # Router logits are [batch * pos, num_experts]; a position slice cuts or skips them.
-        if logits.shape[0] != z.shape[:-2].numel() or logits.shape[-1] != moa.num_experts:
+        tokens = z.shape[:-2].numel()
+        if logits.shape[:-1].numel() != tokens or logits.shape[-1] != moa.num_experts:
             raise KeyError(
                 f"'{router_key}' has shape {tuple(logits.shape)}, but hook_z "
                 f"{tuple(z.shape)} needs one row of {moa.num_experts} logits per token. {fix}"

@@ -387,14 +387,18 @@ class GeneralizedComponent(nn.Module):
             hook_fn: Function to call at this hook point
             hook_name: Name of the hook point (defaults to "output")
         """
-        if hook_name == "output":
-            self.hook_out.add_hook(hook_fn)
-        elif hook_name == "input":
-            self.hook_in.add_hook(hook_fn)
-        else:
+        if hook_name not in ("output", "input"):
             raise ValueError(
                 f"Hook name '{hook_name}' not supported. Supported names are 'output' and 'input'."
             )
+        attribute = "hook_out" if hook_name == "output" else "hook_in"
+        hook_point = getattr(self, attribute, None)
+        # Components drop a hook point that no forward path can fire.
+        if hook_point is None:
+            raise ValueError(
+                f"{type(self).__name__} '{self.name}' has no {attribute}: nothing fires there."
+            )
+        hook_point.add_hook(hook_fn)
 
     def remove_hooks(self, hook_name: str | None = None) -> None:
         """Remove hooks (HookedTransformer-compatible interface).
@@ -402,17 +406,19 @@ class GeneralizedComponent(nn.Module):
         Args:
             hook_name: Name of the hook point to remove. If None, removes all hooks.
         """
-        if hook_name is None:
-            self.hook_in.remove_hooks(dir="both")
-            self.hook_out.remove_hooks(dir="both")
-        elif hook_name == "output":
-            self.hook_out.remove_hooks(dir="both")
-        elif hook_name == "input":
-            self.hook_in.remove_hooks(dir="both")
-        else:
+        attributes = {
+            None: ("hook_in", "hook_out"),
+            "output": ("hook_out",),
+            "input": ("hook_in",),
+        }
+        if hook_name not in attributes:
             raise ValueError(
                 f"Hook name '{hook_name}' not supported. Supported names are 'output' and 'input'."
             )
+        for attribute in attributes[hook_name]:
+            hook_point = getattr(self, attribute, None)
+            if hook_point is not None:
+                hook_point.remove_hooks(dir="both")
 
     def set_processed_weights(
         self, weights: Dict[str, torch.Tensor], verbose: bool = False

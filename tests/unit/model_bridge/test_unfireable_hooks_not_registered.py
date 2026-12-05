@@ -155,6 +155,13 @@ def test_fused_qkv_projection_keeps_its_weight_but_offers_no_hooks(gpt2: Any) ->
     _assert_fires(gpt2, "blocks.0.attn.hook_q")
 
 
+def test_component_hook_methods_handle_a_dropped_hook_point(llama: Any, gpt2: Any) -> None:
+    for component in (llama.rotary_emb, gpt2.blocks[0].attn.qkv):
+        component.remove_hooks()
+        with pytest.raises(ValueError, match="has no hook_out"):
+            component.add_hook(lambda tensor, hook: tensor)
+
+
 def test_hookless_qkv_survives_state_dict_deepcopy_and_pickle(gpt2: Any) -> None:
     with torch.no_grad():
         expected = gpt2(TOKENS)
