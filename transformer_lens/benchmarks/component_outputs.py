@@ -198,13 +198,14 @@ class BenchmarkReport:
 
 
 def _is_ssm_mixer_internal(component_path: str) -> bool:
-    """True for a submodule *inside* an SSM/recurrent mixer slot (``.mixer``/``.linear_attn``).
+    """True for a submodule *inside* an SSM/recurrent mixer slot (``.mixer``/``.linear_attn``,
+    or Falcon-H1's ``.mamba``, which sits beside ``.attn`` in the same block).
 
     Such submodules wrap the identical HF module (parity is covered by forward_pass_logits)
     and take SSM-internal shapes, not the ``[b, seq, d_model]`` residual the isolated harness
     feeds — so they are skipped. The mixer node itself (path ending in the slot) is not.
     """
-    return any(slot in component_path.split(".")[:-1] for slot in ("mixer", "linear_attn"))
+    return any(slot in component_path.split(".")[:-1] for slot in ("mixer", "linear_attn", "mamba"))
 
 
 class ComponentBenchmarker:
@@ -311,8 +312,14 @@ class ComponentBenchmarker:
         results: List[ComponentTestResult] = []
 
         # Block-type components that need to be tested recursively by layer
-        # (they are ModuleLists that don't have direct forward methods)
+        # (they are ModuleLists that don't have direct forward methods). Found by
+        # structure as well as by name: Huginn registers prelude / core_block / coda.
         block_components = {"blocks", "encoder_blocks", "decoder_blocks", "L_blocks", "H_blocks"}
+        block_components |= {
+            name
+            for name in component_mapping
+            if isinstance(getattr(self.bridge_model, name, None), torch.nn.ModuleList)
+        }
 
         # Test top-level components (embed, pos_embed, ln_final, unembed)
         for comp_name, component in component_mapping.items():
@@ -400,6 +407,7 @@ class ComponentBenchmarker:
             skip_components: Optional list of component paths to skip
         """
         skip_components = skip_components or []
+        path_last = component_path.split(".")[-1]
 
         # Skip if in skip list
         if component_path in skip_components:
@@ -409,6 +417,11 @@ class ComponentBenchmarker:
         # synthesized probes, e.g. fused top-k routers).
         skip_suffixes = tuple(getattr(self.adapter, "component_test_skip_suffixes", ()))
         if any(component_path.endswith(suffix) for suffix in skip_suffixes):
+            return
+
+        # A component with no hook_in is off the forward path (a fused QKV projection
+        # read only to split q/k/v at boot); running it alone would test nothing a user sees.
+        if not hasattr(component, "hook_in"):
             return
 
         # SSM/recurrent mixer internal submodules can't be tested in isolation (see
@@ -426,7 +439,8 @@ class ComponentBenchmarker:
         # residual; transformers 5.x fused MoE experts need router indices/weights);
         # full-model forward_pass_logits already covers their parity. Fetch the
         # layer-bound component since the per-block template's original_component is None.
-        if "mlp" in component_path:
+        # Gemma 4 mounts its fused experts on the block (blocks.N.experts), not under mlp.
+        if "mlp" in component_path or component_path.split(".")[-1] == "experts":
             import inspect
 
             try:
@@ -472,7 +486,8 @@ class ComponentBenchmarker:
         # attention in isolation (missing position_embeddings, attention_mask, etc.) and
         # PLE submodules receive per-layer inputs at a different dimension than hidden_states.
         _is_delegated = self._is_delegated_block()
-        if _is_delegated and "attn" in component_path:
+        # DeepSeek-V4's attn_hc is a stream mixer that sits before attention, not part of it.
+        if _is_delegated and "attn" in component_path and path_last != "attn_hc":
             return
         if _is_delegated and any(
             name in component_path
@@ -640,6 +655,10 @@ class ComponentBenchmarker:
                     or "mlp" in component_path
                     or "rotary" in component_path
                     or "conv" in component_path
+                    # RecurrentGemma's temporal block needs position_ids beside the residual.
+                    or component_path.endswith(".mixer")
+                    # DeepSeek-V4's final collapse reads the 4-D stream stack.
+                    or component_path == "hc_head"
                 )
                 and hasattr(bridge_component, "get_random_inputs")
                 and callable(getattr(bridge_component, "get_random_inputs"))
@@ -659,6 +678,7 @@ class ComponentBenchmarker:
                     self._add_direct_attention_mask_if_needed(
                         shared_inputs, hf_component, batch_size, seq_len
                     )
+                    self._match_cross_attention_kwargs(shared_inputs, hf_component)
 
                 # Override position_embeddings with correct values from HF model's rotary_emb
                 # This is needed for models with partial RoPE or non-standard rotary dims
@@ -773,7 +793,9 @@ class ComponentBenchmarker:
         seq_len: int,
     ) -> None:
         """Add a causal mask for direct HF attention calls that need parent context."""
-        if "attention_mask" in shared_inputs:
+        # An explicit None (MLA probes) still leaves eager HF attention unmasked, i.e.
+        # bidirectional, while the bridge synthesizes a causal mask.
+        if shared_inputs.get("attention_mask") is not None:
             return
         hidden_states = shared_inputs.get("hidden_states")
         if not isinstance(hidden_states, torch.Tensor):
@@ -795,6 +817,32 @@ class ComponentBenchmarker:
             dtype=hidden_states.dtype,
         )
         shared_inputs["attention_mask"] = attention_mask.masked_fill(~causal_mask, min_dtype)
+
+    @staticmethod
+    def _match_cross_attention_kwargs(shared_inputs: Dict[str, Any], hf_component: Any) -> None:
+        """Rename the cross-attention probe to the HF module's own keyword.
+
+        Bart-style modules take an optional ``key_value_states``; T5Gemma's takes a
+        required ``encoder_hidden_states`` plus a required ``attention_mask``.
+        """
+        if "key_value_states" not in shared_inputs:
+            return
+        import inspect
+
+        try:
+            params = inspect.signature(hf_component.forward).parameters
+        except (TypeError, ValueError):
+            return
+        if "key_value_states" in params or "encoder_hidden_states" not in params:
+            return
+        shared_inputs["encoder_hidden_states"] = shared_inputs.pop("key_value_states")
+        mask_param = params.get("attention_mask")
+        if (
+            mask_param is not None
+            and mask_param.default is inspect.Parameter.empty
+            and "attention_mask" not in shared_inputs
+        ):
+            shared_inputs["attention_mask"] = None
 
     def _run_component(
         self,
@@ -928,11 +976,32 @@ class ComponentBenchmarker:
             return component(test_input)
         else:
             # Standard components (MLP, LayerNorm, etc.)
+            test_input = self._fit_probe_to_declared_width(component, test_input)
             try:
                 return component(test_input)
             except TypeError:
                 # Try with hidden_states kwarg
                 return component(hidden_states=test_input)
+
+    @staticmethod
+    def _fit_probe_to_declared_width(component: Any, test_input: torch.Tensor) -> torch.Tensor:
+        """Resize the probe's last dim to the width the component's first linear declares.
+
+        Conditioning-path projections (BD3LM's ``sigma_map`` and ``adaln_modulation``)
+        read a timestep or condition embedding, not the d_model residual. Both sides
+        get the same deterministic resize, so the comparison still shares one input.
+        """
+        module = getattr(component, "original_component", None)
+        if module is None:
+            module = component
+        if isinstance(module, torch.nn.Sequential) and len(module) > 0:
+            module = module[0]
+        width = getattr(module, "in_features", None)
+        current = test_input.shape[-1]
+        if not isinstance(width, int) or width == current:
+            return test_input
+        repeats = -(-width // current)
+        return test_input.repeat(*([1] * (test_input.ndim - 1)), repeats)[..., :width]
 
     def _get_test_input_for_component(
         self, component_path: str, test_inputs: Dict[str, torch.Tensor]
@@ -1049,11 +1118,12 @@ def benchmark_model(
 
     # Load models
     print(f"Loading models: {model_name}")
-    bridge_model = TransformerBridge.boot_transformers(model_name, device=device)  # type: ignore[attr-defined]
+    bridge_model = TransformerBridge.boot_transformers(model_name, device=device)
 
     # Load HF model with same attn_implementation as bridge model (if specified)
     # This ensures numerical consistency between bridge and HF models
-    hf_kwargs = {"device_map": device}
+    # transformers 5 otherwise loads a bf16-stored checkpoint in bf16 against the fp32 bridge.
+    hf_kwargs: Dict[str, Any] = {"device_map": device, "dtype": torch.float32}
     if (
         hasattr(bridge_model.adapter.cfg, "attn_implementation")
         and bridge_model.adapter.cfg.attn_implementation is not None

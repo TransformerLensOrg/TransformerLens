@@ -127,8 +127,12 @@ class OlmoHybridArchitectureAdapter(ArchitectureAdapter):
         dtype: Any,
     ) -> Any:
         """OLMo Hybrid keeps per-layer q/k/v conv states in its own cache class."""
-        from transformers.models.olmo_hybrid.modeling_olmo_hybrid import (
-            OlmoHybridDynamicCache,
-        )
+        from transformers.cache_utils import DynamicCache
+        from transformers.models.olmo_hybrid import modeling_olmo_hybrid
 
-        return OlmoHybridDynamicCache(config=hf_model.config)
+        # transformers 5.17 folded the conv states into DynamicCache's linear-attention layers.
+        cache_cls = getattr(modeling_olmo_hybrid, "OlmoHybridDynamicCache", None)
+        if cache_cls is not None:
+            return cache_cls(config=hf_model.config)
+
+        return DynamicCache(config=hf_model.config)

@@ -115,11 +115,16 @@ class GatedMLPBridge(MLPBridge):
             if hasattr(self, "gate") and hasattr(self.gate, "hook_out"):
                 gate_output = self.gate.hook_out(gate_output)
             linear_output = torch.nn.functional.linear(hidden_states, W_in, b_in)
-            in_module = getattr(self, "in", None)
+            # _modules lookup: dynamo's guard codegen chokes on getattr(self, "in").
+            in_module: Any = self._modules.get("in")
             if in_module is not None and hasattr(in_module, "hook_out"):
-                linear_output = in_module.hook_out(linear_output)  # type: ignore[misc]
+                linear_output = in_module.hook_out(linear_output)
             act_fn = resolve_activation_fn(self.config)
-            activated = act_fn(gate_output)
+            # This path bypasses the HF forward, so the scalars it applies inline
+            # (Falcon-H1's MLP multipliers) are re-applied here, after the hooks
+            # that expose the raw projections.
+            gate_scale = getattr(self, "_gate_pre_activation_scale", 1.0)
+            activated = act_fn(gate_output * gate_scale if gate_scale != 1.0 else gate_output)
             hidden = activated * linear_output
             if hasattr(self, "out") and hasattr(self.out, "hook_in"):
                 hidden = self.out.hook_in(hidden)
@@ -128,6 +133,9 @@ class GatedMLPBridge(MLPBridge):
             # its hook_out here — it is the down-projection output.
             if hasattr(self, "out") and hasattr(self.out, "hook_out"):
                 output = self.out.hook_out(output)
+            output_scale = getattr(self, "_neuron_contribution_scale", 1.0)
+            if output_scale != 1.0:
+                output = output * output_scale
             output = self.hook_out(output)
             return output
         if self.original_component is None:
@@ -152,12 +160,8 @@ class GatedMLPBridge(MLPBridge):
         """Set the processed weights to use when layer norm is folded.
 
         Args:
-            W_gate: The processed MLP gate weight tensor
-            W_in: The processed MLP input weight tensor
-            W_out: The processed MLP output weight tensor
-            b_gate: The processed MLP gate bias tensor (optional)
-            b_in: The processed MLP input bias tensor (optional)
-            b_out: The processed MLP output bias tensor (optional)
+            weights: Processed tensors keyed ``gate.weight``, ``in.weight``, ``out.weight``
+                and optionally ``gate.bias``, ``in.bias``, ``out.bias``
             verbose: If True, print detailed information about weight setting
         """
         if verbose:

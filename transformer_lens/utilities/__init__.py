@@ -8,6 +8,7 @@ from .activation_functions import (
     softcap_enabled,
     solu,
 )
+from .activation_quantiles import ActivationQuantiles, band_ablation_hook
 from .attribute_utils import get_nested_attr, set_nested_attr
 from .components_utils import get_act_name
 from .defaults_utils import (
@@ -87,6 +88,7 @@ from .tokenize_utils import (
     get_input_with_manually_prepended_bos,
     get_tokenizer_with_bos,
     get_tokens_with_bos_removed,
+    readout_token_exclusions,
     tokenize_and_concatenate,
 )
 from .typed_module_list import TypedModuleList

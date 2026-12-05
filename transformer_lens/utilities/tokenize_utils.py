@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 from copy import deepcopy
-from typing import Any, Optional, cast
+from typing import Any, Optional, Sequence, cast
 
 import einops
 import numpy as np
@@ -18,6 +18,42 @@ from transformers import AutoTokenizer, PreTrainedTokenizerBase, PreTrainedToken
 
 from transformer_lens.utilities.hf_utils import keep_single_column
 from transformer_lens.utilities.tensors import get_cumsum_along_dim
+
+
+def readout_token_exclusions(
+    tokenizer: Any, vocab_size: int, *, keep_token_ids: Sequence[int] = ()
+) -> list[int]:
+    """Ids whose individual decode contains no Unicode letter or digit.
+
+    Scan the LM-head width, not ``len(tokenizer)``, to include padded output
+    rows that decode to an empty string. Special tokens are treated like any
+    other decoded text. ``keep_token_ids`` spares scored symbols (e.g. ``+``).
+    This builds a ranking policy; it does not modify the tokenizer or logits.
+    """
+    if (
+        isinstance(vocab_size, bool)
+        or not isinstance(vocab_size, (int, np.integer))
+        or vocab_size < 1
+    ):
+        raise ValueError("vocab_size must be a positive integer")
+    kept = set()
+    for token in keep_token_ids:
+        if (
+            isinstance(token, bool)
+            or not isinstance(token, (int, np.integer))
+            or not 0 <= token < vocab_size
+        ):
+            raise ValueError("keep_token_ids must contain integer ids within vocab_size")
+        kept.add(int(token))
+    if callable(getattr(tokenizer, "batch_decode", None)):
+        decoded = tokenizer.batch_decode([[token] for token in range(vocab_size)])
+    else:
+        decoded = [tokenizer.decode([token]) for token in range(vocab_size)]
+    return [
+        token
+        for token, text in enumerate(decoded)
+        if token not in kept and not any(char.isalnum() for char in text)
+    ]
 
 
 def tokenize_and_concatenate(
@@ -52,13 +88,16 @@ def tokenize_and_concatenate(
             ``(torch.LongTensor(ex["tokens"]) for ex in tokenized_dataset)`` instead. Defaults to True.
 
     Returns:
-        Tokenized dataset of token sequences in a single column ``"tokens"``. Returns the same dataset
-        type as the input (``Dataset`` or ``IterableDataset``).
+        Tokenized dataset with a ``"tokens"`` column of token sequences and an ``"attention_mask"``
+        column that is 0 on padding and 1 elsewhere. If a batch has too few tokens to fill one
+        row, it is padded with the tokenizer's pad ID, or its EOS ID if no pad token is
+        configured. Returns the same dataset type as the input.
     """
     dataset = keep_single_column(dataset, column_name)
-    has_pad_token = tokenizer.pad_token is not None
-    if not has_pad_token:
-        tokenizer.add_special_tokens({"pad_token": "<PAD>"})
+    padding_id = tokenizer.pad_token_id
+    if padding_id is None:
+        # Adding a pad token here would give it an ID the model may have no embedding for.
+        padding_id = tokenizer.eos_token_id
     seq_len = max_length - 1 if add_bos_token else max_length
 
     # Long docs legitimately exceed model_max_length; we slice into rows after.
@@ -72,8 +111,12 @@ def tokenize_and_concatenate(
     def tokenize_function(examples: Any) -> dict[str, np.ndarray]:
         text = examples[column_name]
         assert tokenizer.eos_token is not None, "Tokenizer must have an EOS token."
+        empty = {
+            "tokens": np.array([], dtype=np.int64),
+            "attention_mask": np.array([], dtype=np.int64),
+        }
         if not text:
-            return {"tokens": np.array([], dtype=np.int64)}
+            return empty
 
         # Per-doc tokenization with explicit token-level EOS — string chunking
         # could cut tokens mid-doc (#1133); add_special_tokens=False prevents
@@ -86,30 +129,35 @@ def tokenize_and_concatenate(
             if i < len(encoded) - 1:
                 pieces.append(np.array([eos_id], dtype=np.int64))
         if not pieces:
-            return {"tokens": np.array([], dtype=np.int64)}
+            return empty
         tokens = np.concatenate(pieces)
         num_tokens = len(tokens)
 
         if num_tokens < seq_len:
             num_batches = 1
             tokens = tokens[:seq_len]
+            # Marked by position: the pad ID can be EOS, which also occurs in the text.
+            attention_mask = (np.arange(seq_len) < len(tokens)).astype(np.int64)
             if len(tokens) < seq_len:
-                # Pad with EOS when no native pad token to avoid OOV IDs.
-                padding_id = tokenizer.eos_token_id if not has_pad_token else tokenizer.pad_token_id
                 tokens = np.concatenate(
                     [tokens, np.full(seq_len - len(tokens), padding_id)], axis=0
                 )
         else:
             num_batches = num_tokens // seq_len
             tokens = tokens[: seq_len * num_batches]
+            attention_mask = np.ones(seq_len * num_batches, dtype=np.int64)
 
         tokens = einops.rearrange(
             tokens, "(batch seq) -> batch seq", batch=num_batches, seq=seq_len
         )
+        attention_mask = attention_mask.reshape(num_batches, seq_len)
         if add_bos_token:
             prefix = np.full((num_batches, 1), tokenizer.bos_token_id)
             tokens = np.concatenate([prefix, tokens], axis=1)
-        return {"tokens": tokens}
+            attention_mask = np.concatenate(
+                [np.ones((num_batches, 1), dtype=np.int64), attention_mask], axis=1
+            )
+        return {"tokens": tokens, "attention_mask": attention_mask}
 
     try:
         # IterableDataset.map() rejects `num_proc` outright (even None), so we
@@ -125,7 +173,7 @@ def tokenize_and_concatenate(
             tokenizer.deprecation_warnings.clear()
             tokenizer.deprecation_warnings.update(_deprecation_warnings_saved)
     if set_format:
-        tokenized_dataset.set_format(type="torch", columns=["tokens"])
+        tokenized_dataset.set_format(type="torch", columns=["tokens", "attention_mask"])
     return tokenized_dataset
 
 
@@ -339,6 +387,10 @@ def get_attention_mask(
         # Zero-out the rightmost trailing pad tokens
         is_trailing_pad = get_cumsum_along_dim(is_not_pad_token, -1, reverse=True) == 0
         attention_mask[is_trailing_pad] = 0
+
+        # A BOS-only row otherwise reads as all trailing padding
+        if prepend_bos and tokenizer.bos_token_id == tokenizer.pad_token_id and tokens.shape[-1]:
+            attention_mask[..., 0] = 1
     else:
         # Zero-out the leftmost leading pad tokens
         is_leading_pad = get_cumsum_along_dim(is_not_pad_token, -1, reverse=False) == 0

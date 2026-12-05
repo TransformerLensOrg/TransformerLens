@@ -2,7 +2,6 @@
 
 This module contains the bridge component for embedding layers.
 """
-import inspect
 from typing import Any, Dict, Optional
 
 import torch
@@ -19,6 +18,7 @@ class EmbeddingBridge(GeneralizedComponent):
     """
 
     property_aliases = {"W_E": "e.weight", "W_pos": "pos.weight"}
+    _reads_forward_params: bool = True
 
     def __init__(
         self,
@@ -83,8 +83,8 @@ class EmbeddingBridge(GeneralizedComponent):
         except StopIteration:
             pass
         input_ids = self.hook_in(input_ids)
-        sig = inspect.signature(self.original_component.forward)
-        supports_position_ids = "position_ids" in sig.parameters
+        param_names, _ = self._original_forward_params()
+        supports_position_ids = "position_ids" in param_names
         if not hasattr(self.original_component, "forward") or not supports_position_ids:
             kwargs.pop("position_ids", None)
             output = self.original_component(input_ids, **kwargs)

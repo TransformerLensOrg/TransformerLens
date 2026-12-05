@@ -45,6 +45,18 @@ def bd3lm_bridge():
         gc.collect()
 
 
+@pytest.mark.skipif(torch.cuda.is_available(), reason="needs a machine without CUDA")
+def test_loads_when_torch_was_built_for_cuda_but_has_no_gpu(monkeypatch) -> None:
+    """A CUDA build of torch names "cuda" as its accelerator even with no GPU present."""
+    monkeypatch.setattr(
+        torch.accelerator, "current_accelerator", lambda *args, **kwargs: torch.device("cuda")
+    )
+    bridge = TransformerBridge.boot_transformers(
+        MODEL, device="cpu", trust_remote_code=True, hf_config_overrides={"model_length": 4}
+    )
+    assert bridge.original_model.config.attn_backend == "sdpa"
+
+
 class TestBD3LMBridgeCreation:
     """Smoke-test that the bridge loads with the right config flags."""
 
@@ -60,7 +72,7 @@ class TestBD3LMForwardPass:
 
     @pytest.fixture(scope="class")
     def tokens(self) -> torch.Tensor:
-        # Sequence length must be model_length * 2 = 8
+        # Any length but 2 * model_length (2048) runs through the model's sampling path.
         return torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
 
     def test_forward_matches_hf_exactly(
@@ -92,7 +104,7 @@ class TestBD3LMHookCoverage:
 
     @pytest.fixture(scope="class")
     def cache(self, bd3lm_bridge: TransformerBridge):
-        # Sequence length must be model_length * 2 = 8
+        # Any length but 2 * model_length (2048) runs through the model's sampling path.
         tokens = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]]).to(_device())
         timesteps = torch.tensor([10.0]).to(_device())
         with torch.no_grad():

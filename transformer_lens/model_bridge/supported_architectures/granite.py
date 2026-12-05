@@ -6,8 +6,6 @@ helper methods used by GraniteMoe and GraniteMoeHybrid variants.
 
 from typing import Any
 
-import torch
-
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
     AttentionBridge,
@@ -19,6 +17,9 @@ from transformer_lens.model_bridge.generalized_components import (
     RotaryEmbeddingBridge,
     ScaledResidualBlockBridge,
     UnembeddingBridge,
+)
+from transformer_lens.model_bridge.generalized_components.moe import (
+    hf_routers_return_logits_weights_indices,
 )
 
 
@@ -76,18 +77,22 @@ class GraniteArchitectureAdapter(ArchitectureAdapter):
     def _build_moe_bridge(self) -> MoEBridge:
         """Sparse MoE block with a hookable router.
 
-        logits_index=-1: GraniteMoe-family routers return
+        Before transformers 5.21, GraniteMoe-family routers return
         (top_k_index, top_k_weights, router_logits) — index 0 is an int64
-        index tensor, so the default would hook the wrong element.
+        index tensor, so the default positions would hook the wrong element.
+        From 5.21 they return (router_logits, top_k_weights, top_k_index),
+        the default.
         """
+        if hf_routers_return_logits_weights_indices():
+            router = MoERouterBridge(name="router")
+        else:
+            router = MoERouterBridge(
+                name="router", logits_index=-1, indices_index=0, weights_index=1
+            )
         return MoEBridge(
             name="block_sparse_moe",
             config=self.cfg,
-            submodules={
-                "gate": MoERouterBridge(
-                    name="router", logits_index=-1, indices_index=0, weights_index=1
-                )
-            },
+            submodules={"gate": router},
         )
 
     def _build_component_mapping(self) -> dict:
@@ -112,7 +117,6 @@ class GraniteArchitectureAdapter(ArchitectureAdapter):
             "unembed": UnembeddingBridge(name="lm_head", config=self.cfg),
         }
 
-    def apply_output_logits_transform(self, logits: torch.Tensor) -> torch.Tensor:
+    def output_logits_scale(self) -> float:
         """Match Granite's ``lm_head / logits_scaling`` output path."""
-        scaling = float(getattr(self.cfg, "logits_scaling", 1.0))
-        return super().apply_output_logits_transform(logits / scaling)
+        return 1.0 / float(getattr(self.cfg, "logits_scaling", 1.0))

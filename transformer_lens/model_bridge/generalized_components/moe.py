@@ -14,6 +14,8 @@ from types import CodeType, FunctionType, MethodType
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import torch
+import transformers
+from packaging import version
 from torch import nn
 
 from transformer_lens.hook_points import HookPoint
@@ -184,6 +186,16 @@ def _guard_mps_experts(component: nn.Module) -> None:
         return _mps_experts_forward(experts, *args, **kwargs)
 
     setattr(experts, "forward", MethodType(guarded_forward, experts))
+
+
+def _mark_tokens_flattened(module: nn.Module) -> None:
+    """Flag every HookPoint under ``module`` as possibly firing on flattened tokens."""
+    for child in module.modules():
+        if isinstance(child, HookPoint):
+            child.tokens_flattened = True
+    # Nested submodules are only attached as child modules during setup.
+    for submodule in getattr(module, "submodules", {}).values():
+        _mark_tokens_flattened(submodule)
 
 
 class UnfoldableMoEParameter(Exception):
@@ -358,6 +370,11 @@ class MoEBridge(GeneralizedComponent):
         """
         super().__init__(name, config, submodules=submodules, optional=optional)
         self.hook_router_scores = HookPoint()
+        self.hook_router_scores.tokens_flattened = True
+        # Most HF sparse blocks flatten tokens before routing, so the router, shared
+        # experts and experts fire on [batch * pos, ...].
+        for submodule in (submodules or {}).values():
+            _mark_tokens_flattened(submodule)
         self._bound_dense = False
         self._bound_dense_gate = False
         # A misspelled key would silently disable the very guard that exists to
@@ -469,6 +486,7 @@ class MoEBridge(GeneralizedComponent):
             self._bound_dense_gate = False
             if not hasattr(self, "hook_router_scores"):
                 self.hook_router_scores = HookPoint()
+                self.hook_router_scores.tokens_flattened = True
 
     def validate_after_setup(self, skipped_optional: list[str]) -> None:
         """Fail loudly when a sparse layer is missing a submodule only dense
@@ -624,12 +642,28 @@ class MoEBridge(GeneralizedComponent):
             return hidden_states
 
 
+def hf_routers_return_logits_weights_indices() -> bool:
+    """Whether the installed transformers has the router changes of 5.21.
+
+    transformers 5.21 (huggingface/transformers#49206) made the GraniteMoe-family
+    routers return ``(router_logits, top_k_weights, top_k_index)``, the order
+    MoERouterBridge expects by default, instead of
+    ``(top_k_index, top_k_weights, router_logits)``; and it replaced Jamba's
+    ``nn.Linear`` router, which returned the logits, with a ``JambaTopKRouter``
+    that returns that tuple.
+    """
+    return version.parse(transformers.__version__).release >= (5, 21)
+
+
 class MoERouterBridge(LinearBridge):
     """Bridge MoE router logits while preserving HF's tuple return.
 
     5.13 TopKRouters return ``(router_logits, topk_weights, topk_indices)``;
     hook_out fires on the logits (element ``logits_index`` — JetMoe puts them
-    last) and the tuple is re-packed so HF's unpacking is undisturbed.
+    last) and the tuple is re-packed so HF's unpacking is undisturbed. Editing
+    ``hook_out`` on these routers does not change which experts run: HF's blocks
+    use the router's own top-k weights and indices, so edit
+    ``hook_expert_weights`` or ``hook_expert_indices`` to re-route.
 
     ``hook_expert_weights`` / ``hook_expert_indices`` mirror the HookedTransformer
     MoE routing hooks. HF routers hand back top-k-shaped weights
@@ -661,6 +695,7 @@ class MoERouterBridge(LinearBridge):
             self.hook_expert_weights = HookPoint()
         if indices_index is not None:
             self.hook_expert_indices = HookPoint()
+        _mark_tokens_flattened(self)
 
     def forward(self, input: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         if self.original_component is None:
@@ -689,6 +724,8 @@ class MoERouterBridge(LinearBridge):
             if (
                 indices is not None
                 and expanded.shape != parts[weights_at].shape
+                # Identity check first: skips the data-dependent compare (a graph break) when unhooked.
+                and expanded is not scattered
                 and not torch.equal(expanded, scattered)
             ):
                 # An edit outside the current top-k would otherwise be discarded

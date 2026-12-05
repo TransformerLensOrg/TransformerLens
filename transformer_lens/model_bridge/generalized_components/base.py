@@ -5,11 +5,11 @@ import contextlib
 import inspect
 import warnings
 from collections.abc import Callable
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
-from accelerate.utils import align_module_device
+from accelerate.utils import align_module_device, has_offloaded_params
 
 from transformer_lens.conversion_utils.conversion_steps.base_tensor_conversion import (
     BaseTensorConversion,
@@ -95,6 +95,13 @@ def _bump_alias_generation() -> None:
     _ALIAS_GENERATION += 1
 
 
+class ForwardParams(NamedTuple):
+    """Parameter names of a wrapped forward, and whether it accepts ``**kwargs``."""
+
+    names: Tuple[str, ...]
+    accepts_var_keyword: bool
+
+
 class GeneralizedComponent(nn.Module):
     """Base class for generalized transformer components.
 
@@ -116,6 +123,10 @@ class GeneralizedComponent(nn.Module):
     _fired_hook_out: bool = False
     _suppress_next_hook_in: bool = False
     property_aliases: Dict[str, str] = {}
+
+    # Set by bridges whose forward calls _original_forward_params(), so the
+    # signature is cached when the component is set rather than mid-forward.
+    _reads_forward_params: bool = False
 
     def __init__(
         self,
@@ -226,7 +237,7 @@ class GeneralizedComponent(nn.Module):
         bridge __call__ at all (see JointQKVAttentionBridge.set_original_component).
         """
         original_component = self._modules.get("_original_component")
-        if original_component is None:
+        if original_component is None or not has_offloaded_params(original_component):
             return super().__call__(*args, **kwargs)
         with align_module_device(original_component):
             return super().__call__(*args, **kwargs)
@@ -325,11 +336,49 @@ class GeneralizedComponent(nn.Module):
         # exposing None. Components given an explicit config keep it.
         if self.config is None:
             self.config = getattr(original_component, "config", None)
+        # Read the signature now rather than on the first forward, which may be under
+        # torch.compile: building it there graph-breaks. Only for bridges that read it:
+        # the cache holds the wrapped forward, and one that is a local closure can't
+        # be pickled.
+        if self._reads_forward_params and callable(getattr(original_component, "forward", None)):
+            try:
+                self._original_forward_params()
+            except (TypeError, ValueError):  # forwards inspect can't read (some C extensions)
+                pass
 
     @property
     def original_component(self) -> Optional[nn.Module]:
         """Get the original component."""
         return self._modules.get("_original_component", None)
+
+    def _original_forward_signature(self) -> inspect.Signature:
+        """Cached signature of the wrapped forward, re-read if that forward is replaced."""
+        original_component = self.original_component
+        if original_component is None:
+            raise RuntimeError(
+                f"Original component not set for {self.name}. Call set_original_component() first."
+            )
+        forward = original_component.forward
+        key = getattr(forward, "__func__", forward)
+        cached = self.__dict__.get("_forward_signature")
+        if cached is None or cached[0] is not key:
+            signature = inspect.signature(forward)
+            params = list(signature.parameters.values())
+            forward_params = ForwardParams(
+                names=tuple(p.name for p in params),
+                accepts_var_keyword=any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params),
+            )
+            cached = self._forward_signature = (key, signature, forward_params)
+        return cached[1]
+
+    def _original_forward_params(self) -> ForwardParams:
+        """Cached parameter names of the wrapped forward.
+
+        Callers on the forward path use this instead of ``Signature.parameters``, a
+        mappingproxy that torch.compile graph-breaks on reading.
+        """
+        self._original_forward_signature()
+        return self._forward_signature[2]
 
     def add_hook(self, hook_fn: Callable[..., torch.Tensor], hook_name: str = "output") -> None:
         """Add a hook function (HookedTransformer-compatible interface).
@@ -338,14 +387,18 @@ class GeneralizedComponent(nn.Module):
             hook_fn: Function to call at this hook point
             hook_name: Name of the hook point (defaults to "output")
         """
-        if hook_name == "output":
-            self.hook_out.add_hook(hook_fn)
-        elif hook_name == "input":
-            self.hook_in.add_hook(hook_fn)
-        else:
+        if hook_name not in ("output", "input"):
             raise ValueError(
                 f"Hook name '{hook_name}' not supported. Supported names are 'output' and 'input'."
             )
+        attribute = "hook_out" if hook_name == "output" else "hook_in"
+        hook_point = getattr(self, attribute, None)
+        # Components drop a hook point that no forward path can fire.
+        if hook_point is None:
+            raise ValueError(
+                f"{type(self).__name__} '{self.name}' has no {attribute}: nothing fires there."
+            )
+        hook_point.add_hook(hook_fn)
 
     def remove_hooks(self, hook_name: str | None = None) -> None:
         """Remove hooks (HookedTransformer-compatible interface).
@@ -353,17 +406,19 @@ class GeneralizedComponent(nn.Module):
         Args:
             hook_name: Name of the hook point to remove. If None, removes all hooks.
         """
-        if hook_name is None:
-            self.hook_in.remove_hooks(dir="both")
-            self.hook_out.remove_hooks(dir="both")
-        elif hook_name == "output":
-            self.hook_out.remove_hooks(dir="both")
-        elif hook_name == "input":
-            self.hook_in.remove_hooks(dir="both")
-        else:
+        attributes = {
+            None: ("hook_in", "hook_out"),
+            "output": ("hook_out",),
+            "input": ("hook_in",),
+        }
+        if hook_name not in attributes:
             raise ValueError(
                 f"Hook name '{hook_name}' not supported. Supported names are 'output' and 'input'."
             )
+        for attribute in attributes[hook_name]:
+            hook_point = getattr(self, attribute, None)
+            if hook_point is not None:
+                hook_point.remove_hooks(dir="both")
 
     def set_processed_weights(
         self, weights: Dict[str, torch.Tensor], verbose: bool = False
@@ -472,12 +527,12 @@ class GeneralizedComponent(nn.Module):
         return output
 
     def __getattr__(self, name: str) -> Any:
-        modules = object.__getattribute__(self, "__dict__").get("_modules")
+        modules = self.__dict__.get("_modules")
         if modules is not None and name in modules:
             return modules[name]
         if name == "original_component":
             raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
-        submodules = object.__getattribute__(self, "__dict__").get("submodules")
+        submodules = self.__dict__.get("submodules")
         if submodules is not None and name in submodules:
             # Don't return submodule here - it should be accessed via _modules after add_module()
             # Raising AttributeError allows PyTorch's add_module() to work correctly

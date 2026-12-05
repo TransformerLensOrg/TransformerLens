@@ -5,6 +5,8 @@ Utilities for managing multiple GPU devices and distributing model layers across
 
 from __future__ import annotations
 
+import copy
+import logging
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Union
 
 import torch
@@ -304,6 +306,60 @@ def maybe_cast_floating_params(model: nn.Module, dtype: torch.dtype) -> None:
         cast_floating_params_to_dtype(model, dtype)
 
 
+def _fresh_buffer_dtypes(model: nn.Module, dtype: torch.dtype) -> Optional[Dict[str, torch.dtype]]:
+    """Floating buffer dtypes of a meta-device ``_from_config(dtype=...)`` build, or None."""
+    from_config = getattr(type(model), "_from_config", None)
+    config = getattr(model, "config", None)
+    if from_config is None or config is None:
+        return None
+    try:
+        # _from_config writes the dtype into the config it is given.
+        with torch.device("meta"):
+            fresh = from_config(copy.deepcopy(config), dtype=dtype, attn_implementation="eager")
+    except Exception:
+        return None
+    return {name: buf.dtype for name, buf in fresh.named_buffers() if buf.is_floating_point()}
+
+
+def maybe_cast_floating_buffers(model: nn.Module, dtype: torch.dtype) -> None:
+    """Cast floating buffers to the dtypes a fresh load in ``dtype`` gives them.
+
+    Which buffers follow the load dtype is each module's own choice (rotary ``inv_freq``,
+    CodeGen's sin/cos table and some MoE router biases stay float32; XGLM's sinusoidal
+    table and Gemma's ``embed_scale`` follow it), so the targets come from a meta-device
+    build of the model's own class. Without one, every floating buffer takes ``dtype``
+    except rotary ``inv_freq``, which stays float32. Quantized models are skipped, as in
+    ``maybe_cast_floating_params``.
+    """
+    from transformer_lens.utilities.quantization import quantization_method
+
+    if quantization_method(getattr(model, "config", None)) is not None:
+        return
+    fresh = _fresh_buffer_dtypes(model, dtype)
+    for module_name, module in model.named_modules():
+        for name, buf in list(module._buffers.items()):
+            if buf is None or not buf.is_floating_point() or buf.device.type == "meta":
+                continue
+            target = None
+            if fresh is not None:
+                target = fresh.get(f"{module_name}.{name}" if module_name else name)
+            if target is None:
+                target = torch.float32 if name.endswith("inv_freq") else dtype
+            if buf.dtype != target and buf.dtype.itemsize >= 2:
+                module._buffers[name] = buf.to(dtype=target)
+
+
+def model_floating_dtype(model: Any) -> Optional[torch.dtype]:
+    """The dtype of ``model``'s first floating parameter, or None when it has none.
+
+    Quantizer-owned storage is integer-typed and skipped.
+    """
+    parameters = getattr(model, "parameters", None)
+    if not callable(parameters):
+        return None
+    return next((p.dtype for p in parameters() if p.is_floating_point()), None)
+
+
 def find_embedding_device(hf_model: Any) -> Optional[torch.device]:
     """Return the device that input tokens should be placed on for a dispatched HF model.
 
@@ -337,6 +393,97 @@ def find_embedding_device(hf_model: Any) -> Optional[torch.device]:
     if isinstance(first_device, int):
         return torch.device("cuda", first_device)
     return torch.device(first_device)
+
+
+def _satisfies(requested: torch.device, actual: torch.device) -> bool:
+    """Whether ``actual`` is what ``requested`` names; an index-less request fits any index."""
+    if requested.type != actual.type:
+        return False
+    return requested.index is None or actual.index is None or requested.index == actual.index
+
+
+def first_parameter_device(model: Any) -> Optional[torch.device]:
+    """The device of ``model``'s first parameter, or None when it has none."""
+    parameters = getattr(model, "parameters", None)
+    if not callable(parameters):
+        return None
+    return next((p.device for p in parameters()), None)
+
+
+def report_device(model: Any, requested: str | torch.device | None) -> str:
+    """The ``cfg.device`` string for a model the bridge did not move.
+
+    Reads the parameters' device and warns when an explicit ``requested`` device is not it.
+    """
+    actual = first_parameter_device(model)
+    if actual is None:
+        return "cpu" if requested is None else str(requested)
+    if requested is not None and not _satisfies(torch.device(requested), actual):
+        logging.warning(
+            "device=%s was requested but the model's parameters are on %s; cfg.device reports %s.",
+            requested,
+            actual,
+            actual,
+        )
+    return str(actual)
+
+
+def place_on_device(model: nn.Module, device: str | torch.device) -> str:
+    """Move ``model`` to ``device`` where the bridge may, returning the ``cfg.device`` string.
+
+    Dispatched (``hf_device_map``) and quantized models keep the placement they were loaded
+    with, and that placement is returned: ``device`` must name where their input embedding
+    already is, else ``ValueError``. Meta parameters have nothing to move, so the request is
+    logged and their device returned.
+    """
+    from transformer_lens.utilities.quantization import quantization_method
+
+    requested = torch.device(device)
+    dispatched = bool(getattr(model, "hf_device_map", None))
+    quantized = quantization_method(getattr(model, "config", None)) is not None
+    if dispatched or quantized:
+        actual = find_embedding_device(model)
+        if actual is None:
+            actual = first_parameter_device(model)
+        if actual is not None and not _satisfies(requested, actual):
+            owner = "its device_map" if dispatched else "its quantizer"
+            raise ValueError(
+                f"device={device} was requested but the model is on {actual}, placed by {owner}; "
+                "the bridge does not move dispatched or quantized models. Pass device=None to "
+                "read the placement from the model, or move it before handing it over."
+            )
+        # The matched placement, not the request: an index-less "cuda" also fits cuda:1.
+        return str(device if actual is None else actual)
+    if any(p.device.type == "meta" for p in model.parameters()):
+        return report_device(model, device)
+    model.to(device)
+    return str(device)
+
+
+def _names(recorded: Any, actual: torch.device) -> bool:
+    """Whether a ``cfg.device`` value sends tokens to ``actual``; no index means index 0."""
+    try:
+        recorded = torch.device(recorded)
+    except (RuntimeError, TypeError):
+        # None, or a string torch rejected after to() had already written it to cfg.
+        return False
+    return recorded.type == actual.type and (recorded.index or 0) == (actual.index or 0)
+
+
+def sync_cfg_to_parameters(cfg: Any, model: Any) -> None:
+    """Make ``cfg.dtype`` and ``cfg.device`` report where a cast or move left ``model``.
+
+    ``cfg.device`` is where input tokens go: a dispatched model's input embedding, else the
+    first parameter. A value that already names that device keeps its spelling.
+    """
+    dtype = model_floating_dtype(model)
+    if dtype is not None:
+        cfg.dtype = dtype
+    device = find_embedding_device(model)
+    if device is None:
+        device = first_parameter_device(model)
+    if device is not None and not _names(getattr(cfg, "device", None), device):
+        cfg.device = str(device)
 
 
 def count_unique_devices(hf_model: Any) -> int:

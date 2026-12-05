@@ -2,15 +2,16 @@
 
 CodeGen attention uses a fused QKV projection (qkv_proj) with a GPT-J-style
 ``rotate_every_two`` rotary positional encoding applied to Q and K before the
-attention matmul.  The rotary embeddings are stored as a sinusoidal buffer
-(``embed_positions``) on the original ``CodeGenAttention`` module and are
-indexed by ``position_ids``.
+attention matmul.  Below transformers 5.24 the rotary embeddings are a sinusoidal
+buffer (``embed_positions``) on the original ``CodeGenAttention`` module, indexed
+by ``position_ids``.  From 5.24 the (sin, cos) pair arrives as ``position_embeddings``
+and ``position_ids`` is optional.
 
 Optional parameters (may be absent in some CodeGen checkpoints):
   - rotary_dim: if None, RoPE is applied to the full head dimension.
 """
 
-from typing import Any, Callable, Dict, Optional, cast
+from typing import Any, Callable, Dict, Optional, Tuple, cast
 
 import torch
 
@@ -45,6 +46,17 @@ def _rotate_every_two(x: torch.Tensor) -> torch.Tensor:
     x2 = x[:, :, :, 1::2]  # odd-indexed dims
     x = torch.stack((-x2, x1), dim=-1)
     return x.flatten(-2)
+
+
+def _create_sinusoidal_positions(num_pos: int, dim: int) -> torch.Tensor:
+    """Return CodeGen's sinusoidal RoPE table, ``[num_pos, dim]`` (sin half, then cos half).
+
+    Mirrors ``create_sinusoidal_positions`` from
+    ``transformers.models.codegen.modeling_codegen``.
+    """
+    inv_freq = 1.0 / (10000 ** (torch.arange(0, dim, 2, dtype=torch.int64) / dim))
+    sinusoid_inp = torch.arange(num_pos, dtype=torch.int64).float()[:, None] * inv_freq
+    return torch.cat((torch.sin(sinusoid_inp), torch.cos(sinusoid_inp)), dim=1)
 
 
 def _apply_rotary_pos_emb(
@@ -83,18 +95,23 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
     CodeGen uses:
     - A fused ``qkv_proj`` linear (no bias).
     - GPT-J-style ``rotate_every_two`` RoPE applied to Q and K before the
-      attention matmul.  Rotary embeddings are stored in the
-      ``embed_positions`` buffer of the original ``CodeGenAttention`` module
-      and indexed by ``position_ids``.
+      attention matmul.  Below transformers 5.24 rotary embeddings are stored in
+      the ``embed_positions`` buffer of the original ``CodeGenAttention`` module
+      and indexed by ``position_ids``; from 5.24 the (sin, cos) pair arrives as
+      ``position_embeddings`` and ``position_ids`` is optional.
     - Only the first ``rotary_dim`` dimensions of each head are rotated.
       When ``rotary_dim`` is None the full head dimension is rotated.
     - An ``out_proj`` linear output projection (no bias).
 
     All TransformerLens hooks fire in the forward pass:
     ``hook_q``, ``hook_k``, ``hook_v``, ``hook_attn_scores``,
-    ``hook_pattern``, ``hook_z`` (via ``o.hook_in``), ``hook_result``
-    (via ``hook_out``).
+    ``hook_pattern``, ``hook_z`` (via ``o.hook_in``) and ``hook_out``;
+    ``hook_result`` (per head) with ``use_attn_result``, and the
+    ``hook_q_input`` / ``hook_k_input`` / ``hook_v_input`` / ``hook_attn_in``
+    forks with ``use_split_qkv_input`` / ``use_attn_in``.
     """
+
+    fires_rotary_hooks: bool = True
 
     def __init__(
         self,
@@ -151,6 +168,9 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
         ``embed_positions``) and a HuggingFace-style 4D causal attention mask.
         The mask is provided so that both the bridge and the HF component
         apply identical causal masking during the ``all_components`` benchmark.
+        From transformers 5.24 the attention module has no ``embed_positions``
+        and takes ``position_embeddings`` (sin, cos) instead; when the wrapped
+        module has no table of its own, they are built here from ``position_ids``.
 
         Args:
             batch_size: Batch size.
@@ -159,8 +179,9 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
             dtype: Tensor dtype (defaults to float32).
 
         Returns:
-            Dict with ``hidden_states``, ``position_ids``, and
-            ``attention_mask`` suitable for both bridge and HF forward calls.
+            Dict with ``hidden_states``, ``position_ids``, ``attention_mask``
+            and, on transformers >= 5.24, ``position_embeddings``, suitable for
+            both bridge and HF forward calls.
         """
         import torch
 
@@ -180,13 +201,22 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
         )
         causal[:, 0] = causal[:, 0].masked_fill(mask_upper, min_val)
 
-        return {
+        position_ids = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch_size, -1)
+        inputs: Dict[str, Any] = {
             "hidden_states": torch.randn(batch_size, seq_len, d_model, device=device, dtype=dtype),
-            "position_ids": torch.arange(seq_len, device=device)
-            .unsqueeze(0)
-            .expand(batch_size, -1),
+            "position_ids": position_ids,
             "attention_mask": causal,
         }
+        # transformers >= 5.24 keeps the table on CodeGenModel.rotary_emb and passes
+        # (sin, cos) to the attention as position_embeddings.
+        if self.original_component is not None and not hasattr(
+            self.original_component, "embed_positions"
+        ):
+            rotary_dim = getattr(self.original_component, "rotary_dim", None)
+            table = _create_sinusoidal_positions(seq_len, rotary_dim or d_model).to(device)
+            sincos = table[position_ids]
+            inputs["position_embeddings"] = torch.split(sincos, sincos.shape[-1] // 2, dim=-1)
+        return inputs
 
     # ------------------------------------------------------------------
     # Component wiring
@@ -221,14 +251,16 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
         (hook_q, hook_k, hook_v, hook_attn_scores, hook_pattern, hook_z,
         hook_result) fire correctly.
 
-        CodeGen passes ``position_ids`` as a keyword argument; these are used
-        to index into the ``embed_positions`` sinusoidal buffer stored on the
-        original ``CodeGenAttention`` module.
+        Below transformers 5.24 ``position_ids`` index into the ``embed_positions``
+        sinusoidal buffer stored on the original ``CodeGenAttention`` module. From 5.24
+        the (sin, cos) pair arrives as ``position_embeddings`` and ``position_ids`` is
+        optional.
 
         Args:
             *args: Positional arguments; the first must be ``hidden_states``.
             **kwargs: Keyword arguments including ``position_ids`` (required
-                for RoPE), ``attention_mask`` (optional), ``layer_past``
+                for RoPE below transformers 5.24, where ``position_embeddings``
+                replaces it), ``attention_mask`` (optional), ``layer_past``
                 (optional KV cache), and ``cache_position`` (optional).
 
         Returns:
@@ -252,16 +284,19 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
         hooked_input = self.hook_in(hidden_states)
 
         # ---- 3. Q / K / V projections (fires hook_q, hook_k, hook_v) ----
-        q_output = self.q(hooked_input)
-        k_output = self.k(hooked_input)
-        v_output = self.v(hooked_input)
+        # The per-head fork honours use_split_qkv_input / use_attn_in.
+        if self._is_split_qkv_fork_active():
+            q_output, k_output, v_output = self._split_forward_qkv(hooked_input)
+        else:
+            q_output = self.q(hooked_input)
+            k_output = self.k(hooked_input)
+            v_output = self.v(hooked_input)
 
         # ---- 4. Reconstruct attention with RoPE ----
         attn_output, attn_weights = self._reconstruct_attention(
             q_output, k_output, v_output, **kwargs
         )
 
-        # ---- 5. Output hooks (fires hook_z via o.hook_in, hook_result via hook_out) ----
         output = (attn_output, attn_weights)
         output = self._process_output(output)
         return output
@@ -277,8 +312,9 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
 
         This method:
         1. Reshapes Q/K/V to ``[batch, heads, seq, head_dim]``.
-        2. Applies ``rotate_every_two`` RoPE to Q and K (first ``rotary_dim``
-           dimensions only when ``rotary_dim`` is set).
+        2. Applies ``rotate_every_two`` RoPE to Q and K, from ``position_embeddings``
+           or the ``embed_positions`` table indexed by ``position_ids`` (first
+           ``rotary_dim`` dimensions only when ``rotary_dim`` is set).
         3. Runs scaled dot-product attention (fp32, matching HF CodeGen).
         4. Fires ``hook_attn_scores`` and ``hook_pattern``.
         5. Applies the output projection via ``self.o``.
@@ -287,7 +323,8 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
             q: Q tensor from the Q LinearBridge.
             k: K tensor from the K LinearBridge.
             v: V tensor from the V LinearBridge.
-            **kwargs: Forwarded kwargs; must include ``position_ids``.
+            **kwargs: Forwarded kwargs; must include ``position_embeddings``
+                (transformers >= 5.24) or ``position_ids`` (earlier).
 
         Returns:
             ``(attn_output, attn_weights)`` tuple.
@@ -301,8 +338,18 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
         q, k, v, batch_size, seq_len, head_dim = self._reshape_qkv_to_heads(q, k, v, num_heads)
 
         # ---- RoPE ----
+        # transformers >= 5.24 computes (sin, cos) once in CodeGenModel.rotary_emb and
+        # passes them as position_embeddings; earlier versions keep the sinusoidal
+        # table on the attention module as embed_positions.
+        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = kwargs.get(
+            "position_embeddings", None
+        )
         position_ids: Optional[torch.Tensor] = kwargs.get("position_ids", None)
-        if position_ids is not None:
+        sin: Optional[torch.Tensor] = None
+        cos: Optional[torch.Tensor] = None
+        if position_embeddings is not None:
+            sin, cos = position_embeddings
+        elif position_ids is not None:
             embed_positions = cast(torch.Tensor, self.original_component.embed_positions)  # type: ignore[union-attr]
             # Move buffer to the right device if needed (mirrors HF forward)
             if embed_positions.device != position_ids.device:
@@ -313,6 +360,7 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
             half = sincos.shape[-1] // 2
             sin, cos = sincos[:, :, :half], sincos[:, :, half:]
 
+        if sin is not None and cos is not None:
             rotary_dim: Optional[int] = getattr(self.original_component, "rotary_dim", None)
             if rotary_dim is not None:
                 # Only rotate the first rotary_dim dimensions; pass the rest through.
@@ -323,13 +371,21 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
             else:
                 q = _apply_rotary_pos_emb(q, sin, cos)
                 k = _apply_rotary_pos_emb(k, sin, cos)
+            # The fp32 sin/cos table promotes K, and a cache seeded with fp32 K promotes
+            # V too. HF casts K back only when caching; uncached it stays fp32.
+            if self._kv_cache_from_kwargs(kwargs) is not None:
+                k = k.to(v.dtype)
+            q, k = self._apply_rotary_hooks(q, k)
 
         # ---- KV cache ----
         k, v = self._update_kv_cache(k, v, **kwargs)
         kv_seq_len = k.shape[-2]
 
         # ---- Scaled dot-product (fp32, matching HF CodeGen._attn) ----
-        scale = cast(torch.Tensor, self.original_component.scale_attn)  # type: ignore[union-attr]
+        # transformers >= 5.24 stores the reciprocal, head_dim ** -0.5, as `scaling`.
+        scale = getattr(self.original_component, "scale_attn", None)
+        if scale is None:
+            scale = 1.0 / cast(float, self.original_component.scaling)
         q_f32 = q.to(torch.float32)
         k_f32 = k.to(torch.float32)
 
@@ -361,7 +417,20 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
             attn_output, batch_size, seq_len, num_heads, head_dim
         )
 
-        # Output projection (fires hook_z via o.hook_in)
-        attn_output = self._apply_output_projection(attn_output)
+        # supports_attn_result is inherited, so this override must fork per head itself or
+        # use_attn_result is accepted while hook_result never fires.
+        if (
+            bool(getattr(self.config, "use_attn_result", False))
+            and hasattr(self, "o")
+            and self.o.original_component is not None
+        ):
+            # Fire hook_z on the flat pre-projection tensor first, so patches at
+            # hook_z reach the per-head computation (same order as the parent).
+            attn_output = self.o.hook_in(attn_output)
+            z_4d = attn_output.view(batch_size, seq_len, num_heads, head_dim)
+            attn_output = self._compute_per_head_result(z_4d, num_heads, head_dim)
+        else:
+            # Output projection (fires hook_z via o.hook_in)
+            attn_output = self._apply_output_projection(attn_output)
 
         return (attn_output, attn_weights)

@@ -149,6 +149,29 @@ def ablate(z, hook):
 model.run_with_hooks("text", fwd_hooks=[(f"blocks.{layer}.attn.hook_z", ablate)])
 ```
 
+### Ablate each neuron's central quantile band, keeping its tails
+
+Thresholds come from each neuron's own activation distribution. `ActivationQuantiles` estimates
+per-unit quantiles over a corpus in bounded memory (exact up to `max_samples` rows, a uniform
+sample beyond), and `band_ablation_hook` replaces every activation inside `[low, high]` with
+`value`, so only firings below `low` or above `high` pass:
+
+```python
+from transformer_lens.utilities import ActivationQuantiles, band_ablation_hook
+
+hook_name = f"blocks.{layer}.mlp.hook_post"
+stats = ActivationQuantiles(max_samples=50_000)
+for tokens in batches:
+    _, cache = model.run_with_cache(tokens, names_filter=hook_name)
+    stats.update(cache[hook_name])            # pass mask= to skip padding positions
+low, high = stats.quantiles([0.03, 0.97])
+
+logits = model.run_with_hooks(
+    "text",
+    fwd_hooks=[(hook_name, band_ablation_hook(low, high))],  # or value=stats.mean
+)
+```
+
 ### Activation patching (swap an activation from one prompt into another)
 
 ```python
@@ -180,6 +203,26 @@ model.run_with_hooks(
 
 ---
 
+## Compiling a bridge
+
+Compile the wrapped Hugging Face model, not the bridge:
+
+```python
+bridge = TransformerBridge.boot_transformers("gpt2", device="cpu")
+bridge.original_model.compile()
+
+logits = bridge(tokens)                                    # compiled
+logits, cache = bridge.run_with_cache(tokens)              # compiled, hooks included
+```
+
+The bridge's own `forward`, `run_with_hooks` and `run_with_cache` then go through the compiled model. `torch.compile(bridge)` instead returns a wrapper that compiles only direct calls to it: `run_with_hooks` and `run_with_cache` called on that wrapper run on the uncompiled bridge.
+
+- **Add hooks through the hook API** (`add_hook`, `run_with_hooks`, `run_with_cache`, `model.hooks(...)`). A raw `register_forward_hook` on a `HookPoint` added after the model has been compiled is ignored by the compiled code.
+- **Each new arrangement of hooked hook points triggers a recompile.** Repeating an arrangement generally reuses its compiled version, though a hook whose captured values change (a `functools.partial` with a new argument, say) can cost one more. torch keeps at most `torch._dynamo.config.recompile_limit` compiled versions of the model (8 by default, the unhooked one included); past that it logs `torch._dynamo hit config.recompile_limit (8)` and runs any further hook arrangements uncompiled. Outputs stay correct either way. Raise the limit if a sweep cycles through more hook arrangements.
+- **Known gap: norm hooks break the graph.** On RMSNorm models (Llama, Qwen2, …) and on LayerNorm models whose bridge runs Hugging Face's own norm (OPT, BERT, …), a hook on a norm's `hook_scale` or `hook_normalized` splits the compiled graph. `run_with_cache` without a `names_filter` hooks every norm, so it hits this too. GPT-2's LayerNorm is not affected.
+
+---
+
 ## Lifecycle gotchas
 
 - **Temporary hooks added outside `run_with_hooks` / `model.hooks(...)` do NOT auto-clean.** Call `model.remove_all_hook_fns()` or you'll leak hooks across runs.
@@ -187,6 +230,7 @@ model.run_with_hooks(
 - **Hook functions that return a tensor replace the activation in-flight.** Returning `None` leaves it unchanged. In-place modification (`tensor[…] = …`) + `return tensor` is the common pattern.
 - **Backward hooks see `(grad,)` tuples** at the PyTorch level — the wrapper in `hook_points.py` unwraps to a bare tensor for you. Your hook function still receives a bare tensor.
 - **Hooks fire in registration order**, with `prepend=True` to register at the front.
+- **`attn.hook_in` edits are bypassed while `use_split_qkv_input` or `use_attn_in` is on.** With either flag on, Q/K/V are built from per-head copies of the block's residual taken *before* `ln1` (see [Model Structure](model_structure.md)), not from `blocks.N.attn.hook_in`. A hook there still fires and still caches, but what it returns does not reach the output, and the bridge warns. Hook `blocks.N.attn.hook_q_input` / `hook_k_input` / `hook_v_input` (or `blocks.N.attn.hook_attn_in`) to edit what the projections read.
 
 ---
 

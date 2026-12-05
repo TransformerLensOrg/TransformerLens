@@ -39,6 +39,9 @@ from transformer_lens.utilities import Slice, SliceInput, warn_if_mps
 if TYPE_CHECKING:
     from transformer_lens.model_protocol import TransformerLensModelWithWeights
 
+# HF configs name the token a tower's features replace `<modality>_token_id` or `_token_index`.
+_PLACEHOLDER_MODALITIES = ("image", "video", "audio")
+
 
 def _normalize_projection_to_2d(
     project: Optional[torch.Tensor],
@@ -49,6 +52,18 @@ def _normalize_projection_to_2d(
     if project.ndim == 1:
         return project.unsqueeze(-1), True
     return project, False
+
+
+def _project_onto(tensor: torch.Tensor, project: torch.Tensor) -> torch.Tensor:
+    """Project ``tensor``'s trailing ``d_model`` axis onto ``project``, promoting mixed dtypes.
+
+    Half-precision models cache norm scales in float32, so ``apply_ln_to_stack`` promotes
+    bf16/fp16 stacks to float32 while ``project`` (e.g. from ``W_U``) stays in model dtype.
+    """
+    common_dtype = torch.promote_types(tensor.dtype, project.dtype)
+    return tensor.to(device=tensor.device, dtype=common_dtype) @ project.to(
+        device=tensor.device, dtype=common_dtype
+    )
 
 
 class ActivationCache:
@@ -80,7 +95,7 @@ class ActivationCache:
     >>> print(labels[0:3])
     ['embed', 'pos_embed', '0_attn_out']
 
-    >>> answer = " road" # Note the proceeding space to match the model's tokenization
+    >>> answer = " road" # Note the preceding space to match the model's tokenization
     >>> logit_attrs = cache.logit_attrs(residual_stream, answer)
     >>> print(logit_attrs.shape) # Attention layers
     torch.Size([10, 1, 7])
@@ -150,6 +165,9 @@ class ActivationCache:
         self.has_batch_dim = has_batch_dim
         self.has_embed = "hook_embed" in self.cache_dict
         self.has_pos_embed = "hook_pos_embed" in self.cache_dict
+        # The prompt's own token ids, set by run_with_cache. Gemma swaps image and audio
+        # placeholders for padding before embedding, so `embed.hook_in` no longer shows them.
+        self.input_ids: Optional[torch.Tensor] = None
 
         # Note: model reference prevents garbage collection. Set cache.model = None if unneeded.
 
@@ -371,7 +389,13 @@ class ActivationCache:
             )
             for name, param in self.cache_dict.items()
         }
-        return ActivationCache(new_cache_dict, self.model, has_batch_dim=still_has_batch_dim)
+        sliced = ActivationCache(new_cache_dict, self.model, has_batch_dim=still_has_batch_dim)
+        if self.input_ids is not None:
+            batched = self.input_ids.ndim > 0 and self.input_ids.size(0) == batch_size
+            sliced.input_ids = (
+                batch_slice.apply(self.input_ids, dim=0) if batched else self.input_ids
+            )
+        return sliced
 
     def _mlp_input_includes_attn(self, layer: int) -> bool:
         """Whether the target block's MLP reads the current attention contribution."""
@@ -402,26 +426,44 @@ class ActivationCache:
         )
 
     def _mixer_out_names(self, layer: int) -> List[str]:
-        """Variant slots (``linear_attn``, ``mixer``, …) of a block without attention.
+        """Variant slots (``linear_attn``, ``mixer``, …) that write outside ``hook_attn_out``.
 
         Hybrid and SSM blocks write their sequence-mixer output in place of
-        ``hook_attn_out``; empty for attention blocks.
+        ``hook_attn_out``. Parallel hybrids (Falcon-H1) run a mixer beside attention
+        and add both outputs to the residual stream; that mixer is listed too.
         """
         from transformer_lens.model_bridge.generalized_components.block import (
             VARIANT_SUBMODULE_NAMES,
         )
 
-        if self._has_attn(layer):
-            return []
         modules = self._block_modules(layer) or {}
+        if self._has_attn(layer):
+            if "attn" not in modules:
+                return []
+            return [name for name in VARIANT_SUBMODULE_NAMES if name != "attn" and name in modules]
         return [name for name in VARIANT_SUBMODULE_NAMES if name in modules]
+
+    @staticmethod
+    def _mlp_contribution_scale(block: Any) -> float:
+        """Multiplier HF applies to the MLP output before the residual add."""
+        return getattr(
+            block, "mlp_contribution_scale", getattr(block, "residual_contribution_scale", 1.0)
+        )
+
+    @classmethod
+    def _neuron_contribution_scale(cls, block: Any) -> float:
+        """Multiplier from ``post @ W_out + b_out`` to the residual contribution.
+
+        Adds any multiplier inside the MLP after ``W_out`` (Falcon-H1's down multiplier),
+        which ``hook_mlp_out`` already includes but the neuron expansion does not.
+        """
+        mlp = block._modules.get("mlp") if isinstance(block._modules, dict) else None
+        return cls._mlp_contribution_scale(block) * getattr(mlp, "_neuron_contribution_scale", 1.0)
 
     def _has_mlp(self, layer: int) -> bool:
         """Whether block ``layer`` writes an MLP output separate from its mixer."""
         from transformer_lens.model_bridge.generalized_components.block import (
-            _BLOCK_INTERNAL_MODULES,
-            _NORM_PREFIXES,
-            _VARIANT_SUBMODULE_SET,
+            BlockBridge,
         )
 
         if self.model.cfg.attn_only:
@@ -431,12 +473,7 @@ class ActivationCache:
             return True
         # Mamba / NemotronH blocks hold only norms and a mixer. Anything else that writes to the
         # residual stream (e.g. a MoE without an `mlp` slot) keeps the `mlp_out` contract.
-        return any(
-            name not in _VARIANT_SUBMODULE_SET
-            and name not in _BLOCK_INTERNAL_MODULES
-            and not name.startswith(_NORM_PREFIXES)
-            for name in modules
-        )
+        return bool(BlockBridge.universal_submodules(modules))
 
     def _mixer_role(self, layer: int) -> Literal["attn", "mlp"]:
         """Residual slot a non-attention block's mixer fills.
@@ -460,7 +497,12 @@ class ActivationCache:
         )
         if block_type in ("mlp", "moe"):
             return f"{layer}_mlp_out"
-        if block_type in ("attention", "full_attention"):
+        # "linear_attention" marks a recurrent mixer (Mamba, Gated DeltaNet), not attention.
+        if (
+            isinstance(block_type, str)
+            and block_type.endswith("attention")
+            and block_type != "linear_attention"
+        ):
             return f"{layer}_attn_out"
         return f"{layer}_{name}_out"
 
@@ -469,30 +511,213 @@ class ActivationCache:
     ) -> Tuple[List[torch.Tensor], List[str]]:
         """Residual contributions of a non-attention block's mixer, e.g. ``0_linear_attn_out``.
 
-        Scaled by the block's ``residual_contribution_scale`` (Granite's ``residual_multiplier``
-        is applied after ``hook_out``), matching the head and neuron paths. ``subtract_bias``
-        drops the mixer's output bias first, for decompositions that carry it in their own
-        ``bias`` row.
+        Scaled as the residual add scales it, after ``hook_out``: the mixer's entry in
+        ``mixer_contribution_scales``, else the block's ``residual_contribution_scale``.
+        ``subtract_bias`` drops the output bias for decompositions that carry it in a ``bias`` row.
         """
         components: List[torch.Tensor] = []
-        labels: List[str] = []
         names = self._mixer_out_names(layer)
         block = self.model.blocks[layer]
-        scale = getattr(block, "residual_contribution_scale", 1.0)
-        # Same bias accumulated_bias counts for this block, so the two cancel exactly.
+        default_scale = getattr(block, "residual_contribution_scale", 1.0)
+        mixer_scales = getattr(block, "mixer_contribution_scales", {})
+        # Same bias accumulated_bias counts for this block, so the two cancel exactly. On a
+        # parallel hybrid that bias is the attention's, so the mixer keeps its own.
         bias = None
-        if subtract_bias and names:
+        if subtract_bias and names and not self._has_attn(layer):
             get_bias = getattr(self.model, "_get_block_variant_bias", None)
             bias = get_bias(block) if callable(get_bias) else None
         for i, name in enumerate(names):
             out = pos_slice.apply(self[f"blocks.{layer}.{name}.hook_out"], dim=-2)
             if i == 0 and isinstance(bias, torch.Tensor):
                 out = out - bias.to(out.device, out.dtype)
+            scale = mixer_scales.get(name, default_scale)
             if scale != 1.0:
                 out = out * scale
             components.append(out)
-            labels.append(self._mixer_label(layer, name))
-        return components, labels
+        return components, self._mixer_labels(layer)
+
+    def _mixer_labels(self, layer: int) -> List[str]:
+        """Labels of :meth:`_mixer_stack`'s rows for block ``layer``."""
+        return [self._mixer_label(layer, name) for name in self._mixer_out_names(layer)]
+
+    def _decomposition_layer(self, layer: Optional[int]) -> int:
+        """``None`` / ``-1`` mean the full stack: the residual entering the unembedding."""
+        if layer is None or layer == -1:
+            return int(self.model.cfg.n_layers)
+        # Counting back from the end is unsupported; it would silently stack too few layers.
+        if layer < -1:
+            raise ValueError(f"layer must be >= -1 (-1/None mean n_layers); got {layer}.")
+        return layer
+
+    def _placeholder_masks(self) -> Dict[str, torch.Tensor]:
+        """Positions of the prompt's image, video and audio placeholder tokens, by modality.
+
+        A multimodal model overwrites the embedding at these positions with tower features
+        (and DeepStack models add more there between early blocks), so the token embedding
+        is not what enters the stream.
+        """
+        tokens = (
+            self.input_ids if self.input_ids is not None else self.cache_dict.get("embed.hook_in")
+        )
+        config = getattr(getattr(self.model, "original_model", None), "config", None)
+        if not isinstance(tokens, torch.Tensor) or tokens.is_floating_point() or config is None:
+            return {}
+        if not self.has_batch_dim and tokens.ndim == 2 and tokens.shape[0] == 1:
+            tokens = tokens[0]
+        masks: Dict[str, torch.Tensor] = {}
+        for modality in _PLACEHOLDER_MODALITIES:
+            for suffix in ("token_id", "token_index"):
+                token_id = getattr(config, f"{modality}_{suffix}", None)
+                if isinstance(token_id, bool) or not isinstance(token_id, int):
+                    continue
+                mask = tokens == token_id
+                if mask.any():
+                    masks[modality] = mask | masks.get(modality, torch.zeros_like(mask))
+        return masks
+
+    def _input_feature_terms(self) -> List[Tuple[str, torch.Tensor]]:
+        """``embed`` and one row per modality whose features replaced it, e.g. ``image_embed``.
+
+        The feature rows hold the stream entering block 0 at the replaced positions and
+        zeros elsewhere; ``embed`` is zeroed there, so the rows still sum to the stream.
+        Without placeholder tokens this is ``hook_embed`` alone.
+        """
+        embed = self["hook_embed"]
+        masks = self._placeholder_masks()
+        entered = self.cache_dict.get("blocks.0.hook_resid_pre")
+        if not masks or entered is None or entered.shape != embed.shape:
+            return [("embed", embed)]
+        if any(mask.shape != embed.shape[:-1] for mask in masks.values()):
+            return [("embed", embed)]
+        masks = {modality: mask.to(embed.device) for modality, mask in masks.items()}
+        features = entered
+        if self.has_pos_embed and self["hook_pos_embed"].shape[-2:] == embed.shape[-2:]:
+            features = entered - self["hook_pos_embed"]
+        # A placeholder the model left alone (no image passed) still carries its token embedding.
+        changed = (features != embed).any(dim=-1)
+        rows: List[Tuple[str, torch.Tensor]] = []
+        replaced = torch.zeros_like(changed)
+        for modality, mask in masks.items():
+            here = mask & changed
+            if here.any():
+                rows.append((f"{modality}_embed", features * here[..., None]))
+                replaced = replaced | here
+        return [("embed", embed * ~replaced[..., None])] + rows
+
+    def _between_block_feature_terms(self, layer: int) -> List[Tuple[str, torch.Tensor]]:
+        """Tower features added to the stream between block ``layer - 1`` and ``layer``.
+
+        Qwen3-VL's DeepStack adds extra vision features at the image positions inside the
+        decoder loop, outside any block, so no block output carries them. Read as the
+        stream's step across that gap, at placeholder positions only. Past the last block
+        the gap ends at the final norm: a checkpoint with fewer blocks than DeepStack
+        levels takes its last features there.
+        """
+        if layer <= 0:
+            return []
+        past_the_stack = layer >= int(self.model.cfg.n_layers)
+        entered = self.cache_dict.get(
+            "ln_final.hook_in" if past_the_stack else f"blocks.{layer}.hook_resid_pre"
+        )
+        left = self.cache_dict.get(f"blocks.{layer - 1}.hook_resid_post")
+        if entered is None or left is None or entered.shape != left.shape:
+            return []
+        rows: List[Tuple[str, torch.Tensor]] = []
+        for modality, mask in self._placeholder_masks().items():
+            if mask.shape != entered.shape[:-1]:
+                continue
+            added = (entered - left) * mask.to(entered.device)[..., None]
+            if added.any():
+                rows.append((f"{layer}_{modality}_embed", added))
+        return rows
+
+    def _resid_component_plan(
+        self,
+        layer: int,
+        mode: Literal["all", "mlp", "attn"] = "all",
+        mlp_input: bool = False,
+        incl_embeds: bool = True,
+    ) -> List[Tuple[List[str], Callable[[], List[torch.Tensor]]]]:
+        """:meth:`decompose_resid`'s rows as ``(labels, read)`` groups.
+
+        Block-row labels depend only on the block layout; the embedding rows' labels depend on
+        the cached activations. ``read`` fetches the group's tensors from the cache.
+        """
+        incl_attn = mode != "mlp"
+        incl_mlp = mode != "attn" and not self.model.cfg.attn_only
+        hook_dict = getattr(self.model, "hook_dict", None)
+        registered = hook_dict if isinstance(hook_dict, dict) else None
+        plan: List[Tuple[List[str], Callable[[], List[torch.Tensor]]]] = []
+
+        def read(key: Any) -> Callable[[], List[torch.Tensor]]:
+            return lambda: [self[key]]
+
+        def mlp_out(l: int) -> List[torch.Tensor]:
+            # Several modules can feed one MLP-side add (GraniteMoeHybrid sums its MoE and
+            # shared MLP inline), leaving no hook_mlp_out; the residual difference is that write.
+            if registered is not None and f"blocks.{l}.hook_mlp_out" not in registered:
+                resid = (f"blocks.{l}.hook_resid_mid", f"blocks.{l}.hook_resid_post")
+                if all(name in registered for name in resid):
+                    return [self[("resid_post", l)] - self[("resid_mid", l)]]
+            return [self[("mlp_out", l)]]
+
+        def add_mixer(l: int) -> None:
+            plan.append((self._mixer_labels(l), lambda: self._mixer_stack(l, Slice(None))[0]))
+
+        def add_attn_slot(l: int) -> None:
+            if self._has_attn(l):
+                plan.append(([f"{l}_attn_out"], read(("attn_out", l))))
+                # Parallel hybrids (Falcon-H1) add a mixer output beside attention.
+                if self._mixer_out_names(l):
+                    add_mixer(l)
+            elif self._mixer_role(l) == "attn":
+                add_mixer(l)
+
+        def add_mlp_slot(l: int) -> None:
+            if self._has_mlp(l):
+                plan.append(([f"{l}_mlp_out"], lambda: mlp_out(l)))
+            elif not self._has_attn(l) and self._mixer_role(l) == "mlp":
+                add_mixer(l)
+
+        def add_between_block_features(l: int) -> None:
+            rows = self._between_block_feature_terms(l) if incl_embeds else []
+            if rows:
+                plan.append(([label for label, _ in rows], lambda: [row for _, row in rows]))
+
+        if incl_embeds:
+            if self.has_embed:
+                rows = self._input_feature_terms()
+                plan.append(([label for label, _ in rows], lambda: [row for _, row in rows]))
+            if self.has_pos_embed:
+                plan.append((["pos_embed"], read("hook_pos_embed")))
+        for l in range(layer):
+            add_between_block_features(l)
+            if incl_attn:
+                add_attn_slot(l)
+            if incl_mlp:
+                add_mlp_slot(l)
+        add_between_block_features(layer)
+        if mlp_input and incl_attn and self._mlp_input_includes_attn(layer):
+            add_attn_slot(layer)
+        return plan
+
+    def decompose_resid_labels(
+        self,
+        layer: Optional[int] = None,
+        mlp_input: bool = False,
+        mode: Literal["all", "mlp", "attn"] = "all",
+        incl_embeds: bool = True,
+    ) -> List[str]:
+        """The labels :meth:`decompose_resid` returns for these arguments. Block rows come from
+        the block layout alone, so a tool can check them before running the model; the embedding
+        rows (``embed``, ``image_embed``, …) need the cached activations."""
+        plan = self._resid_component_plan(
+            self._decomposition_layer(layer),
+            mode=mode,
+            mlp_input=mlp_input,
+            incl_embeds=incl_embeds,
+        )
+        return [label for labels, _ in plan for label in labels]
 
     def accumulated_resid(
         self,
@@ -627,10 +852,7 @@ class ActivationCache:
         """
         if not isinstance(pos_slice, Slice):
             pos_slice = Slice(pos_slice)
-        if layer is None or layer == -1:
-            # Default to the residual stream immediately pre unembed
-            layer = self.model.cfg.n_layers
-        assert isinstance(layer, int)
+        layer = self._decomposition_layer(layer)
         labels = []
         components_list = []
         for l in range(layer + 1):
@@ -789,6 +1011,14 @@ class ActivationCache:
                 incorrect_tokens
             )
 
+        # W_U omits any constant factor the architecture applies to the unembedding
+        # output (e.g. Granite's logits_scaling); include it so attributions sum to logits.
+        output_logits_scale = getattr(
+            getattr(self.model, "adapter", None), "output_logits_scale", None
+        )
+        if callable(output_logits_scale):
+            logit_directions = logit_directions * output_logits_scale()
+
         scaled_residual_stack = self.apply_ln_to_stack(
             residual_stack,
             layer=-1,
@@ -845,7 +1075,10 @@ class ActivationCache:
                 attention components. Defaults to "all". On SSM / hybrid models, blocks without
                 attention contribute their sequence-mixer output (e.g. ``0_linear_attn_out``,
                 ``0_mixer_out``) in the attention slot, and blocks without an MLP contribute no
-                ``mlp_out``.
+                ``mlp_out``. Parallel hybrids (Falcon-H1) add their mixer output
+                (``0_mamba_out``) after ``0_attn_out``. A sequential block with no
+                ``hook_mlp_out`` (GraniteMoeHybrid with experts sums its MoE and shared MLP
+                inline) contributes ``resid_post - resid_mid`` as its ``mlp_out``.
             apply_ln:
                 Whether to apply LayerNorm to the stack.
             pos_slice:
@@ -853,7 +1086,11 @@ class ActivationCache:
                 Defaults to None, do nothing.
             incl_embeds:
                 Whether to include embed & pos_embed, whose hooks expose their
-                contributions to the residual stream.
+                contributions to the residual stream. On a prompt with an image, video or
+                audio clip the tower features that replace the placeholder tokens get their
+                own row (``image_embed``, ``audio_embed``), and ``embed`` is zero there.
+                Features a model adds between blocks (Qwen3-VL's DeepStack) get a row
+                named for the block they enter, e.g. ``1_image_embed``.
             return_labels:
                 Whether to return a list of labels for the residual stream components.
                 Useful for labelling graphs.
@@ -865,47 +1102,12 @@ class ActivationCache:
         if not isinstance(pos_slice, Slice):
             pos_slice = Slice(pos_slice)
         pos_slice = cast(Slice, pos_slice)  # mypy can't seem to infer this
-        if layer is None or layer == -1:
-            # Default to the residual stream immediately pre unembed
-            layer = self.model.cfg.n_layers
-        assert isinstance(layer, int)
-
-        incl_attn = mode != "mlp"
-        incl_mlp = mode != "attn" and not self.model.cfg.attn_only
-        components_list = []
-        labels = []
-        if incl_embeds:
-            if self.has_embed:
-                components_list = [self["hook_embed"]]
-                labels.append("embed")
-            if self.has_pos_embed:
-                components_list.append(self["hook_pos_embed"])
-                labels.append("pos_embed")
-
-        def add_mixer(l: int) -> None:
-            mixers, mixer_labels = self._mixer_stack(l, Slice(None))
-            components_list.extend(mixers)
-            labels.extend(mixer_labels)
-
-        def add_attn_slot(l: int) -> None:
-            if self._has_attn(l):
-                components_list.append(self[("attn_out", l)])
-                labels.append(f"{l}_attn_out")
-            elif self._mixer_role(l) == "attn":
-                add_mixer(l)
-
-        for l in range(layer):
-            if incl_attn:
-                add_attn_slot(l)
-            if incl_mlp:
-                if self._has_mlp(l):
-                    components_list.append(self[("mlp_out", l)])
-                    labels.append(f"{l}_mlp_out")
-                elif not self._has_attn(l) and self._mixer_role(l) == "mlp":
-                    add_mixer(l)
-        if mlp_input and incl_attn and self._mlp_input_includes_attn(layer):
-            add_attn_slot(layer)
-        components_list = [pos_slice.apply(c, dim=-2) for c in components_list]
+        layer = self._decomposition_layer(layer)
+        plan = self._resid_component_plan(
+            layer, mode=mode, mlp_input=mlp_input, incl_embeds=incl_embeds
+        )
+        labels = [label for entry_labels, _ in plan for label in entry_labels]
+        components_list = [pos_slice.apply(c, dim=-2) for _, read in plan for c in read()]
         if components_list:
             components = torch.stack(components_list, dim=0)
         else:
@@ -916,7 +1118,11 @@ class ActivationCache:
             )
         if apply_ln:
             components = self.apply_ln_to_stack(
-                components, layer, pos_slice=pos_slice, mlp_input=mlp_input
+                components,
+                layer,
+                pos_slice=pos_slice,
+                mlp_input=mlp_input,
+                has_batch_dim=self.has_batch_dim,
             )
         if return_labels:
             return components, labels
@@ -963,6 +1169,12 @@ class ActivationCache:
             ):
                 continue
             all_cached = False
+
+            # Routed attention (JetMoE's mixture of attention heads) has no static W_O.
+            routed = getattr(self.model.blocks[layer].attn, "head_results_from_cache", None)
+            if callable(routed):
+                self.cache_dict[result_key] = routed(self, layer)
+                continue
 
             z = self[("z", layer, "attn")]
             weights = self.model.blocks[layer].attn.W_O
@@ -1204,7 +1416,12 @@ class ActivationCache:
         return x.to(input_dtype)
 
     def _post_norm_bias_correction(
-        self, layer: int, mlp_input: bool, include_mlp_biases: bool, pos_slice: Slice
+        self,
+        layer: int,
+        mlp_input: bool,
+        include_mlp_biases: bool,
+        pos_slice: Slice,
+        dtype: Optional[torch.dtype] = None,
     ) -> Optional[torch.Tensor]:
         """Per-position ``accumulated_bias`` fix: post-norm blocks add ``norm_map(b) + norm_b``."""
         correction: Optional[torch.Tensor] = None
@@ -1224,13 +1441,25 @@ class ActivationCache:
                 out_bias = getattr(self.model, "_get_block_variant_bias")(block)
             else:
                 out_bias = getattr(block.mlp, "b_out", None) if "mlp" in block._modules else None
-            raw = torch.zeros(self.model.cfg.d_model, device=scale.device, dtype=scale.dtype)
+            bias_dtype = (
+                dtype
+                or (out_bias.dtype if out_bias is not None else None)
+                or (weight.dtype if weight is not None else None)
+                or (norm_bias.dtype if norm_bias is not None else None)
+                or scale.dtype
+            )
+            raw = torch.zeros(self.model.cfg.d_model, device=scale.device, dtype=bias_dtype)
             if out_bias is not None:
-                raw = out_bias.to(device=scale.device, dtype=scale.dtype)
+                raw = out_bias.to(device=scale.device, dtype=bias_dtype)
             mapped = self._apply_post_norm_map(raw, scale, weight, centers)
             if norm_bias is not None:
-                mapped = mapped + norm_bias.to(device=scale.device)
-            delta = (mapped - raw) * getattr(block, "residual_contribution_scale", 1.0)
+                mapped = mapped + norm_bias.to(device=scale.device, dtype=bias_dtype)
+            contribution_scale = (
+                getattr(block, "residual_contribution_scale", 1.0)
+                if kind == "attn"
+                else self._neuron_contribution_scale(block)
+            )
+            delta = ((mapped - raw) * contribution_scale).to(bias_dtype)
             correction = delta if correction is None else correction + delta
         return correction
 
@@ -1332,7 +1561,9 @@ class ActivationCache:
             )
 
         if apply_ln:
-            components = self.apply_ln_to_stack(components, layer, pos_slice=pos_slice)
+            components = self.apply_ln_to_stack(
+                components, layer, pos_slice=pos_slice, has_batch_dim=self.has_batch_dim
+            )
 
         if return_labels:
             return components, labels
@@ -1353,23 +1584,43 @@ class ActivationCache:
             activation_name:
                 The name of the activation to be stacked
             layer:
-                'Layer index - heads' at all layers strictly before this are included. layer must be
-                in [1, n_layers-1], or any of (n_layers, -1, None), which all mean the final layer.
+                Activations from all layers strictly before this one are stacked. Must be in
+                [1, n_layers]; -1 or None (the default) means all layers.
             sublayer_type:
                 The sub layer type of the activation, passed to utils.get_act_name. Can normally be
                 inferred.
-            incl_remainder:
-                Whether to return a final term which is "the rest of the residual stream".
         """
-        if layer is None or layer == -1:
-            # Default to the residual stream immediately pre unembed
-            layer = self.model.cfg.n_layers
+        layer = self._decomposition_layer(layer)
 
         components = []
         for l in range(layer):
             components.append(self[(activation_name, l, sublayer_type)])
 
         return torch.stack(components, dim=0)
+
+    def _check_neurons_expandable(
+        self,
+        layer: int,
+        alternative: str = "Use expand_neurons=False or decompose_resid instead.",
+    ) -> None:
+        """Raise when block ``layer`` writes an MLP output with no single ``W_out`` to expand."""
+        from transformer_lens.model_bridge.generalized_components.moe import MoEBridge
+
+        modules = self._block_modules(layer)
+        if modules is None or not self._has_mlp(layer):
+            return
+        if "mlp" not in modules:
+            names = ", ".join(n for n in modules if not n.startswith(("hook", "_")))
+            raise NotImplementedError(
+                f"blocks.{layer} writes an MLP-side output without an `mlp` submodule "
+                f"({names}), so its neurons cannot be expanded. {alternative}"
+            )
+        mlp = modules["mlp"]
+        if isinstance(mlp, MoEBridge) and not mlp.bound_dense:
+            raise NotImplementedError(
+                f"blocks.{layer}.mlp is a mixture-of-experts layer with per-expert weights, "
+                f"so its neurons cannot be expanded. {alternative}"
+            )
 
     def get_neuron_results(
         self,
@@ -1380,7 +1631,7 @@ class ActivationCache:
     ) -> torch.Tensor:
         """Get Neuron Results.
 
-        Get the results of for neurons in a specific layer (i.e, how much each neuron contributes to
+        Get the results for neurons in a specific layer (i.e, how much each neuron contributes to
         the residual stream). Does it for the subset of neurons specified by neuron_slice, defaults
         to all of them. Does *not* cache these because it's expensive in space and cheap to compute.
 
@@ -1388,7 +1639,7 @@ class ActivationCache:
             layer:
                 Layer index.
             neuron_slice:
-                Slice of the neuron.
+                Slice of the neuron. An int drops the neuron axis from the result.
             pos_slice:
                 Slice of the positions.
             project_output_onto:
@@ -1405,29 +1656,32 @@ class ActivationCache:
         if not isinstance(pos_slice, Slice):
             pos_slice = Slice(pos_slice)
 
+        self._check_neurons_expandable(layer, f"Read blocks.{layer}.hook_mlp_out instead.")
         neuron_acts = self[("post", layer, "mlp")]
         block = self.model.blocks[layer]
         W_out = block.mlp.W_out
-        contribution_scale = getattr(block, "residual_contribution_scale", 1.0)
+        contribution_scale = self._neuron_contribution_scale(block)
         if pos_slice is not None:
             # Note - order is important, as Slice.apply *may* collapse a dimension, so this ensures
             # that position dimension is -2 when we apply position slice
             neuron_acts = pos_slice.apply(neuron_acts, dim=-2)
-        if neuron_slice is not None:
-            neuron_acts = neuron_slice.apply(neuron_acts, dim=-1)
-            W_out = neuron_slice.apply(W_out, dim=0)
-        if contribution_scale != 1.0:
-            neuron_acts = neuron_acts * contribution_scale
         post = self._post_norm_map(layer, "ln2_post", pos_slice)
         if post is not None:
             scale, weight, centers, _ = post
             # center(a_n W_out_n) / s * w = (a_n / s) * center(W_out_n) * w
             W_out = self._apply_post_norm_map(W_out, torch.ones(()), weight, centers)
+            # Divide before slicing: an int neuron_slice would drop the neuron axis that
+            # scale's trailing size-1 axis broadcasts over.
             neuron_acts = (neuron_acts / scale).to(neuron_acts.dtype)
+        if neuron_slice is not None:
+            neuron_acts = neuron_slice.apply(neuron_acts, dim=-1)
+            W_out = neuron_slice.apply(W_out, dim=0)
+        if contribution_scale != 1.0:
+            neuron_acts = neuron_acts * contribution_scale
         if project_output_onto is None:
             return neuron_acts[..., None] * W_out
         # W_out: [d_mlp, d_model]; project: [d_model] or [d_model, n_outs]
-        projected = W_out @ project_output_onto
+        projected = _project_onto(W_out, project_output_onto)
         if project_output_onto.ndim == 1:
             return neuron_acts * projected
         return neuron_acts[..., None] * projected
@@ -1521,7 +1775,7 @@ class ActivationCache:
                 continue
             block = self.model.blocks[l]
             W_out_l = block.mlp.W_out  # [d_mlp, d_model]
-            contribution_scale = getattr(block, "residual_contribution_scale", 1.0)
+            contribution_scale = self._neuron_contribution_scale(block)
             post = self._post_norm_map(l, "ln2_post", pos_slice)
             if post is not None:
                 post_scale, post_weight, post_centers, _ = post
@@ -1529,7 +1783,7 @@ class ActivationCache:
                     W_out_l, torch.ones(()), post_weight, post_centers
                 )
             W_out_l_sliced = neuron_slice.apply(W_out_l, dim=0)
-            W_proj_l = W_out_l_sliced @ project_2d  # [d_mlp, n_outs]
+            W_proj_l = _project_onto(W_out_l_sliced, project_2d)  # [d_mlp, n_outs]
             if apply_centering:
                 assert sum_p is not None  # set when apply_centering, narrow for mypy
                 W_means_l = W_out_l_sliced.mean(dim=-1)  # [d_mlp]
@@ -1645,14 +1899,7 @@ class ActivationCache:
         # Mamba / NemotronH blocks without an MLP have no neurons.
         mlp_layers = [l for l in range(layer) if self._has_mlp(l)]
         for l in mlp_layers:
-            modules = self._block_modules(l)
-            if modules is not None and "mlp" not in modules:
-                names = ", ".join(n for n in modules if not n.startswith(("hook", "_")))
-                raise NotImplementedError(
-                    f"blocks.{l} writes an MLP-side output without an `mlp` submodule "
-                    f"({names}), so its neurons cannot be expanded. Use "
-                    "expand_neurons=False or decompose_resid instead."
-                )
+            self._check_neurons_expandable(l)
         labels = [f"L{l}N{h}" for l in mlp_layers for h in neuron_labels]
         if mlp_input and layer < self.model.cfg.n_layers:
             stream = "resid_mid" if self._mlp_input_includes_attn(layer) else "resid_pre"
@@ -1671,9 +1918,13 @@ class ActivationCache:
                 # Linearity of cached-scale LN: remainder is LN_s(target) @ p - sum(neurons).
                 target = pos_slice.apply(self[remainder_target], dim=-2)
                 target_ln = self.apply_ln_to_stack(
-                    target[None], layer, pos_slice=pos_slice, mlp_input=mlp_input
+                    target[None],
+                    layer,
+                    pos_slice=pos_slice,
+                    mlp_input=mlp_input,
+                    has_batch_dim=self.has_batch_dim,
                 )[0]
-                remainder = target_ln @ project_2d
+                remainder = _project_onto(target_ln, project_2d)
                 if components.shape[0] > 0:
                     remainder = remainder - components.sum(dim=0)
                 components = torch.cat([components, remainder[None]], dim=0)
@@ -1698,14 +1949,14 @@ class ActivationCache:
                 if incl_remainder:
                     remainder_full = pos_slice.apply(self[remainder_target], dim=-2)
                     if project_2d is not None:
-                        remainder_full = remainder_full @ project_2d
+                        remainder_full = _project_onto(remainder_full, project_2d)
                     remainder = remainder_full - components.sum(dim=0)
                     components = torch.cat([components, remainder[None]], dim=0)
                     labels.append("remainder")
             elif incl_remainder:
                 remainder_full = pos_slice.apply(self[remainder_target], dim=-2)
                 if project_2d is not None:
-                    remainder_full = remainder_full @ project_2d
+                    remainder_full = _project_onto(remainder_full, project_2d)
                 components = torch.cat([remainder_full[None]], dim=0)
                 labels.append("remainder")
             else:
@@ -1722,7 +1973,11 @@ class ActivationCache:
 
             if apply_ln:
                 components = self.apply_ln_to_stack(
-                    components, layer, pos_slice=pos_slice, mlp_input=mlp_input
+                    components,
+                    layer,
+                    pos_slice=pos_slice,
+                    mlp_input=mlp_input,
+                    has_batch_dim=self.has_batch_dim,
                 )
 
         if squeeze_projected:
@@ -1851,7 +2106,8 @@ class ActivationCache:
            layers only on SSM / hybrid models)
         2. Sequence-mixer results of blocks without attention heads (SSM / hybrid
            models only; one row per mixer, e.g. ``0_linear_attn_out``, output bias
-           excluded since it is in the ``bias`` row). MLP-type passthrough mixers
+           excluded since it is in the ``bias`` row), and of mixers that run beside
+           attention (Falcon-H1's ``0_mamba_out``, bias included). MLP-type passthrough mixers
            (NemotronH) appear here only when ``expand_neurons=True``; otherwise they
            are part of the MLP rows below.
         3. Neuron / MLP results (only if ``cfg.attn_only=False`` and
@@ -1892,10 +2148,7 @@ class ActivationCache:
                 cached-scale LN so the same memory benefit holds. Output last-dim is squeezed
                 for a 1D projection; ``num_outputs`` for 2D.
         """
-        if layer is None or layer == -1:
-            # Default to the residual stream immediately pre unembed
-            layer = self.model.cfg.n_layers
-        assert layer is not None  # keep mypy happy
+        layer = self._decomposition_layer(layer)
 
         if not isinstance(pos_slice, Slice):
             pos_slice = Slice(pos_slice)
@@ -1907,18 +2160,26 @@ class ActivationCache:
         ln_folded = apply_ln and project_2d is not None
 
         def _ln_then_project(stack: torch.Tensor) -> torch.Tensor:
-            stack = self.apply_ln_to_stack(stack, layer, pos_slice=pos_slice, mlp_input=mlp_input)
-            return stack @ project_2d if project_2d is not None else stack
+            stack = self.apply_ln_to_stack(
+                stack,
+                layer,
+                pos_slice=pos_slice,
+                mlp_input=mlp_input,
+                has_batch_dim=self.has_batch_dim,
+            )
+            return _project_onto(stack, project_2d) if project_2d is not None else stack
 
         head_stack, head_labels = self.stack_head_results(
             layer + int(mlp_input and self._mlp_input_includes_attn(layer)),
             pos_slice=pos_slice,
             return_labels=True,
         )
+        resid_dtype = head_stack.dtype
+        resid_device = head_stack.device
         if ln_folded:
             head_stack = _ln_then_project(head_stack)
         elif project_2d is not None:
-            head_stack = head_stack @ project_2d
+            head_stack = _project_onto(head_stack, project_2d)
         labels = head_labels
         components = [head_stack]
         # Blocks without attention heads: add each mixer output whole. Its output bias is dropped
@@ -1937,7 +2198,7 @@ class ActivationCache:
             if ln_folded:
                 mixer_stack = _ln_then_project(mixer_stack)
             elif project_2d is not None:
-                mixer_stack = mixer_stack @ project_2d
+                mixer_stack = _project_onto(mixer_stack, project_2d)
             components.append(mixer_stack)
         if not self.model.cfg.attn_only and layer > 0:
             if expand_neurons:
@@ -1968,30 +2229,40 @@ class ActivationCache:
                 if ln_folded:
                     mlp_stack = _ln_then_project(mlp_stack)
                 elif project_2d is not None:
-                    mlp_stack = mlp_stack @ project_2d
+                    mlp_stack = _project_onto(mlp_stack, project_2d)
                 labels.extend(mlp_labels)
                 components.append(mlp_stack)
 
         if self.has_embed:
-            embed = pos_slice.apply(self["hook_embed"], -2)[None]
-            if ln_folded:
-                embed = _ln_then_project(embed)
-            elif project_2d is not None:
-                embed = embed @ project_2d
-            labels.append("embed")
-            components.append(embed)
+            feature_rows = self._input_feature_terms()
+            for between in range(1, layer + 1):
+                feature_rows += self._between_block_feature_terms(between)
+            for label, row in feature_rows:
+                embed = pos_slice.apply(row, -2)[None]
+                if ln_folded:
+                    embed = _ln_then_project(embed)
+                elif project_2d is not None:
+                    embed = _project_onto(embed, project_2d)
+                labels.append(label)
+                components.append(embed)
         if self.has_pos_embed:
             pos_embed = pos_slice.apply(self["pos_embed"], -2)[None]
             if ln_folded:
                 pos_embed = _ln_then_project(pos_embed)
             elif project_2d is not None:
-                pos_embed = pos_embed @ project_2d
+                pos_embed = _project_onto(pos_embed, project_2d)
             labels.append("pos_embed")
             components.append(pos_embed)
         # If we didn't expand the neurons, the MLP biases are already included in the MLP outputs.
-        bias_full = self.model.accumulated_bias(layer, mlp_input, include_mlp_biases=expand_neurons)
+        bias_full = self.model.accumulated_bias(
+            layer, mlp_input, include_mlp_biases=expand_neurons
+        ).to(device=resid_device, dtype=resid_dtype)
         bias_correction = self._post_norm_bias_correction(
-            layer, mlp_input, include_mlp_biases=expand_neurons, pos_slice=pos_slice
+            layer,
+            mlp_input,
+            include_mlp_biases=expand_neurons,
+            pos_slice=pos_slice,
+            dtype=resid_dtype,
         )
         if ln_folded:
             # Expand bias to per-position d_model shape so LN can center, then project.
@@ -2005,14 +2276,18 @@ class ActivationCache:
                 bias_full = bias_full + bias_correction
             if project_2d is not None:
                 # Bias is [d_model], so project post-hoc for shape compatibility — no memory win here.
-                bias_full = bias_full @ project_2d
+                bias_full = _project_onto(bias_full, project_2d)
             bias = bias_full.expand((1,) + head_stack.shape[1:])
         labels.append("bias")
         components.append(bias)
         residual_stack = torch.cat(components, dim=0)
         if apply_ln and not ln_folded:
             residual_stack = self.apply_ln_to_stack(
-                residual_stack, layer, pos_slice=pos_slice, mlp_input=mlp_input
+                residual_stack,
+                layer,
+                pos_slice=pos_slice,
+                mlp_input=mlp_input,
+                has_batch_dim=self.has_batch_dim,
             )
 
         if squeeze_projected:

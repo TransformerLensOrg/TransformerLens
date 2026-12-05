@@ -101,10 +101,11 @@ def _dec_block(adapter: T5Gemma2ArchitectureAdapter) -> Any:
 
 
 class TestT5Gemma2AdapterConfig:
-    def test_encoder_attn_has_rotary_hooks(self, adapter: T5Gemma2ArchitectureAdapter) -> None:
+    def test_encoder_attn_has_no_rotary_hooks(self, adapter: T5Gemma2ArchitectureAdapter) -> None:
+        """The encoder delegates to HF's attention, which applies RoPE out of the bridge's reach."""
         attn = _enc_block(adapter).submodules["attn"]
-        assert hasattr(attn, "hook_rot_q")
-        assert hasattr(attn, "hook_rot_k")
+        assert not hasattr(attn, "hook_rot_q")
+        assert not hasattr(attn, "hook_rot_k")
 
     def test_gated_mlp_is_true(self, adapter: T5Gemma2ArchitectureAdapter) -> None:
         assert adapter.cfg.gated_mlp is True
