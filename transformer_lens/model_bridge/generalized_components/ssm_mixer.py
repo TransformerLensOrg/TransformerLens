@@ -152,7 +152,8 @@ class SSMMixerBridge(SSMStateHookMixin, GeneralizedComponent):
         time_step, B, C = ssm_params.split([dt_rank, state, state], dim=-1)  # B, C: [b, seq, state]
         # FalconMamba applies a parameter-free RMS to B/C/dt before dt_proj.
         rms_eps = getattr(oc, "rms_eps", None)
-        if rms_eps is not None:
+        # From transformers 5.15 the mixer's dt/b/c_layernorm modules apply it below instead.
+        if rms_eps is not None and getattr(oc, "dt_layernorm", None) is None:
             B = _weightless_rms(B, rms_eps)
             C = _weightless_rms(C, rms_eps)
             time_step = _weightless_rms(time_step, rms_eps)
