@@ -258,6 +258,7 @@ class NativeAttention(nn.Module):
     """
 
     accepts_pattern_fn = True
+    accepts_scores_fn = True
 
     causal_mask: torch.Tensor
 
@@ -309,6 +310,7 @@ class NativeAttention(nn.Module):
         position_ids: Optional[torch.Tensor] = None,
         pattern_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
         shortformer_pos_embed: Optional[torch.Tensor] = None,
+        scores_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch, seq, _ = hidden_states.shape
@@ -341,6 +343,8 @@ class NativeAttention(nn.Module):
         if attention_mask is not None:
             block_mask = self._combine_attention_mask(block_mask, attention_mask, batch=batch)
         scores = scores.masked_fill(block_mask, float("-inf"))
+        if scores_fn is not None:
+            scores = scores_fn(scores)
 
         pattern = F.softmax(scores, dim=-1)
         # Fully masked padding queries softmax to NaN; overwrite masked entries

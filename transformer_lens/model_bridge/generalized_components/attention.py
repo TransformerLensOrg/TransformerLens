@@ -881,6 +881,9 @@ class AttentionBridge(GeneralizedComponent):
         pattern_hooked_inside = bool(getattr(self.original_component, "accepts_pattern_fn", False))
         if pattern_hooked_inside:
             kwargs["pattern_fn"] = self.hook_pattern
+        scores_hooked_inside = bool(getattr(self.original_component, "accepts_scores_fn", False))
+        if scores_hooked_inside:
+            kwargs["scores_fn"] = self.hook_attn_scores
         # Relative-position-bias modules (T5 family) return position_bias, not
         # attention weights, in output[1]: force the real weights into the
         # output and capture Q/K to rebuild the pre-softmax scores.
@@ -923,9 +926,10 @@ class AttentionBridge(GeneralizedComponent):
                         )
                     # Also store for potential hook_attn_scores (before softmax)
                     # Note: Most HF implementations return post-softmax weights
-                    self._fire_post_hoc_hook(
-                        self.hook_attn_scores, second_element, "hook_attn_scores"
-                    )
+                    if not scores_hooked_inside:
+                        self._fire_post_hoc_hook(
+                            self.hook_attn_scores, second_element, "hook_attn_scores"
+                        )
                 output = (attn_output, second_element) + output[2:]
         elif isinstance(output, tuple) and len(output) == 1:
             output = (self.hook_out(output[0]),)
