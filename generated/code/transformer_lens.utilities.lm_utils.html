@@ -179,6 +179,8 @@
 <li class="toctree-l2 current has-children"><a class="reference internal" href="transformer_lens.html">transformer_lens package</a><input checked="" class="toctree-checkbox" id="toctree-checkbox-3" name="toctree-checkbox-3" role="switch" type="checkbox"/><label for="toctree-checkbox-3"><div class="visually-hidden">Toggle navigation of transformer_lens package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul class="current">
 <li class="toctree-l3 has-children"><a class="reference internal" href="transformer_lens.benchmarks.html">transformer_lens.benchmarks package</a><input class="toctree-checkbox" id="toctree-checkbox-4" name="toctree-checkbox-4" role="switch" type="checkbox"/><label for="toctree-checkbox-4"><div class="visually-hidden">Toggle navigation of transformer_lens.benchmarks package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.activation_cache.html">transformer_lens.benchmarks.activation_cache module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage.html">transformer_lens.benchmarks.adapter_coverage module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage_runner.html">transformer_lens.benchmarks.adapter_coverage_runner module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.audio.html">transformer_lens.benchmarks.audio module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.backward_gradients.html">transformer_lens.benchmarks.backward_gradients module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.component_benchmark.html">transformer_lens.benchmarks.component_benchmark module</a></li>
@@ -424,6 +426,8 @@
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.marian.html">transformer_lens.model_bridge.supported_architectures.marian module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mbart.html">transformer_lens.model_bridge.supported_architectures.mbart module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mingpt.html">transformer_lens.model_bridge.supported_architectures.mingpt module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm.html">transformer_lens.model_bridge.supported_architectures.minicpm module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm3.html">transformer_lens.model_bridge.supported_architectures.minicpm3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minimax_m2.html">transformer_lens.model_bridge.supported_architectures.minimax_m2 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.ministral3.html">transformer_lens.model_bridge.supported_architectures.ministral3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mistral.html">transformer_lens.model_bridge.supported_architectures.mistral module</a></li>
@@ -522,6 +526,7 @@
 <li class="toctree-l4 has-children"><a class="reference internal" href="transformer_lens.tools.model_registry.html">transformer_lens.tools.model_registry package</a><input class="toctree-checkbox" id="toctree-checkbox-23" name="toctree-checkbox-23" role="switch" type="checkbox"/><label for="toctree-checkbox-23"><div class="visually-hidden">Toggle navigation of transformer_lens.tools.model_registry package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.alias_drift.html">transformer_lens.tools.model_registry.alias_drift module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.api.html">transformer_lens.tools.model_registry.api module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.authorship.html">transformer_lens.tools.model_registry.authorship module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.checkpoints.html">transformer_lens.tools.model_registry.checkpoints module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.discover_architectures.html">transformer_lens.tools.model_registry.discover_architectures module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.exceptions.html">transformer_lens.tools.model_registry.exceptions module</a></li>
@@ -540,6 +545,7 @@
 </li>
 <li class="toctree-l3 current has-children"><a class="reference internal" href="transformer_lens.utilities.html">transformer_lens.utilities package</a><input checked="" class="toctree-checkbox" id="toctree-checkbox-24" name="toctree-checkbox-24" role="switch" type="checkbox"/><label for="toctree-checkbox-24"><div class="visually-hidden">Toggle navigation of transformer_lens.utilities package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul class="current">
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_functions.html">transformer_lens.utilities.activation_functions module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_quantiles.html">transformer_lens.utilities.activation_quantiles module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.addmm.html">transformer_lens.utilities.addmm module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.aliases.html">transformer_lens.utilities.aliases module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.architectures.html">transformer_lens.utilities.architectures module</a></li>
@@ -700,8 +706,13 @@
 <li><p><strong>tokens</strong> (<em>torch.Tensor</em><em>[</em><em>int64</em><em>]</em>) – Input tokens. Shape [batch, pos]</p></li>
 <li><p><strong>attention_mask</strong> (<em>torch.Tensor</em><em>[</em><em>int64</em><em> or </em><em>bool</em><em>]</em><em>, </em><em>optional</em>) – Attention mask. Shape [batch, pos].
 Used to mask out padding tokens. Defaults to None.</p></li>
-<li><p><strong>per_token</strong> (<em>bool</em><em>, </em><em>optional</em>) – Whether to return the log probs predicted for the correct token, or the loss (ie mean of the predicted log probs). Note that the returned array has shape [batch, seq-1] as we cannot predict the first token (alternately, we ignore the final logit). Defaults to False.</p></li>
+<li><p><strong>per_token</strong> (<em>bool</em><em>, </em><em>optional</em>) – If True, return one loss per next-token prediction with
+shape <code class="docutils literal notranslate"><span class="pre">[batch,</span> <span class="pre">seq</span> <span class="pre">-</span> <span class="pre">1]</span></code>. By default, return the mean over valid predictions.</p></li>
 </ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p>The per-token losses or their mean. The mean is computed and returned in at least
+float32 (float32 for half-precision logits), since a float16 sum can overflow.</p>
 </dd>
 </dl>
 </dd></dl>

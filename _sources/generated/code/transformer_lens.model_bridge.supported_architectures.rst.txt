@@ -87,6 +87,8 @@ Submodules
    transformer_lens.model_bridge.supported_architectures.marian
    transformer_lens.model_bridge.supported_architectures.mbart
    transformer_lens.model_bridge.supported_architectures.mingpt
+   transformer_lens.model_bridge.supported_architectures.minicpm
+   transformer_lens.model_bridge.supported_architectures.minicpm3
    transformer_lens.model_bridge.supported_architectures.minimax_m2
    transformer_lens.model_bridge.supported_architectures.ministral3
    transformer_lens.model_bridge.supported_architectures.mistral

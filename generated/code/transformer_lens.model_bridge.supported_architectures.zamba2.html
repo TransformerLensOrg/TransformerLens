@@ -179,6 +179,8 @@
 <li class="toctree-l2 current has-children"><a class="reference internal" href="transformer_lens.html">transformer_lens package</a><input checked="" class="toctree-checkbox" id="toctree-checkbox-3" name="toctree-checkbox-3" role="switch" type="checkbox"/><label for="toctree-checkbox-3"><div class="visually-hidden">Toggle navigation of transformer_lens package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul class="current">
 <li class="toctree-l3 has-children"><a class="reference internal" href="transformer_lens.benchmarks.html">transformer_lens.benchmarks package</a><input class="toctree-checkbox" id="toctree-checkbox-4" name="toctree-checkbox-4" role="switch" type="checkbox"/><label for="toctree-checkbox-4"><div class="visually-hidden">Toggle navigation of transformer_lens.benchmarks package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.activation_cache.html">transformer_lens.benchmarks.activation_cache module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage.html">transformer_lens.benchmarks.adapter_coverage module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage_runner.html">transformer_lens.benchmarks.adapter_coverage_runner module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.audio.html">transformer_lens.benchmarks.audio module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.backward_gradients.html">transformer_lens.benchmarks.backward_gradients module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.component_benchmark.html">transformer_lens.benchmarks.component_benchmark module</a></li>
@@ -424,6 +426,8 @@
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.marian.html">transformer_lens.model_bridge.supported_architectures.marian module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mbart.html">transformer_lens.model_bridge.supported_architectures.mbart module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mingpt.html">transformer_lens.model_bridge.supported_architectures.mingpt module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm.html">transformer_lens.model_bridge.supported_architectures.minicpm module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm3.html">transformer_lens.model_bridge.supported_architectures.minicpm3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minimax_m2.html">transformer_lens.model_bridge.supported_architectures.minimax_m2 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.ministral3.html">transformer_lens.model_bridge.supported_architectures.ministral3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mistral.html">transformer_lens.model_bridge.supported_architectures.mistral module</a></li>
@@ -522,6 +526,7 @@
 <li class="toctree-l4 has-children"><a class="reference internal" href="transformer_lens.tools.model_registry.html">transformer_lens.tools.model_registry package</a><input class="toctree-checkbox" id="toctree-checkbox-23" name="toctree-checkbox-23" role="switch" type="checkbox"/><label for="toctree-checkbox-23"><div class="visually-hidden">Toggle navigation of transformer_lens.tools.model_registry package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.alias_drift.html">transformer_lens.tools.model_registry.alias_drift module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.api.html">transformer_lens.tools.model_registry.api module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.authorship.html">transformer_lens.tools.model_registry.authorship module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.checkpoints.html">transformer_lens.tools.model_registry.checkpoints module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.discover_architectures.html">transformer_lens.tools.model_registry.discover_architectures module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.exceptions.html">transformer_lens.tools.model_registry.exceptions module</a></li>
@@ -540,6 +545,7 @@
 </li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="transformer_lens.utilities.html">transformer_lens.utilities package</a><input class="toctree-checkbox" id="toctree-checkbox-24" name="toctree-checkbox-24" role="switch" type="checkbox"/><label for="toctree-checkbox-24"><div class="visually-hidden">Toggle navigation of transformer_lens.utilities package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_functions.html">transformer_lens.utilities.activation_functions module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_quantiles.html">transformer_lens.utilities.activation_quantiles module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.addmm.html">transformer_lens.utilities.addmm module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.aliases.html">transformer_lens.utilities.aliases module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.architectures.html">transformer_lens.utilities.architectures module</a></li>
@@ -714,10 +720,13 @@ of type.</p>
 <li><p>For Mamba layers: <code class="docutils literal notranslate"><span class="pre">norm</span></code> (-&gt; <code class="docutils literal notranslate"><span class="pre">.input_layernorm</span></code>) and <code class="docutils literal notranslate"><span class="pre">mixer</span></code>
 (-&gt; <code class="docutils literal notranslate"><span class="pre">.mamba</span></code>) are declared as submodules and expose inner hooks
 (in_proj, conv1d, inner_norm, out_proj).</p></li>
-<li><p>For Hybrid layers: <code class="docutils literal notranslate"><span class="pre">norm</span></code> and <code class="docutils literal notranslate"><span class="pre">mixer</span></code> are marked <code class="docutils literal notranslate"><span class="pre">optional=True</span></code> so
-component_setup skips them gracefully (Hybrid layers have no top-level
-<code class="docutils literal notranslate"><span class="pre">.input_layernorm</span></code> or <code class="docutils literal notranslate"><span class="pre">.mamba</span></code>). Block-level <code class="docutils literal notranslate"><span class="pre">hook_in</span></code>/<code class="docutils literal notranslate"><span class="pre">hook_out</span></code>
-still fire on every layer.</p></li>
+<li><p>For Hybrid layers: <code class="docutils literal notranslate"><span class="pre">norm</span></code> and <code class="docutils literal notranslate"><span class="pre">mixer</span></code> point at the wrapped Mamba-2
+decoder layer (<code class="docutils literal notranslate"><span class="pre">.mamba_decoder.input_layernorm</span></code> / <code class="docutils literal notranslate"><span class="pre">.mamba_decoder.mamba</span></code>).
+The shared transformer’s output (after the per-layer <code class="docutils literal notranslate"><span class="pre">.linear</span></code>) is added to
+the Mamba-2 input only, not to the residual stream, so the Mamba-2 output is
+the only residual write of every layer: <code class="docutils literal notranslate"><span class="pre">resid_post</span> <span class="pre">=</span> <span class="pre">resid_pre</span> <span class="pre">+</span>
+<span class="pre">mixer.hook_out</span></code>. On hybrid layers <code class="docutils literal notranslate"><span class="pre">norm.hook_in</span></code> is <code class="docutils literal notranslate"><span class="pre">resid_pre</span></code> plus the
+shared transformer’s output.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">applicable_phases</span> <span class="pre">=</span> <span class="pre">[1,</span> <span class="pre">2,</span> <span class="pre">3,</span> <span class="pre">4]</span></code>: P1 is exact vs raw HF (pure
 passthrough); P2/P3 run hook/cache self-checks and HF equivalence; P4 exercises
 <code class="docutils literal notranslate"><span class="pre">past_key_values</span></code> cache threading across Mamba-2 and attention layers.</p></li>
@@ -742,6 +751,11 @@ Mamba-2 step.</p>
 <dd></dd></dl>
 
 <dl class="py attribute">
+<dt class="sig sig-object py" id="transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2ArchitectureAdapter.fold_ln_unfolded_norms">
+<span class="sig-name descname"><span class="pre">fold_ln_unfolded_norms</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">Dict</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">str</span><span class="p"><span class="pre">]</span></span></em><em class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">{'norm':</span> <span class="pre">&quot;fold_ln</span> <span class="pre">has</span> <span class="pre">no</span> <span class="pre">path</span> <span class="pre">into</span> <span class="pre">the</span> <span class="pre">Mamba</span> <span class="pre">mixer's</span> <span class="pre">in_proj&quot;}</span></em><a class="headerlink" href="#transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2ArchitectureAdapter.fold_ln_unfolded_norms" title="Link to this definition">¶</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
 <dt class="sig sig-object py" id="transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2ArchitectureAdapter.uses_split_attention">
 <span class="sig-name descname"><span class="pre">uses_split_attention</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">bool</span></em><a class="headerlink" href="#transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2ArchitectureAdapter.uses_split_attention" title="Link to this definition">¶</a></dt>
 <dd></dd></dl>
@@ -750,6 +764,27 @@ Mamba-2 step.</p>
 <dt class="sig sig-object py" id="transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2ArchitectureAdapter.weight_processing_conversions">
 <span class="sig-name descname"><span class="pre">weight_processing_conversions</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">Dict</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><a class="reference internal" href="transformer_lens.conversion_utils.param_processing_conversion.html#transformer_lens.conversion_utils.param_processing_conversion.ParamProcessingConversion" title="transformer_lens.conversion_utils.param_processing_conversion.ParamProcessingConversion"><span class="pre">ParamProcessingConversion</span></a><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">str</span><span class="p"><span class="pre">]</span></span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></em><a class="headerlink" href="#transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2ArchitectureAdapter.weight_processing_conversions" title="Link to this definition">¶</a></dt>
 <dd></dd></dl>
+
+</dd></dl>
+
+<dl class="py class">
+<dt class="sig sig-object py" id="transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2BlockBridge">
+<em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">transformer_lens.model_bridge.supported_architectures.zamba2.</span></span><span class="sig-name descname"><span class="pre">Zamba2BlockBridge</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">name</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Any</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">submodules</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Dict</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><a class="reference internal" href="transformer_lens.model_bridge.generalized_components.base.html#transformer_lens.model_bridge.generalized_components.base.GeneralizedComponent" title="transformer_lens.model_bridge.generalized_components.base.GeneralizedComponent"><span class="pre">GeneralizedComponent</span></a><span class="p"><span class="pre">]</span></span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">hook_alias_overrides</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Dict</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="pre">str</span><span class="p"><span class="pre">]</span></span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2BlockBridge" title="Link to this definition">¶</a></dt>
+<dd><p>Bases: <a class="reference internal" href="transformer_lens.model_bridge.generalized_components.ssm_block.html#transformer_lens.model_bridge.generalized_components.ssm_block.SSMBlockBridge" title="transformer_lens.model_bridge.generalized_components.ssm_block.SSMBlockBridge"><code class="xref py py-class docutils literal notranslate"><span class="pre">SSMBlockBridge</span></code></a></p>
+<p>Zamba2 layer: maps <code class="docutils literal notranslate"><span class="pre">norm</span></code> / <code class="docutils literal notranslate"><span class="pre">mixer</span></code> into a hybrid layer’s Mamba-2 decoder.</p>
+<p><code class="docutils literal notranslate"><span class="pre">Zamba2HybridLayer</span></code> wraps a <code class="docutils literal notranslate"><span class="pre">Zamba2MambaDecoderLayer</span></code> as <code class="docutils literal notranslate"><span class="pre">.mamba_decoder</span></code>
+and adds the shared transformer’s output to its input. The Mamba-2 mixer
+there is the hybrid layer’s only residual write, as on the pure Mamba layers.</p>
+<dl class="py method">
+<dt class="sig sig-object py" id="transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2BlockBridge.set_original_component">
+<span class="sig-name descname"><span class="pre">set_original_component</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">original_component</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Module</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2BlockBridge.set_original_component" title="Link to this definition">¶</a></dt>
+<dd><p>Set the original component that this bridge wraps.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>original_component</strong> – The original transformer component to wrap</p>
+</dd>
+</dl>
+</dd></dl>
 
 </dd></dl>
 
@@ -814,8 +849,13 @@ Mamba-2 step.</p>
 <li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2ArchitectureAdapter"><code class="docutils literal notranslate"><span class="pre">Zamba2ArchitectureAdapter</span></code></a><ul>
 <li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2ArchitectureAdapter.applicable_phases"><code class="docutils literal notranslate"><span class="pre">Zamba2ArchitectureAdapter.applicable_phases</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2ArchitectureAdapter.component_mapping"><code class="docutils literal notranslate"><span class="pre">Zamba2ArchitectureAdapter.component_mapping</span></code></a></li>
+<li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2ArchitectureAdapter.fold_ln_unfolded_norms"><code class="docutils literal notranslate"><span class="pre">Zamba2ArchitectureAdapter.fold_ln_unfolded_norms</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2ArchitectureAdapter.uses_split_attention"><code class="docutils literal notranslate"><span class="pre">Zamba2ArchitectureAdapter.uses_split_attention</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2ArchitectureAdapter.weight_processing_conversions"><code class="docutils literal notranslate"><span class="pre">Zamba2ArchitectureAdapter.weight_processing_conversions</span></code></a></li>
+</ul>
+</li>
+<li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2BlockBridge"><code class="docutils literal notranslate"><span class="pre">Zamba2BlockBridge</span></code></a><ul>
+<li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.zamba2.Zamba2BlockBridge.set_original_component"><code class="docutils literal notranslate"><span class="pre">Zamba2BlockBridge.set_original_component()</span></code></a></li>
 </ul>
 </li>
 </ul>

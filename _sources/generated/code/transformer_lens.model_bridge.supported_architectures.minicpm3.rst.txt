@@ -1,0 +1,7 @@
+transformer\_lens.model\_bridge.supported\_architectures.minicpm3 module
+========================================================================
+
+.. automodule:: transformer_lens.model_bridge.supported_architectures.minicpm3
+   :members:
+   :undoc-members:
+   :show-inheritance:

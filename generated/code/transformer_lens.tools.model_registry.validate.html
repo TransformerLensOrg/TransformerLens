@@ -179,6 +179,8 @@
 <li class="toctree-l2 current has-children"><a class="reference internal" href="transformer_lens.html">transformer_lens package</a><input checked="" class="toctree-checkbox" id="toctree-checkbox-3" name="toctree-checkbox-3" role="switch" type="checkbox"/><label for="toctree-checkbox-3"><div class="visually-hidden">Toggle navigation of transformer_lens package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul class="current">
 <li class="toctree-l3 has-children"><a class="reference internal" href="transformer_lens.benchmarks.html">transformer_lens.benchmarks package</a><input class="toctree-checkbox" id="toctree-checkbox-4" name="toctree-checkbox-4" role="switch" type="checkbox"/><label for="toctree-checkbox-4"><div class="visually-hidden">Toggle navigation of transformer_lens.benchmarks package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.activation_cache.html">transformer_lens.benchmarks.activation_cache module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage.html">transformer_lens.benchmarks.adapter_coverage module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage_runner.html">transformer_lens.benchmarks.adapter_coverage_runner module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.audio.html">transformer_lens.benchmarks.audio module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.backward_gradients.html">transformer_lens.benchmarks.backward_gradients module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.component_benchmark.html">transformer_lens.benchmarks.component_benchmark module</a></li>
@@ -424,6 +426,8 @@
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.marian.html">transformer_lens.model_bridge.supported_architectures.marian module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mbart.html">transformer_lens.model_bridge.supported_architectures.mbart module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mingpt.html">transformer_lens.model_bridge.supported_architectures.mingpt module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm.html">transformer_lens.model_bridge.supported_architectures.minicpm module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm3.html">transformer_lens.model_bridge.supported_architectures.minicpm3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minimax_m2.html">transformer_lens.model_bridge.supported_architectures.minimax_m2 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.ministral3.html">transformer_lens.model_bridge.supported_architectures.ministral3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mistral.html">transformer_lens.model_bridge.supported_architectures.mistral module</a></li>
@@ -522,6 +526,7 @@
 <li class="toctree-l4 current has-children"><a class="reference internal" href="transformer_lens.tools.model_registry.html">transformer_lens.tools.model_registry package</a><input checked="" class="toctree-checkbox" id="toctree-checkbox-23" name="toctree-checkbox-23" role="switch" type="checkbox"/><label for="toctree-checkbox-23"><div class="visually-hidden">Toggle navigation of transformer_lens.tools.model_registry package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul class="current">
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.alias_drift.html">transformer_lens.tools.model_registry.alias_drift module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.api.html">transformer_lens.tools.model_registry.api module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.authorship.html">transformer_lens.tools.model_registry.authorship module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.checkpoints.html">transformer_lens.tools.model_registry.checkpoints module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.discover_architectures.html">transformer_lens.tools.model_registry.discover_architectures module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.exceptions.html">transformer_lens.tools.model_registry.exceptions module</a></li>
@@ -540,6 +545,7 @@
 </li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="transformer_lens.utilities.html">transformer_lens.utilities package</a><input class="toctree-checkbox" id="toctree-checkbox-24" name="toctree-checkbox-24" role="switch" type="checkbox"/><label for="toctree-checkbox-24"><div class="visually-hidden">Toggle navigation of transformer_lens.utilities package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_functions.html">transformer_lens.utilities.activation_functions module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_quantiles.html">transformer_lens.utilities.activation_quantiles module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.addmm.html">transformer_lens.utilities.addmm module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.aliases.html">transformer_lens.utilities.aliases module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.architectures.html">transformer_lens.utilities.architectures module</a></li>
@@ -818,8 +824,8 @@ and verification.py.</p>
 <dt class="sig sig-object py" id="transformer_lens.tools.model_registry.validate.validate_data_directory">
 <span class="sig-prename descclassname"><span class="pre">transformer_lens.tools.model_registry.validate.</span></span><span class="sig-name descname"><span class="pre">validate_data_directory</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">data_dir</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Path</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">dict</span><span class="p"><span class="pre">[</span></span><span class="pre">str</span><span class="p"><span class="pre">,</span></span><span class="w"> </span><a class="reference internal" href="#transformer_lens.tools.model_registry.validate.ValidationResult" title="transformer_lens.tools.model_registry.validate.ValidationResult"><span class="pre">ValidationResult</span></a><span class="p"><span class="pre">]</span></span></span></span><a class="headerlink" href="#transformer_lens.tools.model_registry.validate.validate_data_directory" title="Link to this definition">¶</a></dt>
 <dd><p>Validate all JSON files in the data directory.</p>
-<p>Validates supported_models.json, verification_history.json, and
-architecture_gaps.json.</p>
+<p>Validates supported_models.json, verification_history.json,
+architecture_gaps.json, and organization_gaps.json.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>data_dir</strong> – Path to the data directory. If None, uses the default data directory.</p>
@@ -842,7 +848,8 @@ explicitly specified.</p>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>file_path</strong> – Path to the JSON file to validate</p></li>
 <li><p><strong>schema_type</strong> – Schema type to validate against. If None, inferred from filename.
-Supported values: “supported_models”, “architecture_gaps”, “verification_history”</p></li>
+Supported values: “supported_models”, “architecture_gaps”,
+“organization_gaps”, “verification_history”</p></li>
 </ul>
 </dd>
 <dt class="field-even">Returns<span class="colon">:</span></dt>
@@ -856,6 +863,12 @@ Supported values: “supported_models”, “architecture_gaps”, “verificati
 </ul>
 </dd>
 </dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="transformer_lens.tools.model_registry.validate.validate_organization_gaps_report">
+<span class="sig-prename descclassname"><span class="pre">transformer_lens.tools.model_registry.validate.</span></span><span class="sig-name descname"><span class="pre">validate_organization_gaps_report</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">data</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">dict</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><a class="reference internal" href="#transformer_lens.tools.model_registry.validate.ValidationResult" title="transformer_lens.tools.model_registry.validate.ValidationResult"><span class="pre">ValidationResult</span></a></span></span><a class="headerlink" href="#transformer_lens.tools.model_registry.validate.validate_organization_gaps_report" title="Link to this definition">¶</a></dt>
+<dd><p>Validate an OrganizationGapsReport JSON object.</p>
 </dd></dl>
 
 <dl class="py function">
@@ -966,6 +979,7 @@ Supported values: “supported_models”, “architecture_gaps”, “verificati
 <li><a class="reference internal" href="#transformer_lens.tools.model_registry.validate.validate_architecture_gaps_report"><code class="docutils literal notranslate"><span class="pre">validate_architecture_gaps_report()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.tools.model_registry.validate.validate_data_directory"><code class="docutils literal notranslate"><span class="pre">validate_data_directory()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.tools.model_registry.validate.validate_json_schema"><code class="docutils literal notranslate"><span class="pre">validate_json_schema()</span></code></a></li>
+<li><a class="reference internal" href="#transformer_lens.tools.model_registry.validate.validate_organization_gaps_report"><code class="docutils literal notranslate"><span class="pre">validate_organization_gaps_report()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.tools.model_registry.validate.validate_supported_models_report"><code class="docutils literal notranslate"><span class="pre">validate_supported_models_report()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.tools.model_registry.validate.validate_verification_history"><code class="docutils literal notranslate"><span class="pre">validate_verification_history()</span></code></a></li>
 </ul>

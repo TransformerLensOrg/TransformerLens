@@ -50,14 +50,14 @@ Use these canonical names when adding hooks or reading from the cache. Every nam
 
 Hook names fall into three groups, and it matters which group a name belongs to:
 
-1. **Canonical hooks**: the `hook_in` / `hook_out` pair on every component, plus the named intermediates listed here.
+1. **Canonical hooks**: the `hook_in` / `hook_out` pair on every component, plus the named intermediates listed here. A hook the forward pass cannot reach is not registered: the rotary embedding has no `hook_out`, and a fused QKV projection has neither.
 2. **Aliases**: a legacy name bound to the *same* `HookPoint` as a canonical name. Same tensor, same shape, one firing.
 3. **Flag-gated legacy hooks**: `HookPoint`s that carry a legacy name but are *not* aliases of any canonical hook. They capture a different tensor and fire only when the matching config flag is set: `blocks.{i}.hook_mlp_in`, `blocks.{i}.hook_attn_in`, `blocks.{i}.hook_q_input` / `hook_k_input` / `hook_v_input`, and `blocks.{i}.attn.hook_result`.
 
 ### Embedding
 - `embed.hook_in`: token ids (batch, pos)
 - `embed.hook_out`: token embeddings (batch, pos, d_model). Alias: `hook_embed`.
-- `pos_embed.hook_in` / `pos_embed.hook_out`: learned positional embeddings, (batch, pos) / (batch, pos, d_model). Alias: `hook_pos_embed`. Rotary models have no `pos_embed` component; see `hook_rot_q` / `hook_rot_k` under attention.
+- `pos_embed.hook_in` / `pos_embed.hook_out`: learned positional embeddings, (batch, pos) / (batch, pos, d_model). Alias: `hook_pos_embed`. Rotary models have no `pos_embed` component and no `hook_pos_embed`: positions enter through the cos/sin tables at `rotary_emb.hook_cos` / `rotary_emb.hook_sin` and through Q and K after rotation, `hook_rot_q` / `hook_rot_k` under attention.
 
 ### Residual stream
 - `blocks.{i}.hook_in`: residual stream into the block (batch, pos, d_model). Alias: `blocks.{i}.hook_resid_pre`.
@@ -68,13 +68,13 @@ Hook names fall into three groups, and it matters which group a name belongs to:
 - `blocks.{i}.attn.hook_in`: the sublayer's argument, i.e. `blocks.{i}.ln1.hook_out` (batch, pos, d_model). Not an alias of `blocks.{i}.hook_attn_in`, which is flag-gated and per-head (below).
 - `blocks.{i}.attn.q.hook_in` / `blocks.{i}.attn.k.hook_in` / `blocks.{i}.attn.v.hook_in`: input to each projection (batch, pos, d_model)
 - `blocks.{i}.attn.q.hook_out` / `blocks.{i}.attn.k.hook_out` / `blocks.{i}.attn.v.hook_out`: projected heads (batch, pos, n_heads, d_head); K and V use n_key_value_heads under grouped-query attention. Aliases: `blocks.{i}.attn.hook_q`, `blocks.{i}.attn.hook_k`, `blocks.{i}.attn.hook_v`.
-- `blocks.{i}.attn.hook_rot_q` / `blocks.{i}.attn.hook_rot_k`: rotary models only; Q and K after the rotation, same shapes as `hook_q` / `hook_k`.
+- `blocks.{i}.attn.hook_rot_q` / `blocks.{i}.attn.hook_rot_k`: rotary models whose attention bridge applies the rotation itself; Q and K after the rotation, same shapes as `hook_q` / `hook_k`. Bridges that run Hugging Face's attention natively, which applies RoPE where no hook can reach it (GPT-J, Gemma 4, Llama 4, Qwen3-VL and others), do not have them; neither does Qwen (v1).
 - `blocks.{i}.attn.hook_attn_scores`: pre-softmax scores (batch, n_heads, pos, pos)
 - `blocks.{i}.attn.hook_pattern`: post-softmax pattern (batch, n_heads, pos, pos). There is no hook named hook_attention_weights.
 - `blocks.{i}.attn.o.hook_in`: per-head values weighted by the pattern (batch, pos, n_heads, d_head). Alias: `blocks.{i}.attn.hook_z`.
 - `blocks.{i}.attn.o.hook_out`: output projection (batch, pos, d_model)
 - `blocks.{i}.attn.hook_out`: attention branch output (batch, pos, d_model). Alias: `blocks.{i}.hook_attn_out`. On architectures with a post-attention norm (Gemma 2 / 3), `hook_attn_out` aliases `blocks.{i}.ln1_post.hook_out` instead, matching where `HookedTransformer` placed it.
-- `blocks.{i}.attn.hook_hidden_states`: fused-QKV bridges only (GPT-2 family); fires on the tensor that `attn.hook_out` receives, immediately before it. Rotary attention bridges do not fire it. It is not an alias of `hook_result`.
+- `blocks.{i}.attn.hook_hidden_states`: fused-QKV bridges only (GPT-2, BLOOM, GPT-NeoX, Falcon, Phi-3, CodeGen and others); fires on the tensor that `attn.hook_out` receives, immediately before it. Other attention bridges, and the ALiBi bridges used by MPT and ALiBi Falcon, do not have it. It is not an alias of `hook_result`.
 
 Flag-gated attention hooks. Each exists on every bridge but fires only when its flag is set; all are (batch, pos, n_heads, d_model), with n_key_value_heads for the K/V inputs:
 - `blocks.{i}.attn.hook_attn_in` (alias `blocks.{i}.hook_attn_in`): the pre-`ln1` residual replicated per head, with the norm applied per head afterwards. Gated by `cfg.use_attn_in` (`bridge.set_use_attn_in(True)`).
@@ -86,7 +86,7 @@ Flag-gated attention hooks. Each exists on every bridge but fires only when its 
 - `blocks.{i}.mlp.hook_pre`: pre-activation (batch, pos, d_mlp). Alias of `blocks.{i}.mlp.in.hook_out`. On gated MLPs (SwiGLU / GeGLU) it aliases `blocks.{i}.mlp.gate.hook_out`, and `blocks.{i}.mlp.hook_pre_linear` aliases `blocks.{i}.mlp.in.hook_out`, the ungated branch.
 - `blocks.{i}.mlp.hook_post`: post-activation, the input to the output projection (batch, pos, d_mlp). Alias of `blocks.{i}.mlp.out.hook_in`.
 - `blocks.{i}.mlp.hook_out`: MLP branch output (batch, pos, d_model). Alias: `blocks.{i}.hook_mlp_out`. On architectures with a post-MLP norm, `hook_mlp_out` aliases `blocks.{i}.ln2_post.hook_out` instead.
-- `blocks.{i}.hook_mlp_in` (flag-gated, on the block): the MLP-branch entry point, which is `ln2`'s input on pre-norm blocks (the same tensor as `hook_resid_mid`) and the MLP's own input on post-norm blocks. Gated by `cfg.use_hook_mlp_in` (`bridge.set_use_hook_mlp_in(True)`), matching legacy `HookedTransformer`. It sits one norm earlier than `mlp.hook_in` and is not an alias of it or of `mlp.hook_pre`.
+- `blocks.{i}.hook_mlp_in` (flag-gated, on the block): the MLP-branch entry point, which is `ln2`'s input on pre-norm blocks (the same tensor as `hook_resid_mid`) and the MLP's own input on post-norm blocks. Gated by `cfg.use_hook_mlp_in` (`bridge.set_use_hook_mlp_in(True)`), matching legacy `HookedTransformer`. The setter raises `NotImplementedError` on parallel blocks with no second norm to capture from (GPT-J, CodeGen, Phi); `blocks.{i}.mlp.hook_in` carries the MLP input there. It sits one norm earlier than `mlp.hook_in` and is not an alias of it or of `mlp.hook_pre`.
 
 ### Normalization
 - `blocks.{i}.ln1.hook_in`: the norm's input (batch, pos, d_model)
@@ -107,7 +107,7 @@ Each row is checked against a tiny GPT-2 bridge and a tiny Gemma 3 bridge by `te
 | Legacy name | Resolves to | Note |
 | --- | --- | --- |
 | `hook_embed` | `embed.hook_out` | |
-| `hook_pos_embed` | `pos_embed.hook_out` | `rotary_emb.hook_out` on rotary models, where it never fires |
+| `hook_pos_embed` | `pos_embed.hook_out` | absent on rotary models |
 | `hook_unembed` | `unembed.hook_out` | |
 | `blocks.{i}.hook_resid_pre` | `blocks.{i}.hook_in` | |
 | `blocks.{i}.hook_resid_mid` | `blocks.{i}.ln2.hook_in` | the residual sum, not `blocks.{i}.attn.hook_out`; `blocks.{i}.mlp.hook_in` when there is no `ln2` |
@@ -150,7 +150,7 @@ These shapes are exercised in the multi-model shape test: `tests/integration/tes
 
 ## Fused QKV Attention
 
-Some architectures use a fused QKV projection (GPT-2, GPT-Neo, Bloom, MPT). The bridge's `JointQKVAttentionBridge` splits the joint weight at setup into the same `q` / `k` / `v` sub-bridges that split-projection models expose, so `blocks.{i}.attn.q.hook_out`, the `hook_q` / `hook_k` / `hook_v` / `hook_z` aliases, `hook_attn_scores` and `hook_pattern` all work identically. Fused-QKV bridges additionally fire `blocks.{i}.attn.hook_hidden_states` on the attention output. The joint projection's own `blocks.{i}.attn.qkv.hook_in` / `blocks.{i}.attn.qkv.hook_out` exist but sit off the live path and never fire.
+Some architectures use a fused QKV projection (GPT-2, GPT-Neo, Bloom, MPT). The bridge's `JointQKVAttentionBridge` splits the joint weight at setup into the same `q` / `k` / `v` sub-bridges that split-projection models expose, so `blocks.{i}.attn.q.hook_out`, the `hook_q` / `hook_k` / `hook_v` / `hook_z` aliases, `hook_attn_scores` and `hook_pattern` all work identically. Fused-QKV bridges additionally fire `blocks.{i}.attn.hook_hidden_states` on the attention output. The joint projection itself, `blocks.{i}.attn.qkv`, is read only to split the weight and registers no hooks.
 
 ## Aliases and Backwards Compatibility
 

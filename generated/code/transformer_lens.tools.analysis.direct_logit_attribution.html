@@ -179,6 +179,8 @@
 <li class="toctree-l2 current has-children"><a class="reference internal" href="transformer_lens.html">transformer_lens package</a><input checked="" class="toctree-checkbox" id="toctree-checkbox-3" name="toctree-checkbox-3" role="switch" type="checkbox"/><label for="toctree-checkbox-3"><div class="visually-hidden">Toggle navigation of transformer_lens package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul class="current">
 <li class="toctree-l3 has-children"><a class="reference internal" href="transformer_lens.benchmarks.html">transformer_lens.benchmarks package</a><input class="toctree-checkbox" id="toctree-checkbox-4" name="toctree-checkbox-4" role="switch" type="checkbox"/><label for="toctree-checkbox-4"><div class="visually-hidden">Toggle navigation of transformer_lens.benchmarks package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.activation_cache.html">transformer_lens.benchmarks.activation_cache module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage.html">transformer_lens.benchmarks.adapter_coverage module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage_runner.html">transformer_lens.benchmarks.adapter_coverage_runner module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.audio.html">transformer_lens.benchmarks.audio module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.backward_gradients.html">transformer_lens.benchmarks.backward_gradients module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.component_benchmark.html">transformer_lens.benchmarks.component_benchmark module</a></li>
@@ -424,6 +426,8 @@
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.marian.html">transformer_lens.model_bridge.supported_architectures.marian module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mbart.html">transformer_lens.model_bridge.supported_architectures.mbart module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mingpt.html">transformer_lens.model_bridge.supported_architectures.mingpt module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm.html">transformer_lens.model_bridge.supported_architectures.minicpm module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm3.html">transformer_lens.model_bridge.supported_architectures.minicpm3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minimax_m2.html">transformer_lens.model_bridge.supported_architectures.minimax_m2 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.ministral3.html">transformer_lens.model_bridge.supported_architectures.ministral3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mistral.html">transformer_lens.model_bridge.supported_architectures.mistral module</a></li>
@@ -522,6 +526,7 @@
 <li class="toctree-l4 has-children"><a class="reference internal" href="transformer_lens.tools.model_registry.html">transformer_lens.tools.model_registry package</a><input class="toctree-checkbox" id="toctree-checkbox-23" name="toctree-checkbox-23" role="switch" type="checkbox"/><label for="toctree-checkbox-23"><div class="visually-hidden">Toggle navigation of transformer_lens.tools.model_registry package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.alias_drift.html">transformer_lens.tools.model_registry.alias_drift module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.api.html">transformer_lens.tools.model_registry.api module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.authorship.html">transformer_lens.tools.model_registry.authorship module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.checkpoints.html">transformer_lens.tools.model_registry.checkpoints module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.discover_architectures.html">transformer_lens.tools.model_registry.discover_architectures module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.exceptions.html">transformer_lens.tools.model_registry.exceptions module</a></li>
@@ -540,6 +545,7 @@
 </li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="transformer_lens.utilities.html">transformer_lens.utilities package</a><input class="toctree-checkbox" id="toctree-checkbox-24" name="toctree-checkbox-24" role="switch" type="checkbox"/><label for="toctree-checkbox-24"><div class="visually-hidden">Toggle navigation of transformer_lens.utilities package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_functions.html">transformer_lens.utilities.activation_functions module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_quantiles.html">transformer_lens.utilities.activation_quantiles module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.addmm.html">transformer_lens.utilities.addmm module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.aliases.html">transformer_lens.utilities.aliases module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.architectures.html">transformer_lens.utilities.architectures module</a></li>
@@ -803,13 +809,12 @@ logit.</p>
 normalization’s affine parameters must be folded into <code class="docutils literal notranslate"><span class="pre">W_U</span></code> and <code class="docutils literal notranslate"><span class="pre">b_U</span></code>
 (or already be identity);
 otherwise the projection direction is wrong and DLA would return silently
-incorrect numbers. Hybrid architectures
-(Mamba/SSM/Mixer/LinearAttention) are not yet supported because
-<code class="docutils literal notranslate"><span class="pre">decompose_resid</span></code> only understands the <code class="docutils literal notranslate"><span class="pre">attn_out</span> <span class="pre">+</span> <span class="pre">mlp_out</span></code> block layout;
-both conditions raise an explicit error at call time, as does a Bridge whose
-readout is not <code class="docutils literal notranslate"><span class="pre">ln_final</span> <span class="pre">-&gt;</span> <span class="pre">unembed</span></code> on the last block’s output; a prompt run
-here is also checked against the model’s own output, a precomputed <code class="docutils literal notranslate"><span class="pre">cache</span></code>
-only structurally.</p>
+incorrect numbers; that raises an explicit error at call time, as does a Bridge
+whose readout is not <code class="docutils literal notranslate"><span class="pre">ln_final</span> <span class="pre">-&gt;</span> <span class="pre">unembed</span></code> on the last block’s output; a prompt
+run here is also checked against the model’s own output, a precomputed <code class="docutils literal notranslate"><span class="pre">cache</span></code>
+only structurally. On hybrid and SSM stacks, sequence-mixer blocks contribute their
+mixer output (e.g. <code class="docutils literal notranslate"><span class="pre">0_linear_attn_out</span></code>); <code class="docutils literal notranslate"><span class="pre">unit=&quot;layer&quot;</span></code> needs a <code class="docutils literal notranslate"><span class="pre">resid_mid</span></code>
+hook on every sequential block, which mixer-only blocks (Mamba, NemotronH) lack.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -844,16 +849,15 @@ the model again.</p></li>
 <code class="docutils literal notranslate"><span class="pre">[component,</span> <span class="pre">*batch_and_pos]</span></code>) and aligned <code class="docutils literal notranslate"><span class="pre">labels</span></code>.</p>
 </dd>
 <dt class="field-odd">Raises<span class="colon">:</span></dt>
-<dd class="field-odd"><ul class="simple">
-<li><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">unit</span></code> is invalid, <code class="docutils literal notranslate"><span class="pre">answer_tokens</span></code> is <code class="docutils literal notranslate"><span class="pre">None</span></code>,
+<dd class="field-odd"><p><strong>ValueError</strong> – If <code class="docutils literal notranslate"><span class="pre">unit</span></code> is invalid, <code class="docutils literal notranslate"><span class="pre">answer_tokens</span></code> is <code class="docutils literal notranslate"><span class="pre">None</span></code>,
     neither <code class="docutils literal notranslate"><span class="pre">input</span></code> nor <code class="docutils literal notranslate"><span class="pre">cache</span></code> is provided, or a
     <code class="docutils literal notranslate"><span class="pre">TransformerBridge</span></code> is passed without compatibility mode enabled,
     with an active learned final-norm weight or bias, or with a readout
     that is not <code class="docutils literal notranslate"><span class="pre">ln_final</span> <span class="pre">-&gt;</span> <span class="pre">unembed</span></code>; also if the model must run while
-    any module is in training mode (a supplied <code class="docutils literal notranslate"><span class="pre">cache</span></code> is not checked).</p></li>
-<li><p><strong>NotImplementedError</strong> – If a <code class="docutils literal notranslate"><span class="pre">TransformerBridge</span></code> reports a hybrid block
-    layout (Mamba/SSM/Mixer/LinearAttention).</p></li>
-</ul>
+    any module is in training mode (a supplied <code class="docutils literal notranslate"><span class="pre">cache</span></code> is not checked);
+    also if <code class="docutils literal notranslate"><span class="pre">unit=&quot;layer&quot;</span></code> and a sequential block has no <code class="docutils literal notranslate"><span class="pre">hook_resid_mid</span></code>,
+    or <code class="docutils literal notranslate"><span class="pre">unit=&quot;component&quot;</span></code> and <code class="docutils literal notranslate"><span class="pre">decompose_resid</span></code> would omit a block’s
+    sequence-mixer output (both checked before any forward).</p>
 </dd>
 </dl>
 </dd></dl>

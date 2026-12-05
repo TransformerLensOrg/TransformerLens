@@ -179,6 +179,8 @@
 <li class="toctree-l2 current has-children"><a class="reference internal" href="transformer_lens.html">transformer_lens package</a><input checked="" class="toctree-checkbox" id="toctree-checkbox-3" name="toctree-checkbox-3" role="switch" type="checkbox"/><label for="toctree-checkbox-3"><div class="visually-hidden">Toggle navigation of transformer_lens package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul class="current">
 <li class="toctree-l3 has-children"><a class="reference internal" href="transformer_lens.benchmarks.html">transformer_lens.benchmarks package</a><input class="toctree-checkbox" id="toctree-checkbox-4" name="toctree-checkbox-4" role="switch" type="checkbox"/><label for="toctree-checkbox-4"><div class="visually-hidden">Toggle navigation of transformer_lens.benchmarks package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.activation_cache.html">transformer_lens.benchmarks.activation_cache module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage.html">transformer_lens.benchmarks.adapter_coverage module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage_runner.html">transformer_lens.benchmarks.adapter_coverage_runner module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.audio.html">transformer_lens.benchmarks.audio module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.backward_gradients.html">transformer_lens.benchmarks.backward_gradients module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.component_benchmark.html">transformer_lens.benchmarks.component_benchmark module</a></li>
@@ -424,6 +426,8 @@
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.marian.html">transformer_lens.model_bridge.supported_architectures.marian module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mbart.html">transformer_lens.model_bridge.supported_architectures.mbart module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mingpt.html">transformer_lens.model_bridge.supported_architectures.mingpt module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm.html">transformer_lens.model_bridge.supported_architectures.minicpm module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm3.html">transformer_lens.model_bridge.supported_architectures.minicpm3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minimax_m2.html">transformer_lens.model_bridge.supported_architectures.minimax_m2 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.ministral3.html">transformer_lens.model_bridge.supported_architectures.ministral3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mistral.html">transformer_lens.model_bridge.supported_architectures.mistral module</a></li>
@@ -522,6 +526,7 @@
 <li class="toctree-l4 has-children"><a class="reference internal" href="transformer_lens.tools.model_registry.html">transformer_lens.tools.model_registry package</a><input class="toctree-checkbox" id="toctree-checkbox-23" name="toctree-checkbox-23" role="switch" type="checkbox"/><label for="toctree-checkbox-23"><div class="visually-hidden">Toggle navigation of transformer_lens.tools.model_registry package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.alias_drift.html">transformer_lens.tools.model_registry.alias_drift module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.api.html">transformer_lens.tools.model_registry.api module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.authorship.html">transformer_lens.tools.model_registry.authorship module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.checkpoints.html">transformer_lens.tools.model_registry.checkpoints module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.discover_architectures.html">transformer_lens.tools.model_registry.discover_architectures module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.exceptions.html">transformer_lens.tools.model_registry.exceptions module</a></li>
@@ -540,6 +545,7 @@
 </li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="transformer_lens.utilities.html">transformer_lens.utilities package</a><input class="toctree-checkbox" id="toctree-checkbox-24" name="toctree-checkbox-24" role="switch" type="checkbox"/><label for="toctree-checkbox-24"><div class="visually-hidden">Toggle navigation of transformer_lens.utilities package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_functions.html">transformer_lens.utilities.activation_functions module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_quantiles.html">transformer_lens.utilities.activation_quantiles module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.addmm.html">transformer_lens.utilities.addmm module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.aliases.html">transformer_lens.utilities.aliases module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.architectures.html">transformer_lens.utilities.architectures module</a></li>
@@ -697,9 +703,14 @@ start-of-transcript prompt), one row per clip or one row shared by all clips.
 <code class="docutils literal notranslate"><span class="pre">bridge.to_tokens(text)</span></code> builds that prompt from the tokenizer’s prefix tokens
 (set the language and task with <code class="docutils literal notranslate"><span class="pre">bridge.tokenizer.set_prefix_tokens</span></code>). Returns
 decoder logits under teacher forcing.</p>
-<p>Transcription: <code class="docutils literal notranslate"><span class="pre">bridge.generate(input_features,</span> <span class="pre">return_type=&quot;str&quot;)</span></code> decodes from
-the same prefix (or <code class="docutils literal notranslate"><span class="pre">decoder_input</span></code>), applying the checkpoint’s
-<code class="docutils literal notranslate"><span class="pre">suppress_tokens</span></code> and <code class="docutils literal notranslate"><span class="pre">begin_suppress_tokens</span></code> as HF’s generate does.</p>
+<p>Transcription: <code class="docutils literal notranslate"><span class="pre">bridge.generate(input_features,</span> <span class="pre">return_type=&quot;str&quot;)</span></code> builds the
+prompt as HF’s Whisper generate does, from <code class="docutils literal notranslate"><span class="pre">language</span></code> / <code class="docutils literal notranslate"><span class="pre">task</span></code> (call kwargs,
+then the generation config) or language detection; see
+<code class="docutils literal notranslate"><span class="pre">TransformerBridge._audio_decoder_prompt</span></code>. The tokenizer prefix is only a
+fallback, used when neither sets a language or task and the tokenizer names a
+language, or the checkpoint has no language tokens. <code class="docutils literal notranslate"><span class="pre">decoder_input</span></code> overrides
+the prompt. The checkpoint’s <code class="docutils literal notranslate"><span class="pre">suppress_tokens</span></code> and <code class="docutils literal notranslate"><span class="pre">begin_suppress_tokens</span></code>
+apply as in HF’s generate.</p>
 <p>Encoder front end (channel-first, so its hooks declare position on dim 2):</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">conv1</span></code> / <code class="docutils literal notranslate"><span class="pre">conv2</span></code>: the two <code class="docutils literal notranslate"><span class="pre">nn.Conv1d</span></code> layers. HF applies GELU outside

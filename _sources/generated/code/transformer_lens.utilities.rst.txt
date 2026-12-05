@@ -8,6 +8,7 @@ Submodules
    :maxdepth: 4
 
    transformer_lens.utilities.activation_functions
+   transformer_lens.utilities.activation_quantiles
    transformer_lens.utilities.addmm
    transformer_lens.utilities.aliases
    transformer_lens.utilities.architectures

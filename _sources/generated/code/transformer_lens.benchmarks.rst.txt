@@ -8,6 +8,8 @@ Submodules
    :maxdepth: 4
 
    transformer_lens.benchmarks.activation_cache
+   transformer_lens.benchmarks.adapter_coverage
+   transformer_lens.benchmarks.adapter_coverage_runner
    transformer_lens.benchmarks.audio
    transformer_lens.benchmarks.backward_gradients
    transformer_lens.benchmarks.component_benchmark

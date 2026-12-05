@@ -179,6 +179,8 @@
 <li class="toctree-l2 current has-children"><a class="reference internal" href="transformer_lens.html">transformer_lens package</a><input checked="" class="toctree-checkbox" id="toctree-checkbox-3" name="toctree-checkbox-3" role="switch" type="checkbox"/><label for="toctree-checkbox-3"><div class="visually-hidden">Toggle navigation of transformer_lens package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul class="current">
 <li class="toctree-l3 has-children"><a class="reference internal" href="transformer_lens.benchmarks.html">transformer_lens.benchmarks package</a><input class="toctree-checkbox" id="toctree-checkbox-4" name="toctree-checkbox-4" role="switch" type="checkbox"/><label for="toctree-checkbox-4"><div class="visually-hidden">Toggle navigation of transformer_lens.benchmarks package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.activation_cache.html">transformer_lens.benchmarks.activation_cache module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage.html">transformer_lens.benchmarks.adapter_coverage module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage_runner.html">transformer_lens.benchmarks.adapter_coverage_runner module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.audio.html">transformer_lens.benchmarks.audio module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.backward_gradients.html">transformer_lens.benchmarks.backward_gradients module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.component_benchmark.html">transformer_lens.benchmarks.component_benchmark module</a></li>
@@ -424,6 +426,8 @@
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.marian.html">transformer_lens.model_bridge.supported_architectures.marian module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mbart.html">transformer_lens.model_bridge.supported_architectures.mbart module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mingpt.html">transformer_lens.model_bridge.supported_architectures.mingpt module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm.html">transformer_lens.model_bridge.supported_architectures.minicpm module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm3.html">transformer_lens.model_bridge.supported_architectures.minicpm3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minimax_m2.html">transformer_lens.model_bridge.supported_architectures.minimax_m2 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.ministral3.html">transformer_lens.model_bridge.supported_architectures.ministral3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mistral.html">transformer_lens.model_bridge.supported_architectures.mistral module</a></li>
@@ -522,6 +526,7 @@
 <li class="toctree-l4 has-children"><a class="reference internal" href="transformer_lens.tools.model_registry.html">transformer_lens.tools.model_registry package</a><input class="toctree-checkbox" id="toctree-checkbox-23" name="toctree-checkbox-23" role="switch" type="checkbox"/><label for="toctree-checkbox-23"><div class="visually-hidden">Toggle navigation of transformer_lens.tools.model_registry package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.alias_drift.html">transformer_lens.tools.model_registry.alias_drift module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.api.html">transformer_lens.tools.model_registry.api module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.authorship.html">transformer_lens.tools.model_registry.authorship module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.checkpoints.html">transformer_lens.tools.model_registry.checkpoints module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.discover_architectures.html">transformer_lens.tools.model_registry.discover_architectures module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.exceptions.html">transformer_lens.tools.model_registry.exceptions module</a></li>
@@ -540,6 +545,7 @@
 </li>
 <li class="toctree-l3 current has-children"><a class="reference internal" href="transformer_lens.utilities.html">transformer_lens.utilities package</a><input checked="" class="toctree-checkbox" id="toctree-checkbox-24" name="toctree-checkbox-24" role="switch" type="checkbox"/><label for="toctree-checkbox-24"><div class="visually-hidden">Toggle navigation of transformer_lens.utilities package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul class="current">
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_functions.html">transformer_lens.utilities.activation_functions module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_quantiles.html">transformer_lens.utilities.activation_quantiles module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.addmm.html">transformer_lens.utilities.addmm module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.aliases.html">transformer_lens.utilities.aliases module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.architectures.html">transformer_lens.utilities.architectures module</a></li>
@@ -770,6 +776,12 @@ of which are placement-consistent by construction.</p>
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="transformer_lens.utilities.multi_gpu.first_parameter_device">
+<span class="sig-prename descclassname"><span class="pre">transformer_lens.utilities.multi_gpu.</span></span><span class="sig-name descname"><span class="pre">first_parameter_device</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">model</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Any</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">device</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></span><a class="headerlink" href="#transformer_lens.utilities.multi_gpu.first_parameter_device" title="Link to this definition">¶</a></dt>
+<dd><p>The device of <code class="docutils literal notranslate"><span class="pre">model</span></code>’s first parameter, or None when it has none.</p>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="transformer_lens.utilities.multi_gpu.get_best_available_cuda_device">
 <span class="sig-prename descclassname"><span class="pre">transformer_lens.utilities.multi_gpu.</span></span><span class="sig-name descname"><span class="pre">get_best_available_cuda_device</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">max_devices</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">device</span></span></span><a class="headerlink" href="#transformer_lens.utilities.multi_gpu.get_best_available_cuda_device" title="Link to this definition">¶</a></dt>
 <dd><p>Gets whichever cuda device has the most available amount of memory for use</p>
@@ -839,6 +851,18 @@ This will be removed in 3.0</p>
 <dd></dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="transformer_lens.utilities.multi_gpu.maybe_cast_floating_buffers">
+<span class="sig-prename descclassname"><span class="pre">transformer_lens.utilities.multi_gpu.</span></span><span class="sig-name descname"><span class="pre">maybe_cast_floating_buffers</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">model</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Module</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dtype</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">dtype</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#transformer_lens.utilities.multi_gpu.maybe_cast_floating_buffers" title="Link to this definition">¶</a></dt>
+<dd><p>Cast floating buffers to the dtypes a fresh load in <code class="docutils literal notranslate"><span class="pre">dtype</span></code> gives them.</p>
+<p>Which buffers follow the load dtype is each module’s own choice (rotary <code class="docutils literal notranslate"><span class="pre">inv_freq</span></code>,
+CodeGen’s sin/cos table and some MoE router biases stay float32; XGLM’s sinusoidal
+table and Gemma’s <code class="docutils literal notranslate"><span class="pre">embed_scale</span></code> follow it), so the targets come from a meta-device
+build of the model’s own class. Without one, every floating buffer takes <code class="docutils literal notranslate"><span class="pre">dtype</span></code>
+except rotary <code class="docutils literal notranslate"><span class="pre">inv_freq</span></code>, which stays float32. Quantized models are skipped, as in
+<code class="docutils literal notranslate"><span class="pre">maybe_cast_floating_params</span></code>.</p>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="transformer_lens.utilities.multi_gpu.maybe_cast_floating_params">
 <span class="sig-prename descclassname"><span class="pre">transformer_lens.utilities.multi_gpu.</span></span><span class="sig-name descname"><span class="pre">maybe_cast_floating_params</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">model</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Module</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dtype</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">dtype</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#transformer_lens.utilities.multi_gpu.maybe_cast_floating_params" title="Link to this definition">¶</a></dt>
 <dd><p>Cast floating params to dtype, skipping models with active quantization.</p>
@@ -855,6 +879,30 @@ cannot tell the two apart.</p>
 <code class="docutils literal notranslate"><span class="pre">quantization_method</span></code> returns None and normalization resumes.</p>
 <p>See: <a class="reference external" href="https://github.com/TransformerLensOrg/TransformerLens/issues/1713">https://github.com/TransformerLensOrg/TransformerLens/issues/1713</a>
 See: <a class="reference external" href="https://github.com/TransformerLensOrg/TransformerLens/issues/1743">https://github.com/TransformerLensOrg/TransformerLens/issues/1743</a></p>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="transformer_lens.utilities.multi_gpu.model_floating_dtype">
+<span class="sig-prename descclassname"><span class="pre">transformer_lens.utilities.multi_gpu.</span></span><span class="sig-name descname"><span class="pre">model_floating_dtype</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">model</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Any</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">dtype</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></span><a class="headerlink" href="#transformer_lens.utilities.multi_gpu.model_floating_dtype" title="Link to this definition">¶</a></dt>
+<dd><p>The dtype of <code class="docutils literal notranslate"><span class="pre">model</span></code>’s first floating parameter, or None when it has none.</p>
+<p>Quantizer-owned storage is integer-typed and skipped.</p>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="transformer_lens.utilities.multi_gpu.place_on_device">
+<span class="sig-prename descclassname"><span class="pre">transformer_lens.utilities.multi_gpu.</span></span><span class="sig-name descname"><span class="pre">place_on_device</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">model</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Module</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">device</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">device</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">str</span></span></span><a class="headerlink" href="#transformer_lens.utilities.multi_gpu.place_on_device" title="Link to this definition">¶</a></dt>
+<dd><p>Move <code class="docutils literal notranslate"><span class="pre">model</span></code> to <code class="docutils literal notranslate"><span class="pre">device</span></code> where the bridge may, returning the <code class="docutils literal notranslate"><span class="pre">cfg.device</span></code> string.</p>
+<p>Dispatched (<code class="docutils literal notranslate"><span class="pre">hf_device_map</span></code>) and quantized models keep the placement they were loaded
+with, and that placement is returned: <code class="docutils literal notranslate"><span class="pre">device</span></code> must name where their input embedding
+already is, else <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>. Meta parameters have nothing to move, so the request is
+logged and their device returned.</p>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="transformer_lens.utilities.multi_gpu.report_device">
+<span class="sig-prename descclassname"><span class="pre">transformer_lens.utilities.multi_gpu.</span></span><span class="sig-name descname"><span class="pre">report_device</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">model</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Any</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">requested</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">device</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">str</span></span></span><a class="headerlink" href="#transformer_lens.utilities.multi_gpu.report_device" title="Link to this definition">¶</a></dt>
+<dd><p>The <code class="docutils literal notranslate"><span class="pre">cfg.device</span></code> string for a model the bridge did not move.</p>
+<p>Reads the parameters’ device and warns when an explicit <code class="docutils literal notranslate"><span class="pre">requested</span></code> device is not it.</p>
 </dd></dl>
 
 <dl class="py function">
@@ -893,6 +941,14 @@ available memory first</p>
 <dd class="field-odd"><p>AvailableDeviceMemory</p>
 </dd>
 </dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="transformer_lens.utilities.multi_gpu.sync_cfg_to_parameters">
+<span class="sig-prename descclassname"><span class="pre">transformer_lens.utilities.multi_gpu.</span></span><span class="sig-name descname"><span class="pre">sync_cfg_to_parameters</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">cfg</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Any</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">model</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Any</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#transformer_lens.utilities.multi_gpu.sync_cfg_to_parameters" title="Link to this definition">¶</a></dt>
+<dd><p>Make <code class="docutils literal notranslate"><span class="pre">cfg.dtype</span></code> and <code class="docutils literal notranslate"><span class="pre">cfg.device</span></code> report where a cast or move left <code class="docutils literal notranslate"><span class="pre">model</span></code>.</p>
+<p><code class="docutils literal notranslate"><span class="pre">cfg.device</span></code> is where input tokens go: a dispatched model’s input embedding, else the
+first parameter. A value that already names that device keeps its spelling.</p>
 </dd></dl>
 
 </section>
@@ -960,13 +1016,19 @@ available memory first</p>
 <li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.determine_available_memory_for_available_devices"><code class="docutils literal notranslate"><span class="pre">determine_available_memory_for_available_devices()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.find_embedding_device"><code class="docutils literal notranslate"><span class="pre">find_embedding_device()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.find_misplaced_modules"><code class="docutils literal notranslate"><span class="pre">find_misplaced_modules()</span></code></a></li>
+<li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.first_parameter_device"><code class="docutils literal notranslate"><span class="pre">first_parameter_device()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.get_best_available_cuda_device"><code class="docutils literal notranslate"><span class="pre">get_best_available_cuda_device()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.get_best_available_device"><code class="docutils literal notranslate"><span class="pre">get_best_available_device()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.get_device_for_block_index"><code class="docutils literal notranslate"><span class="pre">get_device_for_block_index()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.is_mixed_offload_gpu"><code class="docutils literal notranslate"><span class="pre">is_mixed_offload_gpu()</span></code></a></li>
+<li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.maybe_cast_floating_buffers"><code class="docutils literal notranslate"><span class="pre">maybe_cast_floating_buffers()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.maybe_cast_floating_params"><code class="docutils literal notranslate"><span class="pre">maybe_cast_floating_params()</span></code></a></li>
+<li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.model_floating_dtype"><code class="docutils literal notranslate"><span class="pre">model_floating_dtype()</span></code></a></li>
+<li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.place_on_device"><code class="docutils literal notranslate"><span class="pre">place_on_device()</span></code></a></li>
+<li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.report_device"><code class="docutils literal notranslate"><span class="pre">report_device()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.resolve_device_map"><code class="docutils literal notranslate"><span class="pre">resolve_device_map()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.sort_devices_based_on_available_memory"><code class="docutils literal notranslate"><span class="pre">sort_devices_based_on_available_memory()</span></code></a></li>
+<li><a class="reference internal" href="#transformer_lens.utilities.multi_gpu.sync_cfg_to_parameters"><code class="docutils literal notranslate"><span class="pre">sync_cfg_to_parameters()</span></code></a></li>
 </ul>
 </li>
 </ul>

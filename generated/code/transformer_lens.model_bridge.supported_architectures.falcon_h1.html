@@ -179,6 +179,8 @@
 <li class="toctree-l2 current has-children"><a class="reference internal" href="transformer_lens.html">transformer_lens package</a><input checked="" class="toctree-checkbox" id="toctree-checkbox-3" name="toctree-checkbox-3" role="switch" type="checkbox"/><label for="toctree-checkbox-3"><div class="visually-hidden">Toggle navigation of transformer_lens package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul class="current">
 <li class="toctree-l3 has-children"><a class="reference internal" href="transformer_lens.benchmarks.html">transformer_lens.benchmarks package</a><input class="toctree-checkbox" id="toctree-checkbox-4" name="toctree-checkbox-4" role="switch" type="checkbox"/><label for="toctree-checkbox-4"><div class="visually-hidden">Toggle navigation of transformer_lens.benchmarks package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.activation_cache.html">transformer_lens.benchmarks.activation_cache module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage.html">transformer_lens.benchmarks.adapter_coverage module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.adapter_coverage_runner.html">transformer_lens.benchmarks.adapter_coverage_runner module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.audio.html">transformer_lens.benchmarks.audio module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.backward_gradients.html">transformer_lens.benchmarks.backward_gradients module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.benchmarks.component_benchmark.html">transformer_lens.benchmarks.component_benchmark module</a></li>
@@ -424,6 +426,8 @@
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.marian.html">transformer_lens.model_bridge.supported_architectures.marian module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mbart.html">transformer_lens.model_bridge.supported_architectures.mbart module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mingpt.html">transformer_lens.model_bridge.supported_architectures.mingpt module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm.html">transformer_lens.model_bridge.supported_architectures.minicpm module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minicpm3.html">transformer_lens.model_bridge.supported_architectures.minicpm3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.minimax_m2.html">transformer_lens.model_bridge.supported_architectures.minimax_m2 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.ministral3.html">transformer_lens.model_bridge.supported_architectures.ministral3 module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.model_bridge.supported_architectures.mistral.html">transformer_lens.model_bridge.supported_architectures.mistral module</a></li>
@@ -522,6 +526,7 @@
 <li class="toctree-l4 has-children"><a class="reference internal" href="transformer_lens.tools.model_registry.html">transformer_lens.tools.model_registry package</a><input class="toctree-checkbox" id="toctree-checkbox-23" name="toctree-checkbox-23" role="switch" type="checkbox"/><label for="toctree-checkbox-23"><div class="visually-hidden">Toggle navigation of transformer_lens.tools.model_registry package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.alias_drift.html">transformer_lens.tools.model_registry.alias_drift module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.api.html">transformer_lens.tools.model_registry.api module</a></li>
+<li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.authorship.html">transformer_lens.tools.model_registry.authorship module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.checkpoints.html">transformer_lens.tools.model_registry.checkpoints module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.discover_architectures.html">transformer_lens.tools.model_registry.discover_architectures module</a></li>
 <li class="toctree-l5"><a class="reference internal" href="transformer_lens.tools.model_registry.exceptions.html">transformer_lens.tools.model_registry.exceptions module</a></li>
@@ -540,6 +545,7 @@
 </li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="transformer_lens.utilities.html">transformer_lens.utilities package</a><input class="toctree-checkbox" id="toctree-checkbox-24" name="toctree-checkbox-24" role="switch" type="checkbox"/><label for="toctree-checkbox-24"><div class="visually-hidden">Toggle navigation of transformer_lens.utilities package</div><i class="icon"><svg><use href="#svg-arrow-right"></use></svg></i></label><ul>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_functions.html">transformer_lens.utilities.activation_functions module</a></li>
+<li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.activation_quantiles.html">transformer_lens.utilities.activation_quantiles module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.addmm.html">transformer_lens.utilities.addmm module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.aliases.html">transformer_lens.utilities.aliases module</a></li>
 <li class="toctree-l4"><a class="reference internal" href="transformer_lens.utilities.architectures.html">transformer_lens.utilities.architectures module</a></li>
@@ -699,24 +705,27 @@ RMSNorm is <strong>absent</strong>, so <code class="docutils literal notranslate
 <code class="docutils literal notranslate"><span class="pre">key_multiplier</span></code>, <code class="docutils literal notranslate"><span class="pre">ssm_*_multiplier</span></code>, <code class="docutils literal notranslate"><span class="pre">mlp_multipliers</span></code>,
 <code class="docutils literal notranslate"><span class="pre">lm_head_multiplier</span></code> …). HF applies all of these in its own forward, so in
 raw (passthrough) mode the bridge inherits them for free — no weight folding is
-needed for forward parity. Folding would only matter for compatibility mode.</p></li>
+needed for forward parity. Compatibility mode folds the norms through
+<code class="docutils literal notranslate"><span class="pre">residual_layout()</span></code>.</p></li>
 </ul>
 <p>Key adapter decisions:
-- <code class="docutils literal notranslate"><span class="pre">BlockBridge</span></code> is the block container: the block has two norms</p>
+- <code class="docutils literal notranslate"><span class="pre">ScaledResidualBlockBridge</span></code> is the block container: the block has two norms</p>
 <blockquote>
 <div><p>(<code class="docutils literal notranslate"><span class="pre">input_layernorm</span></code> + <code class="docutils literal notranslate"><span class="pre">pre_ff_layernorm</span></code>) and a real post-attention
 residual, so transformer-shaped hooks (<code class="docutils literal notranslate"><span class="pre">hook_resid_mid</span></code> via <code class="docutils literal notranslate"><span class="pre">ln2</span></code>) are
 meaningful — unlike single-norm SSM blocks that need <code class="docutils literal notranslate"><span class="pre">SSMBlockBridge</span></code>.
-<code class="docutils literal notranslate"><span class="pre">BlockBridge.forward</span></code> delegates the whole block to HF, so the parallel
-attn+mamba combine happens natively.</p>
+The forward delegates the whole block to HF, so the parallel attn+mamba
+combine happens natively. <code class="docutils literal notranslate"><span class="pre">hook_attn_out</span></code> exposes the attention output times
+<code class="docutils literal notranslate"><span class="pre">attention_out_multiplier</span></code>, and the residual decompositions add the Mamba
+output times <code class="docutils literal notranslate"><span class="pre">ssm_out_multiplier</span></code>.</p>
 </div></blockquote>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">SSM2MixerBridge</span></code> wraps the Mamba-2 mixer (passthrough forward). Its inner
 <code class="docutils literal notranslate"><span class="pre">in_proj</span></code> / <code class="docutils literal notranslate"><span class="pre">conv1d</span></code> / <code class="docutils literal notranslate"><span class="pre">out_proj</span></code> are mapped for hookability; the gated
 <code class="docutils literal notranslate"><span class="pre">inner_norm</span></code> is optional (absent when <code class="docutils literal notranslate"><span class="pre">mamba_rms_norm=false</span></code>).</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">applicable_phases</span> <span class="pre">=</span> <span class="pre">[]</span></code>: <code class="docutils literal notranslate"><span class="pre">verify_models</span></code> is transformer-shaped and does
-not meaningfully cover SSM hybrids. Correctness is gated by the integration
-parity test instead (the standard set for Mamba/Mamba2/NemotronH).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">applicable_phases</span> <span class="pre">=</span> <span class="pre">[1,</span> <span class="pre">2,</span> <span class="pre">3,</span> <span class="pre">4]</span></code>, as for Mamba/Mamba2/NemotronH: P1 is exact
+vs raw HF (passthrough mixers). The integration parity suite also covers the
+0.5B checkpoint.</p></li>
 <li><p>Generation uses the <strong>standard transformer KV-cache path</strong>, not the bridge’s
 stateful-Mamba loop. Falcon-H1’s HF forward carries both attention KV and the
 Mamba conv/recurrent state inside one unified <code class="docutils literal notranslate"><span class="pre">past_key_values</span></code> cache, so the
@@ -734,19 +743,31 @@ side, then a SwiGLU MLP. Both branches are mapped on every block so each
 sub-path is independently hookable for ablation studies.</p>
 <dl class="py attribute">
 <dt class="sig sig-object py" id="transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.applicable_phases">
-<span class="sig-name descname"><span class="pre">applicable_phases</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">list</span><span class="p"><span class="pre">[</span></span><span class="pre">int</span><span class="p"><span class="pre">]</span></span></em><em class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">[]</span></em><a class="headerlink" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.applicable_phases" title="Link to this definition">¶</a></dt>
+<span class="sig-name descname"><span class="pre">applicable_phases</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">list</span><span class="p"><span class="pre">[</span></span><span class="pre">int</span><span class="p"><span class="pre">]</span></span></em><em class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">[1,</span> <span class="pre">2,</span> <span class="pre">3,</span> <span class="pre">4]</span></em><a class="headerlink" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.applicable_phases" title="Link to this definition">¶</a></dt>
 <dd></dd></dl>
-
-<dl class="py method">
-<dt class="sig sig-object py" id="transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.apply_output_logits_transform">
-<span class="sig-name descname"><span class="pre">apply_output_logits_transform</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">logits</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">Tensor</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">Tensor</span></span></span><a class="headerlink" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.apply_output_logits_transform" title="Link to this definition">¶</a></dt>
-<dd><p>Match Falcon-H1’s post-unembedding multiplier.</p>
-</dd></dl>
 
 <dl class="py attribute">
 <dt class="sig sig-object py" id="transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.component_mapping">
 <span class="sig-name descname"><span class="pre">component_mapping</span></span><em class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="pre">ComponentMapping</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></em><a class="headerlink" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.component_mapping" title="Link to this definition">¶</a></dt>
 <dd></dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.output_logits_scale">
+<span class="sig-name descname"><span class="pre">output_logits_scale</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">float</span></span></span><a class="headerlink" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.output_logits_scale" title="Link to this definition">¶</a></dt>
+<dd><p>Match Falcon-H1’s post-unembedding multiplier.</p>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.residual_layout">
+<span class="sig-name descname"><span class="pre">residual_layout</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><a class="reference internal" href="transformer_lens.model_bridge.architecture_adapter.html#transformer_lens.model_bridge.architecture_adapter.ResidualLayout" title="transformer_lens.model_bridge.architecture_adapter.ResidualLayout"><span class="pre">ResidualLayout</span></a></span></span><a class="headerlink" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.residual_layout" title="Link to this definition">¶</a></dt>
+<dd><p>Norm readers of every block: ln1 feeds the attention Q/K/V and the Mamba in_proj.</p>
+<p>The decoder-only fold assumes per-head 3-D Q/K/V and attention as ln1’s only
+reader; here the weights keep HF’s 2-D layout and the Mamba branch reads the
+same norm, so folding Q/K/V alone would leave the mixer on an unscaled input.
+Every multiplier is a scalar or scales a projection’s output, so it commutes
+with the fold. Value biases stay where they are: K/V are grouped, so b_V does
+not line up with o_proj’s columns.</p>
+</dd></dl>
 
 <dl class="py attribute">
 <dt class="sig sig-object py" id="transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.uses_split_attention">
@@ -820,8 +841,9 @@ sub-path is independently hookable for ablation studies.</p>
 <li><a class="reference internal" href="#">transformer_lens.model_bridge.supported_architectures.falcon_h1 module</a><ul>
 <li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter"><code class="docutils literal notranslate"><span class="pre">FalconH1ArchitectureAdapter</span></code></a><ul>
 <li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.applicable_phases"><code class="docutils literal notranslate"><span class="pre">FalconH1ArchitectureAdapter.applicable_phases</span></code></a></li>
-<li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.apply_output_logits_transform"><code class="docutils literal notranslate"><span class="pre">FalconH1ArchitectureAdapter.apply_output_logits_transform()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.component_mapping"><code class="docutils literal notranslate"><span class="pre">FalconH1ArchitectureAdapter.component_mapping</span></code></a></li>
+<li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.output_logits_scale"><code class="docutils literal notranslate"><span class="pre">FalconH1ArchitectureAdapter.output_logits_scale()</span></code></a></li>
+<li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.residual_layout"><code class="docutils literal notranslate"><span class="pre">FalconH1ArchitectureAdapter.residual_layout()</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.uses_split_attention"><code class="docutils literal notranslate"><span class="pre">FalconH1ArchitectureAdapter.uses_split_attention</span></code></a></li>
 <li><a class="reference internal" href="#transformer_lens.model_bridge.supported_architectures.falcon_h1.FalconH1ArchitectureAdapter.weight_processing_conversions"><code class="docutils literal notranslate"><span class="pre">FalconH1ArchitectureAdapter.weight_processing_conversions</span></code></a></li>
 </ul>

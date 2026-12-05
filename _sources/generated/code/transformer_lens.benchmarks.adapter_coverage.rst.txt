@@ -1,0 +1,7 @@
+transformer\_lens.benchmarks.adapter\_coverage module
+=====================================================
+
+.. automodule:: transformer_lens.benchmarks.adapter_coverage
+   :members:
+   :undoc-members:
+   :show-inheritance:
