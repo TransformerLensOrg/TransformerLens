@@ -819,6 +819,12 @@ class BridgeCore:
             else:
                 # Masked Language Modeling — decode [MASK] tokens
                 assert input_ids is not None, "input_ids required for MLM predictions"
+                # Without a mask token nothing is selected and the decode is an empty string.
+                if self.tokenizer.mask_token_id is None:
+                    raise ValueError(
+                        "return_type='predictions' decodes [MASK] tokens, but this "
+                        "tokenizer has no mask token; use return_type='logits' instead."
+                    )
                 logprobs = logits[input_ids == self.tokenizer.mask_token_id].log_softmax(dim=-1)
                 preds = self.tokenizer.decode(logprobs.argmax(dim=-1))
                 if " " in preds:
