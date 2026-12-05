@@ -68,6 +68,20 @@ can change tokenization. A complete component decomposition accounts for the
 residual contribution, so the unembedding bias `b_U` is excluded. Removing a component
 can change downstream computation, so its DLA score is not its ablation effect.
 
+If the model applies an output-logit soft cap, DLA measures contributions before
+that nonlinear transform. For Gemma 2, read the pre-soft-cap logits from the
+unembedding output in the activation cache:
+
+```python
+_, cache = model.run_with_cache(prompt)
+pre_softcap_logits = cache["unembed.hook_out"]
+```
+
+To compare a DLA sum for two tokens with this readout, take their pre-soft-cap
+logit difference and subtract `model.b_U[answer_id] - model.b_U[comparison_id]`.
+On architectures that apply a separate linear scale after unembedding, include
+that scale in the comparison as well.
+
 API: {func}`~transformer_lens.tools.analysis.direct_logit_attribution.direct_logit_attribution`.
 
 ### Activation Patching: per-example cells, then intervals
