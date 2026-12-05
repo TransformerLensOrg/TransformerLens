@@ -57,12 +57,24 @@ def test_max_steps_above_dataset_length_runs_full_epoch():
     assert model.calls == 5
 
 
+def _checkpoints(path):
+    return sorted(os.listdir(path), key=lambda f: int(f[6:-3]))
+
+
 def test_checkpoints_from_later_epochs_do_not_overwrite_earlier_ones(tmp_path):
+    # 6 batches per epoch is not a multiple of save_every, so per-epoch and
+    # across-epoch counting give different files.
     model = _CountingLM()
-    train(model, _cfg(num_epochs=2, save_every=4, save_dir=str(tmp_path)), _Samples(8))
-    assert sorted(os.listdir(tmp_path), key=lambda f: int(f[6:-3])) == [
-        "model_0.pt",
-        "model_4.pt",
-        "model_8.pt",
-        "model_12.pt",
-    ]
+    train(model, _cfg(num_epochs=2, save_every=4, save_dir=str(tmp_path)), _Samples(6))
+    assert model.calls == 12
+    assert _checkpoints(tmp_path) == ["model_4.pt", "model_8.pt", "model_12.pt"]
+
+
+def test_run_ending_on_save_every_boundary_saves_final_weights(tmp_path):
+    model = _CountingLM()
+    train(model, _cfg(num_epochs=1, max_steps=4, save_every=4, save_dir=str(tmp_path)), _Samples(8))
+    assert model.calls == 4
+    assert _checkpoints(tmp_path) == ["model_4.pt"]
+    saved = torch.load(tmp_path / "model_4.pt")
+    for name, value in model.state_dict().items():
+        assert torch.equal(saved[name], value)

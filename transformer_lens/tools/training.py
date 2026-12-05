@@ -37,7 +37,8 @@ class TrainConfig:
         device (str or torch.device, *optional*): Device to use for training
         warmup_steps (int, *optional*): Number of warmup steps to use for training
         save_every (int, *optional*): After how many batches should a checkpoint be saved. Batches
-            are counted across epochs, so later epochs do not overwrite earlier checkpoints.
+            are counted across epochs and model_N.pt holds the weights after N batches, so later
+            epochs do not overwrite earlier checkpoints.
         save_dir (str, *optional*): Where to save checkpoints
         wandb (bool): Whether to use Weights and Biases for logging
         wandb_project_name (str, *optional*): Name of the Weights and Biases project to use
@@ -135,7 +136,7 @@ def train(
 
     model.to(config.device)
 
-    # Counts batches across epochs, so checkpoint names stay unique over a multi-epoch run.
+    # Optimizer steps taken so far, across epochs; checkpoint names use it, so they stay unique.
     global_step = 0
     for epoch in tqdm(range(1, config.num_epochs + 1)):
         samples = 0
@@ -162,13 +163,13 @@ def train(
             if config.print_every is not None and step % config.print_every == 0:
                 print(f"Epoch {epoch} Samples {samples} Step {step} Loss {loss.item()}")
 
+            global_step += 1
+
             if (
                 config.save_every is not None
                 and global_step % config.save_every == 0
                 and config.save_dir is not None
             ):
                 torch.save(model.state_dict(), f"{config.save_dir}/model_{global_step}.pt")
-
-            global_step += 1
 
     return model
