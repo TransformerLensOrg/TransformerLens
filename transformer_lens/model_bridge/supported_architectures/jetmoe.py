@@ -95,7 +95,22 @@ class _JetMoeAttentionBridge(AttentionBridge):
         """Per-head results for ``layer``, routed as HF's ``JetMoeTopKGating`` does."""
         moa = self._moa()
         z = cache[f"blocks.{layer}.attn.hook_z"]
-        logits = cache[f"blocks.{layer}.attn.experts.router.hook_out"]
+        router_key = f"blocks.{layer}.attn.experts.router.hook_out"
+        fix = (
+            f"JetMoE head results route each token by '{router_key}'; cache it, without a "
+            "position slice, alongside hook_z."
+        )
+        try:
+            logits = cache[router_key]
+        except KeyError as e:
+            raise KeyError(f"'{router_key}' is not in the cache. {fix}") from e
+        # Router logits are [batch * pos, num_experts]; a position slice cuts or skips them.
+        tokens = z.shape[:-2].numel()
+        if logits.shape[:-1].numel() != tokens or logits.shape[-1] != moa.num_experts:
+            raise KeyError(
+                f"'{router_key}' has shape {tuple(logits.shape)}, but hook_z "
+                f"{tuple(z.shape)} needs one row of {moa.num_experts} logits per token. {fix}"
+            )
         logits = logits.reshape(*z.shape[:-2], logits.shape[-1]).float()
         top_logits, experts_idx = logits.topk(moa.top_k, dim=-1)
         gates = torch.softmax(top_logits, dim=-1).to(z.dtype)

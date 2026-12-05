@@ -96,6 +96,10 @@ class ArchitectureAdapter:
     # Whether stateful decode steps get the attention mask (HF's Mamba and Mamba-2 drop it).
     stateful_decode_takes_attention_mask: bool = True
 
+    # Whether ALiBi distances come from absolute column indexes rather than the
+    # attention mask (MPT), so a masked column before an attended one shifts them.
+    alibi_from_column_index: bool = False
+
     # Name of a native non-autoregressive sampler on the wrapped model, exposed
     # via bridge.diffusion_generate() (e.g. Dream's "diffusion_generate",
     # LLaDA2's/Gidd's "generate"). None means the architecture has none.
@@ -118,6 +122,10 @@ class ArchitectureAdapter:
     # name -> one-line reason. The adapter coverage check lists each as a declared
     # gap; a declaration explains a gap and never hides it or lifts a failure.
     declared_coverage_gaps: Dict[str, str] = {}
+
+    # Block norms fold_ln leaves holding their gain while it folds the rest: bridge
+    # name within a block -> reason. Weight processing warns about each one.
+    fold_ln_unfolded_norms: Dict[str, str] = {}
 
     # Whether run_with_cache should request attention tensors from Hugging Face.
     # Set False when an adapter reconstructs those tensors but the HF wrapper

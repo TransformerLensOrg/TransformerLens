@@ -150,6 +150,11 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
         Modeling code has a custom __getattr__ that fails to delegate back
         to PreTrainedModel, raising AttributeError on all_tied_weights_keys.
         """
+        # The backbone builds its flex mask in __init__ on torch's compiled accelerator, which a
+        # CUDA build of torch on a machine with no GPU cannot initialise.
+        config = model_kwargs.get("config")
+        if config is not None and not torch.cuda.is_available():
+            config.attn_backend = "sdpa"
         # Best-effort: never block loading if the dynamic module is missing/modified.
         model_class = force_import_remote_class(
             model_name,
@@ -228,7 +233,7 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
             input_ids = args[0] if args else kwargs.get("input_ids")
             if isinstance(input_ids, torch.Tensor):
                 # With time conditioning off the backbone zeroes sigma, but it still
-                # dereferences it first, so a call without timesteps raised instead of running.
+                # dereferences it first, so a call without timesteps would raise.
                 if not time_conditioned and len(args) < 2 and kwargs.get("timesteps") is None:
                     kwargs["timesteps"] = torch.zeros(input_ids.shape[0], device=input_ids.device)
                 # The paired [x_t; x_0] training forward takes exactly 2 * model_length

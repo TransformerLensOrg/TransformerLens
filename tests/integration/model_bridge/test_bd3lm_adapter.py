@@ -45,6 +45,18 @@ def bd3lm_bridge():
         gc.collect()
 
 
+@pytest.mark.skipif(torch.cuda.is_available(), reason="needs a machine without CUDA")
+def test_loads_when_torch_was_built_for_cuda_but_has_no_gpu(monkeypatch) -> None:
+    """A CUDA build of torch names "cuda" as its accelerator even with no GPU present."""
+    monkeypatch.setattr(
+        torch.accelerator, "current_accelerator", lambda *args, **kwargs: torch.device("cuda")
+    )
+    bridge = TransformerBridge.boot_transformers(
+        MODEL, device="cpu", trust_remote_code=True, hf_config_overrides={"model_length": 4}
+    )
+    assert bridge.original_model.config.attn_backend == "sdpa"
+
+
 class TestBD3LMBridgeCreation:
     """Smoke-test that the bridge loads with the right config flags."""
 

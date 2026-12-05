@@ -344,7 +344,8 @@ def build_pretrain_bridge(
     `build_bridge_from_module` directly -- the container is easy to forget.
 
     `device`/`dtype`/`model_name` forward to `build_bridge_from_module`
-    only when explicitly given.
+    only when explicitly given. With `device=` the caller's `model` is moved
+    in place, not copied.
 
     `bridge.train()`/`.eval()` propagate to `model` via
     `TransformerBridge.train()` itself, which sets mode on

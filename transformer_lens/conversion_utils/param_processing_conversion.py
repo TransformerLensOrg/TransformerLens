@@ -13,8 +13,8 @@ from transformer_lens.conversion_utils.conversion_steps.base_tensor_conversion i
 class ParamProcessingConversion:
     """Handles conversion of parameters in state dicts with optional source key mapping.
 
-    This class wraps a TensorConversion and manages fetching tensors from the state dict,
-    applying conversions, and storing results back.
+    This class wraps a TensorConversion and manages fetching a tensor from the state dict
+    and returning the converted result; it does not write anything back.
 
     Args:
         tensor_conversion: The conversion to apply to the tensor

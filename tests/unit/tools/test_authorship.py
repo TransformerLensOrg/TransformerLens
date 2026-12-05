@@ -1,13 +1,7 @@
 """Unit tests for transformer_lens.tools.model_registry.authorship and its scraper wiring.
 
-Tests cover:
-- Publisher tallies, trimming and cross-pass merging
-- Crediting an architecture's authors
-- The candidate-organization criteria
-- The scraper writing both gap reports, resuming from a checkpoint, and --rescore
-  after a promotion
-- Schema, validation and API access for the organization gaps report
-- Consistency of the committed gap data with PREFERRED_AUTHORS
+Covers publisher tallies, authorship credit, the candidate-organization criteria, the
+scraper's gap reports (checkpoint resume, --rescore) and the committed gap data.
 """
 
 import json
@@ -189,8 +183,8 @@ class TestOrganizationGaps:
         assert "lab-big" not in [g["organization"] for g in report["gaps"]]
 
     def test_footprint_counts_only_the_authors_own_checkpoints(self):
-        # "tiny-lab" was first, but nearly all the downloads belong to a re-uploader's
-        # copies of other work; neither clears the bar on what it published itself here.
+        # "tiny-lab" published first, but a footprint counts only the author's own downloads:
+        # neither publisher reaches the 1,000-download bar, though together they would.
         report = self._report(
             _gap(
                 "SharedArch",

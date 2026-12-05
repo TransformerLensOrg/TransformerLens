@@ -7,6 +7,7 @@ from torch import nn
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.HookedRootModule import HookedRootModule
 from transformer_lens.utilities import ActivationQuantiles, band_ablation_hook
+from transformer_lens.utilities.activation_quantiles import _comparison_dtype
 
 
 class _Toy(HookedRootModule):
@@ -167,7 +168,7 @@ def test_sample_does_not_alias_the_input():
 def test_band_hook_validation():
     with pytest.raises(ValueError, match="low must be <= high"):
         band_ablation_hook(torch.tensor([0.0, 2.0]), torch.tensor([1.0, 1.0]))
-    with pytest.raises(ValueError, match="finite"):
+    with pytest.raises(ValueError, match="low must not be NaN"):
         band_ablation_hook(float("nan"), 1.0)
     with pytest.raises(ValueError, match="scalar or a"):
         band_ablation_hook(torch.zeros(2, 2), torch.ones(2, 2))
@@ -202,3 +203,79 @@ def test_quantiles_then_band_ablation_through_run_with_hooks():
         x, fwd_hooks=[("hook_post", band_ablation_hook(low, high, stats.mean))]
     )
     torch.testing.assert_close(mean_ablated[~tail], stats.mean.expand_as(clean)[~tail])
+
+
+@pytest.mark.parametrize("per_unit", [False, True])
+def test_band_hook_one_sided_bands(per_unit):
+    x = torch.tensor([[-5.0, -1.0], [0.0, 0.5], [2.0, 9.0]])
+    inf = float("inf")
+
+    def edge(v: float):
+        return torch.full((2,), v) if per_unit else v
+
+    below = band_ablation_hook(edge(-inf), edge(0.0))(x, hook=None)
+    torch.testing.assert_close(below, torch.tensor([[0.0, 0.0], [0.0, 0.5], [2.0, 9.0]]))
+    above = band_ablation_hook(edge(0.0), edge(inf))(x, hook=None)
+    torch.testing.assert_close(above, torch.tensor([[-5.0, -1.0], [0.0, 0.0], [0.0, 0.0]]))
+
+
+def test_band_hook_mixed_infinite_per_unit_edges():
+    inf = float("inf")
+    hook_fn = band_ablation_hook(torch.tensor([-inf, 1.0]), torch.tensor([0.0, inf]))
+    out = hook_fn(torch.tensor([[-5.0, 0.5], [3.0, 7.0]]), hook=None)
+    torch.testing.assert_close(out, torch.tensor([[0.0, 0.5], [3.0, 0.0]]))
+
+
+def test_band_hook_rejects_nan_edges_and_non_finite_value():
+    nan, inf = float("nan"), float("inf")
+    with pytest.raises(ValueError, match="high must not be NaN"):
+        band_ablation_hook(0.0, torch.tensor([1.0, nan]))
+    with pytest.raises(ValueError, match="low must not be NaN"):
+        band_ablation_hook(torch.tensor([nan, -inf]), inf)
+    for bad in (inf, -inf, torch.tensor([0.0, inf])):
+        with pytest.raises(ValueError, match="value must be finite"):
+            band_ablation_hook(-inf, inf, bad)
+
+
+def test_comparison_dtype_caps_float64_on_mps_only():
+    f64, f32, bf16 = torch.float64, torch.float32, torch.bfloat16
+    assert _comparison_dtype(f32, f64, f64, "mps") == f32
+    assert _comparison_dtype(bf16, f32, f64, "mps") == f32
+    assert _comparison_dtype(f32, f64, f64, "cpu") == f64
+    assert _comparison_dtype(bf16, f32, f32, "cpu") == f32
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS")
+def test_band_hook_float64_thresholds_on_mps():
+    x = torch.tensor([[-2.0, 0.5], [0.25, 3.0]])
+    low = torch.tensor([-1.0, 0.0], dtype=torch.float64)
+    high = torch.tensor([1.0, 1.0], dtype=torch.float64)
+    out = band_ablation_hook(low, high)(x.to("mps"), hook=None)
+    assert out.device.type == "mps" and out.dtype == torch.float32
+    torch.testing.assert_close(out.cpu(), band_ablation_hook(low, high)(x, hook=None))
+
+
+def test_band_hook_per_unit_float32_value_keeps_bf16():
+    stats = ActivationQuantiles()
+    stats.update(torch.tensor([[1.0, 2.0], [3.0, 5.0]]))
+    x = torch.tensor([[0.5, 9.0]], dtype=torch.bfloat16)
+    out = band_ablation_hook(0.0, 1.0, stats.mean)(x, hook=None)
+    assert out.dtype == torch.bfloat16
+    assert out.tolist() == [[2.0, 9.0]]
+
+
+def test_update_detaches_activations():
+    x = torch.randn(4, 3, requires_grad=True)
+    stats = ActivationQuantiles()
+    stats.update(x * 2)
+    assert stats._sample is not None
+    assert stats._sample.grad_fn is None and not stats._sample.requires_grad
+
+
+def test_mean_accumulates_in_float64():
+    # Large offset plus small increments: a float32 running sum near 4e7 has a spacing of 4.
+    rows = (1e4 + 0.01 * torch.arange(4000, dtype=torch.float64)).float()[:, None]
+    stats = ActivationQuantiles(max_samples=10)
+    for row in rows.split(1):
+        stats.update(row)
+    torch.testing.assert_close(stats.mean, rows.double().mean(0).float(), atol=5e-3, rtol=0)

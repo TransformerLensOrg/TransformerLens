@@ -559,7 +559,8 @@ def test_granite_moe_mlp_row_is_the_inline_moe_plus_shared_mlp_write():
 
 def test_recurrent_gemma_labels_sliding_attention(monkeypatch):
     bridge = _recurrent_gemma()
-    # Exercise the newer HF config vocabulary even on older versions.
+    # transformers 5.23 renamed recurrent / attention to linear_attention / sliding_attention;
+    # exercise the new vocabulary on older versions too.
     monkeypatch.setattr(
         bridge.cfg,
         "layers_block_type",

@@ -322,6 +322,25 @@ class TestBD3LMArchitectureAdapterSetup:
         assert hasattr(model.backbone.vocab_embed, "weight")
         assert model.backbone.vocab_embed.weight is model.backbone.vocab_embed.embedding
 
+    @pytest.mark.parametrize("has_cuda, expected", [(False, "sdpa"), (True, "flex")])
+    def test_prepare_loading_sets_the_backend_before_the_model_is_built(
+        self,
+        adapter: BD3LMArchitectureAdapter,
+        monkeypatch: pytest.MonkeyPatch,
+        has_cuda: bool,
+        expected: str,
+    ) -> None:
+        # The backbone builds its attention mask in __init__, so prepare_model is too late.
+        from transformer_lens.model_bridge.supported_architectures import bd3lm
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: has_cuda)
+        monkeypatch.setattr(bd3lm, "force_import_remote_class", lambda *args, **kwargs: None)
+        config = SimpleNamespace(attn_backend="flex")
+
+        adapter.prepare_loading("kuleshov-group/bd3lm-owt-block_size4", {"config": config})
+
+        assert config.attn_backend == expected
+
     def test_setup_patches_attn_backend_cpu(
         self, adapter: BD3LMArchitectureAdapter, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -375,7 +394,7 @@ class TestBD3LMForwardDefaults:
     def test_missing_timesteps_default_to_zero_when_ignored(
         self, adapter: BD3LMArchitectureAdapter
     ) -> None:
-        # The backbone calls zeros_like(sigma) before using it, so None raised TypeError.
+        # The backbone calls zeros_like(sigma) before using it, so a None sigma raises TypeError.
         model = self._prepared(adapter)
         model.forward(torch.ones(3, 5, dtype=torch.long))
         timesteps = model.calls[-1]["timesteps"]

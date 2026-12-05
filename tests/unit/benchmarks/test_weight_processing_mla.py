@@ -1,8 +1,7 @@
 """MLA exposes no W_V / b_V, so the phase-3 value checks do not apply to it.
 
-MLABridge raises NotImplementedError for the standard weight names; ``hasattr``
-only absorbs AttributeError, so both checks reported a failure on every MLA
-checkpoint (MiniCPM3, DeepSeek-V2) for a weight the architecture does not have.
+MLABridge raises NotImplementedError for the standard weight names, which ``hasattr``
+does not absorb, so the checks report no value bias or skip instead of failing.
 """
 
 import pytest

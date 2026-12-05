@@ -1,9 +1,7 @@
 """Phase-3 centering checks on a model whose stacks are not called ``blocks``.
 
-HRM-Text registers ``L_blocks`` / ``H_blocks`` and declares centering unsupported.
-Both checks read ``bridge.blocks`` and reported "no attribute 'blocks'" as a
-failure on any non-tiny checkpoint, and with centering declared unsupported
-they scored the untouched weights as a failed centering.
+HRM-Text registers ``L_blocks`` / ``H_blocks`` and declares centering unsupported: the checks
+skip it, and run without error when centering is enabled.
 """
 
 import pytest

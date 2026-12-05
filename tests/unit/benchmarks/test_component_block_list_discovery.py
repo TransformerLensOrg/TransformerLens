@@ -1,9 +1,7 @@
 """Block stacks registered under any name are walked layer by layer.
 
-Huginn registers ``prelude`` / ``core_block`` / ``coda`` instead of ``blocks``.
-A fixed name list sent each ``ModuleList`` to the single-component path, where
-it failed with "missing the required forward function" and none of the stack's
-submodules were compared.
+Huginn registers ``prelude`` / ``core_block`` / ``coda`` instead of ``blocks``; each
+``ModuleList`` is expanded per layer rather than treated as one component.
 """
 
 import torch

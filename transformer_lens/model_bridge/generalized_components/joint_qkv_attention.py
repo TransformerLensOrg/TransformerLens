@@ -30,6 +30,8 @@ class JointQKVAttentionBridge(AttentionBridge):
     """
 
     supports_attn_result: bool = True
+    computes_attention_itself: bool = True
+    fires_hidden_states_hook: bool = True
 
     # property_aliases inherited from AttentionBridge (W_Q, W_K, W_V, W_O, b_Q, b_K, b_V, b_O)
 
@@ -85,6 +87,14 @@ class JointQKVAttentionBridge(AttentionBridge):
         self.submodules["q"] = self.q
         self.submodules["k"] = self.k
         self.submodules["v"] = self.v
+        qkv = self.submodules.get("qkv")
+        if qkv is not None:
+            # Only split_qkv_matrix reads the fused projection, at boot; the forward
+            # runs the split q/k/v, so the fused projection's hooks could never fire.
+            for hook_name in ("hook_in", "hook_out"):
+                if hook_name in qkv._modules:
+                    delattr(qkv, hook_name)
+                qkv._hook_registry.pop(hook_name, None)
         self.q.hook_out.hook_conversion = self.qkv_conversion_rule
         self.k.hook_out.hook_conversion = self.qkv_conversion_rule
         self.v.hook_out.hook_conversion = self.qkv_conversion_rule
@@ -408,9 +418,7 @@ class JointQKVAttentionBridge(AttentionBridge):
         n_kv_heads = int(getattr(cfg, "n_key_value_heads", None) or n_heads)
         d_head = int(getattr(cfg, "d_head", 0) or (int(cfg.d_model) // n_heads))
         use_split = bool(getattr(cfg, "use_split_qkv_input", False))
-        # #1317: fork pre-LN when available so hook patches match legacy.
-        captured = self._captured_pre_ln_residual
-        source = captured if captured is not None else hidden_states
+        source = self._fork_source(hidden_states)
         if use_split:
             q_in = self._fork_and_norm_per_head(source, self.hook_q_input, n_heads)
             k_in = self._fork_and_norm_per_head(source, self.hook_k_input, n_kv_heads)

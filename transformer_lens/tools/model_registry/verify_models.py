@@ -131,12 +131,19 @@ def _phases_to_run(arch: str, phases: list[int]) -> list[int]:
     return [p for p in phases if p in applicable or p in MODALITY_PHASES]
 
 
+def _effective_and_runnable_phases(
+    arch: str, phases: Optional[list[int]]
+) -> tuple[list[int], list[int]]:
+    """``(requested phases, phases the adapter actually runs)``; None requests the arch default."""
+    requested = phases if phases is not None else _default_phases_for_architecture(arch)
+    return requested, _phases_to_run(arch, requested)
+
+
 def _runs_phase_4(candidates: list["ModelCandidate"], phases: Optional[list[int]]) -> bool:
     """Whether any candidate runs Phase 4, so the text-quality judge is needed."""
     for candidate in candidates:
         arch = candidate.architecture_id
-        requested = phases if phases is not None else _default_phases_for_architecture(arch)
-        if 4 in _phases_to_run(arch, requested):
+        if 4 in _effective_and_runnable_phases(arch, phases)[1]:
             return True
     return False
 
@@ -1036,8 +1043,7 @@ def verify_models(
         )
 
         adapter_cls = SUPPORTED_ARCHITECTURES.get(arch)
-        eff_phases = phases if phases is not None else _default_phases_for_architecture(arch)
-        phases_to_run = _phases_to_run(arch, eff_phases)
+        eff_phases, phases_to_run = _effective_and_runnable_phases(arch, phases)
         if adapter_cls is not None and not phases_to_run:
             applicable = getattr(adapter_cls, "applicable_phases", list(TEXT_PHASES))
             note = (
@@ -1099,7 +1105,7 @@ def verify_models(
         resolved_profile = str(resolve_profile(model_id, arch, registry_prompt_profile(model_id)))
         if not quiet:
             print(f"  Prompt profile: {resolved_profile}")
-            print(f"  Running phases {phases} in a single benchmark call...")
+            print(f"  Running phases {phases_to_run} in a single benchmark call...")
         try:
             all_results = run_benchmark_suite(
                 model_id,
@@ -1466,8 +1472,7 @@ def _print_dry_run(
         models = by_arch[arch]
         # Same per-architecture default as the real run, so the dry run's
         # memory estimates cover the phases that will actually execute.
-        eff_phases = phases if phases is not None else _default_phases_for_architecture(arch)
-        phases_to_run = _phases_to_run(arch, eff_phases)
+        eff_phases, phases_to_run = _effective_and_runnable_phases(arch, phases)
         print(f"  {arch} ({len(models)} models):")
         for c in models:
             try:

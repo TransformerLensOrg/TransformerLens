@@ -1,8 +1,7 @@
 """Unit tests for VaultGemmaArchitectureAdapter.
 
-VaultGemma is Gemma 2 without the two post-norms, so these tests check the
-parts the subclass changes: the block norm layout, the hook aliases that used
-to point at the post-norms, and compat mode being gated off.
+VaultGemma is Gemma 2 without the two post-norms: these tests check the block norm layout,
+the hook aliases (derived from the post-norms when a block has them), and compat mode gated off.
 """
 
 import pytest
@@ -70,6 +69,6 @@ def test_block_mapping_names_exist_on_hf_decoder_layer(
 
 def test_compat_mode_is_gated_off(adapter: VaultGemmaArchitectureAdapter) -> None:
     assert adapter.supports_compatibility_mode is False
-    assert 3 not in adapter.applicable_phases
+    assert adapter.applicable_phases == [1, 2, 4]
     # Gemma 2 itself still supports it, so this is a deliberate override.
     assert Gemma2ArchitectureAdapter.supports_compatibility_mode is True

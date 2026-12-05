@@ -1,8 +1,7 @@
 """The coverage checks run on the input each kind of model takes, not only on text.
 
-A vision or audio model has no text prompt to check; a vision-language model checked on
-text alone never runs its tower. Fixtures are seeded tiny models built from local HF
-configs, so no Hub access is needed.
+A vision or audio model has no text prompt, and a vision-language model checked on text
+alone never runs its tower. Fixtures are seeded tiny models from local HF configs.
 """
 
 import copy

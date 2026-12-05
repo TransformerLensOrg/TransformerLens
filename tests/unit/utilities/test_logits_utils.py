@@ -178,7 +178,7 @@ class TestSampleLogitsTopP:
     @pytest.mark.parametrize("temperature", [1.0, 0.0])
     @pytest.mark.parametrize("top_p", [0.0, -0.5, 1.5])
     def test_top_p_rejects_out_of_range(self, temperature, top_p):
-        # Same gap as top_k: a greedy call used to accept any top_p without complaint.
+        # Same as top_k: a greedy call must not accept an arbitrary top_p.
         with pytest.raises(AssertionError, match=r"top_p has to be in \(0, 1\]"):
             sample_logits(torch.randn(1, 4), top_p=top_p, temperature=temperature)
 

@@ -1,9 +1,8 @@
 """GraniteMoe router hooks land on the right tuple elements on every transformers.
 
-transformers 5.21 changed the GraniteMoe-family router return from
-``(top_k_index, top_k_weights, router_logits)`` to
-``(router_logits, top_k_weights, top_k_index)``. The router bridge must hook the
-logits at ``hook_out`` and the top-k indices at ``hook_expert_indices`` either way.
+The router returns ``(top_k_index, top_k_weights, router_logits)`` before transformers 5.21
+and ``(router_logits, top_k_weights, top_k_index)`` from it; logits go to ``hook_out`` and
+top-k indices to ``hook_expert_indices`` either way.
 """
 
 from __future__ import annotations

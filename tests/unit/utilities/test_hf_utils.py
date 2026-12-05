@@ -234,8 +234,7 @@ class TestDownloadFileFromHf:
     ) -> None:
         """The json file handle must be closed, not left for the garbage collector.
 
-        The test keeps its own reference to every file object opened for the
-        downloaded path, so a handle that was never closed stays observably open.
+        The test keeps every file object opened for the path, so an unclosed handle stays visible.
         """
         import builtins
 
@@ -252,10 +251,9 @@ class TestDownloadFileFromHf:
                 opened.append(handle)
             return handle
 
-        monkeypatch.setattr(builtins, "open", tracking_open)
-
-        result = hf_utils.download_file_from_hf("any/repo", "data.json")
-        monkeypatch.undo()
+        with monkeypatch.context() as patch:
+            patch.setattr(builtins, "open", tracking_open)
+            result = hf_utils.download_file_from_hf("any/repo", "data.json")
 
         assert result == {"ok": True}
         assert len(opened) == 1

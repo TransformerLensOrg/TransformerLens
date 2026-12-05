@@ -29,6 +29,9 @@ class ALiBiJointQKVAttentionBridge(JointQKVAttentionBridge):
     hook_pattern). ALiBi bias is added to raw attention scores before scaling.
     """
 
+    # forward fires hook_out on the projected output directly.
+    fires_hidden_states_hook: bool = False
+
     def __init__(
         self,
         name: str,

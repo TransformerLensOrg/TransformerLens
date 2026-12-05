@@ -26,6 +26,7 @@ class MambaArchitectureAdapter(ArchitectureAdapter):
     # White-box forward: P1 is exact vs raw HF (mixer delegates to HF); P2/P3 run
     # hook/cache self-checks and HF equivalence; P4 is generation.
     applicable_phases: list[int] = [1, 2, 3, 4]
+    fold_ln_unfolded_norms = {"norm": "fold_ln has no path into the SSM mixer's in_proj"}
 
     # HF's prepare_inputs_for_generation drops it after the prompt.
     stateful_decode_takes_attention_mask: bool = False

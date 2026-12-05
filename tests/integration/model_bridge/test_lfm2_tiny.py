@@ -87,7 +87,7 @@ class TestLfm2TinyStructure:
     def test_d_mlp_matches_hf_mlp_width(self, bridge):
         # HF auto-adjusts intermediate_size=128 to 256 (block_auto_adjust_ff_dim).
         hf_width = bridge.original_model.model.layers[0].feed_forward.w2.in_features
-        assert hf_width != 128
+        assert hf_width != bridge.original_model.config.intermediate_size
         assert bridge.cfg.d_mlp == hf_width
 
 

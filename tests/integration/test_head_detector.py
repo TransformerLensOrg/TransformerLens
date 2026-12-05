@@ -3,6 +3,7 @@ import math
 import pytest
 import torch
 
+import transformer_lens.head_detector as head_detector
 from transformer_lens.head_detector import (
     HEAD_NAMES,
     ErrorMeasure,
@@ -427,6 +428,15 @@ def test_detect_head_with_sequence_much_longer_than_context_window():
         str(e.value)
         == "The sequence must be non-empty and must fit within the model's context window."
     )
+
+
+def test_over_long_sequence_is_rejected_before_the_pattern_is_built(monkeypatch):
+    def fail_if_built(tokens):
+        raise RuntimeError("detection pattern built for an over-long prompt")
+
+    monkeypatch.setattr(head_detector, "get_previous_token_head_detection_pattern", fail_if_built)
+    with pytest.raises(AssertionError, match="context window"):
+        detect_head(model, " a" * model.cfg.n_ctx, "previous_token_head")
 
 
 def test_detect_head_with_sequence_filling_context_window():

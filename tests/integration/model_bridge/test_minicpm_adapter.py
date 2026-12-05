@@ -1,17 +1,9 @@
 """Integration tests for the MiniCPM architecture adapter (MiniCPMForCausalLM).
 
-Model: openbmb/MiniCPM4-0.5B
-  - Remote code (auto_map -> modeling_minicpm), no tiny random checkpoint; the
-    real 0.43B weights are ~0.8GB to download and ~2GB in fp32. Gated out of CI;
-    run locally with:
-        uv run pytest tests/integration/model_bridge/test_minicpm_adapter.py -v -m slow
-  - CI coverage of the same code paths lives in test_minicpm_tiny.py.
-
-Only one copy of the model is resident at a time: the HF reference outputs are
-captured and the reference freed before the bridge loads. The reference is an
-independent load patched by the adapter's own prepare_loading/prepare_model
-(never ``bridge.original_model``, whose modules are hook-wrapped), loaded with
-eager attention like the bridge's reconstructed attention.
+Uses openbmb/MiniCPM4-0.5B (remote code, ~0.8GB download), so it is gated out of CI; run with
+``uv run pytest tests/integration/model_bridge/test_minicpm_adapter.py -v -m slow``.
+CI covers the same code paths in test_minicpm_tiny.py. Only one model copy is resident at a time:
+the reference is an eager-attention load patched by the adapter, never ``bridge.original_model``.
 """
 
 import gc

@@ -232,8 +232,8 @@ class _ParameterlessRMSNorm(nn.Module):
 
 
 def test_parameterless_rmsnorm_survives_a_backward_hook():
-    # A backward hook moves the norm onto the from-scratch path, which multiplied by
-    # a weight the wrapped norm does not have and raised AttributeError.
+    # A backward hook moves the norm onto the from-scratch path, which must not read a
+    # weight the wrapped norm lacks (AttributeError).
     layer = _ParameterlessRMSNorm()
     bridge = _make_bridge(layer, _Cfg(uses_rms_norm=True, eps=1e-6), uses_rms_norm=True)
     grads = []

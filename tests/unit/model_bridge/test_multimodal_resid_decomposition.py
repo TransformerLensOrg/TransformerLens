@@ -1,9 +1,8 @@
 """The residual decomposition adds up when image features replace part of the prompt.
 
 A vision-language model overwrites the embedding at its image placeholder positions, so
-``hook_embed`` there is not what enters the stream. The decomposition carries those
-positions in their own ``image_embed`` row. The fixture is a seeded tiny LLaVA built from
-a local config, so no Hub access is needed.
+the decomposition carries them in an ``image_embed`` row, not in ``embed``. The fixture is a
+seeded tiny LLaVA built from a local config, so no Hub access is needed.
 """
 
 import copy

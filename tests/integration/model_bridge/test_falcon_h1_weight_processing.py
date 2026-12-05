@@ -1,9 +1,7 @@
 """Falcon-H1 weight processing: ln1 has two readers, attention and the Mamba in_proj.
 
-The decoder-only fold expects per-head 3-D Q/K/V, so on Falcon-H1's 2-D grouped
-K/V it raised a shape error at every checkpoint size and compatibility mode
-could not be enabled at all. Folding Q/K/V alone would also be wrong: the Mamba
-branch reads the same norm.
+The fold handles Falcon-H1's 2-D grouped K/V, and must also scale the Mamba branch,
+which reads the same norm.
 """
 
 import pytest

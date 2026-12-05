@@ -1,9 +1,7 @@
 """RecurrentGemma under the verification checks.
 
-Its temporal block (RG-LRU or local attention) takes ``position_ids`` and a mask
-beside the residual, so the generic one-tensor isolation probe raised on all 26
-blocks of recurrentgemma-2b. Its logits are soft-capped, so weight processing
-leaves the unembed uncentered on purpose.
+Its temporal block takes ``position_ids`` and a mask beside the residual, so the
+one-tensor isolation probe does not fit; soft-capped logits leave the unembed uncentered.
 """
 
 import copy

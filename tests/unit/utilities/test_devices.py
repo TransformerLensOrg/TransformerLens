@@ -387,5 +387,5 @@ def test_move_to_and_update_config_dtype_converts_params_without_rebuilding_stat
     assert result is model
     assert model.cfg.dtype == torch.float16
     assert {p.dtype for p in model.parameters()} == {torch.float16}
-    # Previously this rebuilt the full state_dict once per parameter (quadratic cost).
+    # Rebuilding the full state_dict once per parameter would cost quadratic time.
     assert model.state_dict_calls == 0

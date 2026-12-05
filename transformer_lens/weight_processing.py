@@ -1800,6 +1800,17 @@ class ProcessWeights:
                 UserWarning,
             )
             fold_ln = False
+        unfolded_norms = getattr(adapter, "fold_ln_unfolded_norms", None) if adapter else None
+        if fold_ln and unfolded_norms:
+            import warnings
+
+            for name, reason in unfolded_norms.items():
+                warnings.warn(
+                    f"{type(adapter).__name__} does not fold blocks.N.{name}: {reason}. "
+                    f"blocks.N.{name} keeps its gain, so its output is not unit-scale "
+                    "after processing; the other norms are folded.",
+                    UserWarning,
+                )
         if fold_ln and layout is not None:
             state_dict = ProcessWeights.fold_layer_norm_with_layout(
                 state_dict, layout, center_weights=is_layer_norm

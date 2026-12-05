@@ -57,6 +57,7 @@ def test_pos_embed_is_the_offset_sinusoidal_table(pair, cache):
     expected = table[offset : offset + TOKENS.shape[1]].expand(TOKENS.shape[0], -1, -1)
     torch.testing.assert_close(cache["hook_pos_embed"], expected)
     torch.testing.assert_close(bridge.pos_embed.W_pos, table)
+    torch.testing.assert_close(bridge.W_pos, table[offset : offset + bridge.cfg.n_ctx])
 
 
 @pytest.mark.parametrize("layer", [0, 1, 2, 3])

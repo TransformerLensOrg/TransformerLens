@@ -61,6 +61,8 @@ _FALCON = dict(
     new_decoder_architecture=False,
     **_SHARED,
 )
+# Falcon-40B's config: multi_query and num_ln_in_parallel_attn unset, fewer K/V heads than heads.
+_FALCON_40B = dict(_FALCON, new_decoder_architecture=True, num_kv_heads=2)
 
 PARALLEL_CASES = [
     pytest.param("GPTJForCausalLM", GPTJConfig, _GPTJ, id="gptj"),
@@ -77,13 +79,7 @@ PARALLEL_CASES = [
     pytest.param(
         "FalconForCausalLM",
         FalconConfig,
-        dict(
-            _FALCON,
-            new_decoder_architecture=True,
-            num_ln_in_parallel_attn=2,
-            multi_query=False,
-            num_kv_heads=4,
-        ),
+        _FALCON_40B,
         id="falcon-two-norms",
     ),
 ]
@@ -113,13 +109,16 @@ def _run(hf_architecture: str, config_cls: Any, config_kwargs: dict[str, Any]):
     if key not in _CACHE:
         config = config_cls(**config_kwargs)
         config._attn_implementation = "eager"
+        # HF's Falcon layer fills an unset num_ln_in_parallel_attn in place; the bridge reads
+        # the config as loaded.
+        bridge_config = copy.deepcopy(config)
         # Fork the RNG so seeding here stays deterministic on a cache miss
         # without leaking state into later unseeded tests on this worker.
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(42)
             hf = AutoModelForCausalLM.from_config(config).eval()
             bridge = build_bridge_from_module(
-                hf, hf_architecture, hf_config=copy.deepcopy(config), tokenizer=None, device="cpu"
+                hf, hf_architecture, hf_config=bridge_config, tokenizer=None, device="cpu"
             ).eval()
 
             torch.manual_seed(0)
@@ -257,3 +256,12 @@ def test_sequential_variant_decomposition(
             cache[f"blocks.{layer}.hook_resid_mid"] + cache[f"blocks.{layer}.hook_mlp_out"],
             msg=lambda got: f"{hf_architecture} layer {layer} mlp identity broken:\n{got}",
         )
+
+
+def test_falcon_new_architecture_defaults_build_two_norms() -> None:
+    """An unset num_ln_in_parallel_attn means separate attention and MLP norms."""
+    bridge, _ = _run("FalconForCausalLM", FalconConfig, _FALCON_40B)
+
+    for block in bridge.blocks:
+        assert block.ln1.name == "ln_attn"
+        assert block.ln2.name == "ln_mlp"

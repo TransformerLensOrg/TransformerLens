@@ -31,8 +31,8 @@ def lm_cross_entropy_loss(
             shape ``[batch, seq - 1]``. By default, return the mean over valid predictions.
 
     Returns:
-        The per-token losses or their mean. The sum used for the mean is computed in at
-        least float32 to avoid float16 overflow. The result has the same dtype as the per-token losses.
+        The per-token losses or their mean. The mean is computed and returned in at least
+        float32 (float32 for half-precision logits), since a float16 sum can overflow.
     """
     log_probs = F.log_softmax(logits, dim=-1)
     # Use torch.gather to find the log probs of the correct tokens
@@ -57,7 +57,7 @@ def lm_cross_entropy_loss(
     # The sum can overflow in float16 even when the mean fits.
     sum_dtype = torch.promote_types(predicted_log_probs.dtype, torch.float32)
     total = predicted_log_probs.sum(dtype=sum_dtype)
-    return (-total / n_tokens).to(predicted_log_probs.dtype)
+    return -total / n_tokens
 
 
 def lm_accuracy(

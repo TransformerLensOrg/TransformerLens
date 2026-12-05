@@ -178,7 +178,7 @@ A finding is one of two kinds. A **misleading** adapter (wrong hooks or logits) 
 figure.
 
 - `benchmark_residual_floor()` - Every block's change to the residual stream is accounted for by hooked outputs (blocking)
-- `benchmark_hook_consistency()` - Bridge logits match HuggingFace, the residual stream adds up, the final residual gives the logits, and hook edits match edits on the HF module (blocking)
+- `benchmark_hook_consistency()` - Bridge logits match HuggingFace, the residual stream adds up, the final residual gives the logits, hook edits match edits on the HF module, and each MoE router's `hook_out` holds floating-point scores rather than expert indexes (blocking)
 - `benchmark_layer_type_coverage()` - The same holds on layer kinds the config allows but the checkpoint lacks (blocking)
 - `benchmark_scaling_factor_coverage()` - The same holds when a multiplier the checkpoint leaves at 1.0 takes another value (blocking)
 - `benchmark_structural_coverage()` - Which HF parameters are owned by the bridge component their module kind calls for (`MODULE_KIND_OWNERS`); the rest are gaps

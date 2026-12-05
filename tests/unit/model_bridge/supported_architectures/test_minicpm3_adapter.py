@@ -1,10 +1,7 @@
 """Unit tests for MiniCPM3ArchitectureAdapter.
 
-MiniCPM3 is the DeepSeek MLA family with all-dense gated MLPs and MiniCPM's muP
-scalings. These tests pin what the subclass changes: the scaled-residual MLA
-block, the dense MLP, the embedding scale staying inside HF's module, the logit
-scale and the BOS policy. Numerical parity is in
-tests/integration/model_bridge/test_minicpm3_adapter.py.
+Pins what the subclass changes from the DeepSeek MLA family: scaled-residual block, dense MLP,
+embedding scale, logit scale and BOS policy. Parity is in tests/integration/model_bridge/.
 """
 
 import math

@@ -50,6 +50,13 @@ _SELF_ATTENTION_NAMES = {"attn": ("attn", "self_attn")}
 
 def _validate_execution_kwargs(kwargs: Mapping[str, Any], caller: str) -> None:
     """Reject helper-only arguments before they can disappear into a driver's kwargs."""
+    # None is what input_to_embed returns, so the HookedTransformer resume idiom still runs.
+    if kwargs.get("shortformer_pos_embed") is not None:
+        raise ValueError(
+            f"{caller}() does not use shortformer_pos_embed: shortformer blocks re-derive "
+            "their positions from position_ids, so a tensor passed here would be ignored. "
+            "Pass position_ids to change the positions."
+        )
     for name in kwargs:
         if name in ("fwd_hook", "bwd_hook"):
             correct = f"{name}s"
@@ -95,24 +102,30 @@ def build_alias_to_canonical_map(hook_dict: Any, prefix: str = "") -> dict:
 
 
 class _FiredHookTracker:
-    """Which of one run's caller-supplied forward hooks fired.
+    """Which of one run's caller-supplied forward hooks fired, and whether it mattered.
 
     A hook can attach to a hook point the forward never reaches (a switched-on fork the
     attention bridge does not implement, say); the caller then reads or edits nothing
-    and nothing says so. One warning per run names such hooks.
+    and nothing says so. A resumed run (``start_at_layer=k``) is the converse: HF still
+    computes blocks below ``k`` and the embedding stage from a placeholder input, so
+    hooks there fire on activations block ``k`` then throws away. One warning per kind
+    per run names such hooks.
     """
 
     def __init__(self) -> None:
         self.fired: Dict[str, bool] = {}
+        self.discarded: set[str] = set()
         self.layers: Dict[str, List[int]] = {}
         self.embedding_labels: set[str] = set()
         self.other_labels: set[str] = set()
         self.ran_embedding = False
         self.ran_to_the_end = False
         self.furthest_stop = 0
+        self.run_start: Optional[int] = None
+        self.positions_reach_blocks = False
 
     def track(self, label: str, name: str, hook_fn: Callable) -> Callable:
-        """Wrap ``hook_fn`` so its first call marks ``label`` as fired."""
+        """Wrap ``hook_fn`` so its calls mark ``label`` as fired, or as fired on a discarded path."""
         # Library cache callbacks are attached to every hook point, silent ones included.
         if getattr(hook_fn, "_is_caching_hook", False):
             return hook_fn
@@ -120,33 +133,56 @@ class _FiredHookTracker:
         if name.startswith("blocks."):
             index = name.split(".")[1]
             layer = int(index) if index.isdigit() else None
+        embedding = layer is None and BridgeCore._is_embedding_stage_hook(name)
+        positional = embedding and (name == "hook_pos_embed" or name.startswith("pos_embed."))
         self.fired.setdefault(label, False)
         if layer is not None:
             self.layers.setdefault(label, []).append(layer)
-        elif BridgeCore._is_embedding_stage_hook(name):
+        elif embedding:
             self.embedding_labels.add(label)
         else:
             self.other_labels.add(label)
 
+        def discarded() -> bool:
+            if self.run_start is None:
+                return False
+            if layer is not None:
+                return layer < self.run_start
+            # A shortformer feeds its position embedding to every block's attention.
+            return embedding and not (positional and self.positions_reach_blocks)
+
         def tracked(tensor: Any, hook: Any, _fn: Callable = hook_fn, _label: str = label) -> Any:
-            self.fired[_label] = True
+            if discarded():
+                self.discarded.add(_label)
+            else:
+                self.fired[_label] = True
             # By keyword, as HookPoint calls it: a caller's hook may take `hook` keyword-only.
             return _fn(tensor, hook=hook)
 
         return tracked
 
-    def note_run(self, stop_layer: Optional[int], *, skip_embedding: bool = False) -> None:
+    def note_run(
+        self,
+        stop_layer: Optional[int],
+        *,
+        start_layer: Optional[int] = None,
+        skip_embedding: bool = False,
+        positions_reach_blocks: bool = False,
+    ) -> None:
         self.ran_embedding |= not skip_embedding
         if stop_layer is None:
             self.ran_to_the_end = True
         else:
             self.furthest_stop = max(self.furthest_stop, stop_layer)
+        # Firings are judged against the run in progress, which is the last one noted.
+        self.run_start = start_layer
+        self.positions_reach_blocks = positions_reach_blocks
 
     def never_fired(self) -> List[str]:
         """Labels whose hooks were reachable by some run and never called."""
         dead = []
         for label, fired in self.fired.items():
-            if fired:
+            if fired or label in self.discarded:
                 continue
             if (
                 (self.ran_embedding and label in self.embedding_labels)
@@ -159,6 +195,12 @@ class _FiredHookTracker:
                 dead.append(label)
         return dead
 
+    def only_discarded(self) -> List[str]:
+        """Labels whose hooks fired only below a resumed run's start layer."""
+        return [
+            label for label, fired in self.fired.items() if not fired and label in self.discarded
+        ]
+
     def warn(self, api: str, stacklevel: int) -> None:
         dead = self.never_fired()
         if dead:
@@ -166,6 +208,15 @@ class _FiredHookTracker:
                 f"{api}: {len(dead)} forward hook(s) were attached and never fired: {dead}. "
                 "The model's forward pass does not reach those hook points, so the hook "
                 "read and changed nothing.",
+                stacklevel=stacklevel,
+            )
+        discarded = self.only_discarded()
+        if discarded:
+            warnings.warn(
+                f"{api}: {len(discarded)} forward hook(s) ran only below start_at_layer: "
+                f"{discarded}. A resumed run still computes the blocks and embeddings before "
+                "start_at_layer from a placeholder input and discards the result, so the hook "
+                "read placeholder activations and its edits did not reach the output.",
                 stacklevel=stacklevel,
             )
 
@@ -182,7 +233,9 @@ class BridgeCore:
     hook_aliases: Dict[str, Union[str, List[str]]] = {
         # Prefer embed_ln.hook_out for post-LN models (Bloom, BERT)
         "hook_embed": ["embed_ln.hook_out", "embed.hook_out"],
-        "hook_pos_embed": ["pos_embed.hook_out", "rotary_emb.hook_out"],
+        # Rotary models add no positional embedding to the residual stream, so they
+        # have none; their cos/sin tables are rotary_emb.hook_cos / hook_sin.
+        "hook_pos_embed": "pos_embed.hook_out",
         "hook_unembed": "unembed.hook_out",
     }
 
@@ -603,7 +656,7 @@ class BridgeCore:
             return losses
         sum_dtype = torch.promote_types(losses.dtype, torch.float32)
         total = losses.sum(dtype=sum_dtype)
-        return (total / valid_targets.sum()).to(losses.dtype)
+        return total / valid_targets.sum()
 
     def _prepare_loss_attention_mask(
         self, attention_mask: torch.Tensor, tokens: torch.Tensor
@@ -909,10 +962,27 @@ class BridgeCore:
             trackers = self.__dict__["_hook_trackers"] = []
         return trackers
 
-    def _note_run(self, stop_layer: Optional[int], *, skip_embedding: bool = False) -> None:
-        """Record which parts of the model the forward pass can reach."""
+    def _note_run(
+        self,
+        stop_layer: Optional[int],
+        *,
+        start_layer: Optional[int] = None,
+        skip_embedding: bool = False,
+    ) -> None:
+        """Record which parts of the model the forward pass can reach, and where it resumes."""
+        if start_layer is not None and start_layer < 0:
+            n_blocks = self._registered_block_count()
+            if n_blocks is not None:
+                start_layer += n_blocks
+        positional_type = getattr(getattr(self, "cfg", None), "positional_embedding_type", None)
+        positions_reach_blocks = str(positional_type).lower() == "shortformer"
         for tracker in self._open_hook_trackers():
-            tracker.note_run(stop_layer, skip_embedding=skip_embedding)
+            tracker.note_run(
+                stop_layer,
+                start_layer=start_layer,
+                skip_embedding=skip_embedding,
+                positions_reach_blocks=positions_reach_blocks,
+            )
 
     def _warn_gated_skipped(self, api: str, names: List[str], stacklevel: int = 3) -> None:
         """One warning per sweep for filter-matched gated-off names."""
@@ -1087,15 +1157,21 @@ class BridgeCore:
         raise ValueError("names_filter must be None, a string, a list of strings, or a callable")
 
     @staticmethod
-    def _pos_slice_dim(name: str, hook_point: Any = None) -> int:
-        """Position axis of a hook's activation in its batched layout.
+    def _pos_slice_dim(
+        name: str, hook_point: Any = None, ndim: Optional[int] = None
+    ) -> Optional[int]:
+        """Position axis of a hook's activation in its batched layout, or None if it has none.
 
         Position is dim 1 for most bridge activations (resid ``[b, p, d]``, per-head
         ``[b, p, h, d]``, token ids ``[b, p]``) and -2 for attention patterns/scores
         (``[b, h, q_pos, k_pos]``). Hooks fired on another layout, such as a
         post-reshape qk-norm (``[b, h, p, d]``) or a Mamba conv input
         (``[b, channels, p]``), declare their axis via ``HookPoint.pos_dim``.
+        A 2-D activation on a ``HookPoint.tokens_flattened`` hook (MoE routing,
+        ``[batch * pos, n_experts]``) has no separate position axis.
         """
+        if ndim == 2 and getattr(hook_point, "tokens_flattened", False):
+            return None
         pos_dim = getattr(hook_point, "pos_dim", None)
         if pos_dim is not None:
             return pos_dim
@@ -1144,7 +1220,9 @@ class BridgeCore:
             # Slice before dropping the batch dim: _pos_slice_dim indexes the
             # batched layout, so the order must match run_with_cache.
             if pos_slice_obj is not None and stored.dim() >= 2:
-                stored = pos_slice_obj.apply(stored, dim=self._pos_slice_dim(hook.name, hook))
+                pos_dim = self._pos_slice_dim(hook.name, hook, stored.dim())
+                if pos_dim is not None:
+                    stored = pos_slice_obj.apply(stored, dim=pos_dim)
             if remove_batch_dim:
                 stored = drop_batch_dim(stored)
             for key in (hook.name, *alias_names):
@@ -1377,7 +1455,7 @@ class BridgeCore:
                             hook_point, hook_fn, actual_hook_name, direction, hook_name_or_filter
                         )
                     else:
-                        # A filter was not targeting each match; it is dead only if none fired.
+                        # A filter's matches share one label, so it is dead only if none fired.
                         filter_label = f"<name filter #{position}>"
                         seen_hooks = set()
                         gated_skipped: List[str] = []
@@ -1540,7 +1618,7 @@ class BridgeCore:
                         hook_point, hook_fn, actual_hook_name, direction, hook_name_or_filter
                     )
                 else:
-                    # A filter was not targeting each match; it is dead only if none fired.
+                    # A filter's matches share one label, so it is dead only if none fired.
                     filter_label = f"<name filter #{position}>"
                     seen_hooks: set = set()
                     gated_skipped: List[str] = []
@@ -1641,7 +1719,9 @@ class BridgeCore:
         match HookedTransformer. ``pos_slice`` slices each cached activation along
         its position dimension (dim 1 for resid/per-head/token-id activations; the
         query position ``-2`` for attention patterns/scores; ``HookPoint.pos_dim``
-        for hooks fired on another layout). ``incl_bwd`` also caches gradients
+        for hooks fired on another layout). MoE routing and expert activations
+        flattened to ``[batch * pos, ...]`` have no position axis and are cached
+        whole. ``incl_bwd`` also caches gradients
         under ``"<name>_grad"`` by running ``output.backward()``;
         the caller must request a scalar output (``return_type="loss"``) and the
         model must be on the gradients-capable transformers driver.
@@ -1707,7 +1787,9 @@ class BridgeCore:
             if pos_slice_obj is not None and stored.dim() >= 2:
                 # A gradient has its activation's layout, so the axis comes from
                 # the unsuffixed name — see _pos_slice_dim.
-                stored = pos_slice_obj.apply(stored, dim=self._pos_slice_dim(name, hook))
+                pos_dim = self._pos_slice_dim(name, hook, stored.dim())
+                if pos_dim is not None:
+                    stored = pos_slice_obj.apply(stored, dim=pos_dim)
             cache[name + suffix] = stored
 
         def make_cache_hook(name: str):

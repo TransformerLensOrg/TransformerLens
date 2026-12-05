@@ -58,6 +58,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterable,
     Iterator,
     List,
     Mapping,
@@ -509,6 +510,8 @@ def generic_activation_patch(
         index_axis_max_range = index_df.max().to_list()
         flattened_output = True
 
+    _check_attention_hook_patchable(model, activation_name, index_df.iloc[:, 0].unique().tolist())
+
     batch_size = int(corrupted_tokens.shape[0])
     per_example = reduce != "scalar"
     cell_shape = (len(index_df),) if flattened_output else tuple(index_axis_max_range)
@@ -591,6 +594,34 @@ def generic_activation_patch(
         else (baseline_values if has_metric_axis else baseline_values[0]),
         has_metric_axis=has_metric_axis,
     )
+
+
+_POST_HOC_HOOK_NOUNS = {"pattern": "attention pattern", "attn_scores": "attention scores"}
+
+
+def _check_attention_hook_patchable(
+    model: Any, activation_name: str, layers: Iterable[int]
+) -> None:
+    """Refuse patching an attention hook that fires after the attention already used it."""
+    from transformer_lens.model_bridge.generalized_components.attention import (
+        AttentionBridge,
+    )
+
+    noun = _POST_HOC_HOOK_NOUNS.get(activation_name)
+    blocks = getattr(model, "blocks", None)
+    if noun is None or blocks is None:
+        return
+    for layer in layers:
+        attn = getattr(blocks[layer], "attn", None)
+        if isinstance(attn, AttentionBridge) and attn.hook_fires_post_hoc(
+            f"hook_{activation_name}"
+        ):
+            raise ValueError(
+                f"Cannot patch blocks.{layer}.attn.hook_{activation_name}: this "
+                f"architecture's {noun} cannot be patched because its attention is computed "
+                "inside the wrapped Hugging Face module, so the hook fires after the attention "
+                "output was already computed and any patch would leave the metric unchanged."
+            )
 
 
 # %%
@@ -1146,6 +1177,7 @@ def get_act_patch_attn_head_all_pos_every(
     Returns:
         patched_output (torch.Tensor): The tensor of the patching metric for each patch. Has shape [5, n_layers, n_heads]
     """
+    _check_attention_hook_patchable(model, "pattern", range(model.cfg.n_layers))
     results = _run_sweeps(
         (
             get_act_patch_attn_head_out_all_pos,
@@ -1188,6 +1220,7 @@ def get_act_patch_attn_head_by_pos_every(
     Returns:
         patched_output (torch.Tensor): The tensor of the patching metric for each patch. Has shape [5, n_layers, pos, n_heads]
     """
+    _check_attention_hook_patchable(model, "pattern", range(model.cfg.n_layers))
     results = _run_sweeps(
         (
             get_act_patch_attn_head_out_by_pos,
@@ -1267,6 +1300,14 @@ def _check_direct_path_support(model: Any, src_layers: Sequence[int], component:
                 f"blocks.{layer} has no `attn` component (an SSM, mixer, linear-attention or "
                 "AltUp block), and direct path patching needs one in every block from "
                 f"src_layer={src_layer} on."
+            )
+        if layer in src_layers and callable(
+            getattr(model.blocks[layer].attn, "head_results_from_cache", None)
+        ):
+            raise ValueError(
+                f"blocks.{layer}.attn routes each token to its own output projections (a "
+                "mixture of attention heads) and has no static W_O, so a source head's residual "
+                "write is not hook_z @ W_O and direct path patching is unsupported here."
             )
     detail = _attention_write_obstruction(model, set(src_layers))
     if detail is not None:

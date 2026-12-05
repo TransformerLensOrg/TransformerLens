@@ -407,9 +407,8 @@ def test_empty_prompt_attends_one_pad(distilgpt2_bridge, padding_side, expected)
 def test_forward_and_generate_keep_a_literal_pad_prefix_as_context(distilgpt2_bridge, prepend_bos):
     """A leading literal <|endoftext|> is real context to both forward and generate.
 
-    Each batched path is compared with the prompt run alone: a mask rebuilt from the ids
-    would break forward and generate in the same way, so comparing them with each other
-    could not see it.
+    Each path is compared with the prompt run alone: a mask rebuilt from the ids would
+    break forward and generate alike, so comparing them with each other would miss it.
     """
     bridge = distilgpt2_bridge
     prompts = [

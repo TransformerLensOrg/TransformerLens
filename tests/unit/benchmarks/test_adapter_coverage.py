@@ -1,9 +1,7 @@
 """Each adapter coverage check reacts to the fault it exists to catch and passes without it.
 
-A misleading adapter (wrong hooks or logits) must fail; an incomplete one must pass with
-its gaps listed. Fixtures are seeded tiny models built from local HF configs, so no Hub
-access is needed. A fault is applied to the adapter's component mapping before the bridge
-is set up, the way a wrong adapter would have declared it.
+A misleading adapter must fail; an incomplete one passes with its gaps listed. Faults are
+applied to the component mapping of seeded tiny models built from local HF configs (no Hub).
 """
 
 import copy
