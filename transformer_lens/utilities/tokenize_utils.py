@@ -99,6 +99,12 @@ def tokenize_and_concatenate(
         # Adding a pad token here would give it an ID the model may have no embedding for.
         padding_id = tokenizer.eos_token_id
     seq_len = max_length - 1 if add_bos_token else max_length
+    if seq_len < 1:
+        # A row needs room for one text token; the BOS token takes one slot of max_length.
+        raise ValueError(
+            f"max_length must be at least {2 if add_bos_token else 1} "
+            f"(add_bos_token={add_bos_token}), got {max_length}."
+        )
 
     # Long docs legitimately exceed model_max_length; we slice into rows after.
     _deprecation_warnings_saved = None
