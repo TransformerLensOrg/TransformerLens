@@ -52,6 +52,23 @@ def test_sampling_bounds_memory_keeps_real_rows_and_an_exact_mean():
     torch.testing.assert_close(stats.mean, rows.mean(0), rtol=1e-5, atol=1e-6)
 
 
+def test_mean_matches_wide_reduction_across_batch_partitions():
+    rows = torch.tensor([[16777216.0], [1.0], [-16777216.0]], dtype=torch.float32)
+    expected = rows.mean(0, dtype=torch.float64).float()
+    for batch_size in (1, len(rows)):
+        stats = ActivationQuantiles(max_samples=1)
+        for batch in rows.split(batch_size):
+            stats.update(batch)
+        torch.testing.assert_close(stats.mean, expected)
+
+
+def test_mean_stays_finite_when_the_batch_sum_exceeds_float32():
+    stats = ActivationQuantiles(max_samples=1)
+    rows = torch.full((2, 1), 2e38, dtype=torch.float32)
+    stats.update(rows)
+    torch.testing.assert_close(stats.mean, rows[0])
+
+
 def test_sample_is_uniform_over_the_stream():
     # Bottom-k keys over many small batches should not favour early or late rows.
     index = torch.arange(10_000, dtype=torch.float32)[:, None]
