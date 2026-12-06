@@ -42,6 +42,7 @@ ARCHITECTURE_DESCRIPTIONS: dict[str, str] = {
     "Lfm2ForCausalLM": "LiquidAI's LFM2 hybrid convolution/attention dense model",
     "LLaDAModelLM": "GSAI's bidirectional masked-diffusion language model (single-forward support)",
     "Lfm2MoeForCausalLM": "LiquidAI's LFM2 hybrid convolution/attention Mixture of Experts model",
+    "Lfm3ForCausalLM": "LiquidAI's LFM3 hybrid convolution/sliding/full attention model with sandwich norms and gated attention heads",
     "MistralForCausalLM": "Mistral AI's efficient 7B parameter model with sliding window attention",
     "Mistral3ForConditionalGeneration": "Mistral AI's Mistral-Small VLM (Pixtral tower + Mistral decoder)",
     "MixtralForCausalLM": "Mistral AI's Mixture of Experts model",

@@ -128,6 +128,7 @@ from transformer_lens.model_bridge.supported_architectures.lfm2 import Lfm2Archi
 from transformer_lens.model_bridge.supported_architectures.lfm2_moe import (
     Lfm2MoeArchitectureAdapter,
 )
+from transformer_lens.model_bridge.supported_architectures.lfm3 import Lfm3ArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.llada import LLaDAArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.llada2_moe import (
     LLaDA2MoeArchitectureAdapter,
@@ -480,6 +481,7 @@ __all__ = [
     "HrmTextArchitectureAdapter",
     "LLaDAArchitectureAdapter",
     "Lfm2ArchitectureAdapter",
+    "Lfm3ArchitectureAdapter",
     "OuroArchitectureAdapter",
     "RWKV7ArchitectureAdapter",
     "T5Gemma2ArchitectureAdapter",

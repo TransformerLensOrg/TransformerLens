@@ -613,13 +613,22 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
                 q_gate = self.hook_q_gate(q_gate)
             attn_output = attn_output * torch.sigmoid(q_gate)
 
-        # --- Gated attention (HRM-Text: separate gate_proj on hidden_states) ---
+        # --- Gated attention (separate gate projection on hidden_states) ---
+        # HRM-Text gates elementwise ([..., n_heads * d_head]); LFM3 emits one
+        # logit per head ([..., n_heads]) that scales the whole head.
         gate_comp = self._modules.get("gate")
         if gate_comp is not None and gate_comp.original_component is not None and q_gate is None:
             gate_states = gate_comp(hidden_states)
             if hasattr(self, "hook_gate"):
                 gate_states = self.hook_gate(gate_states)
-            attn_output = attn_output * torch.sigmoid(gate_states)
+            if gate_states.shape[-1] == attn_output.shape[-1]:
+                attn_output = attn_output * torch.sigmoid(gate_states)
+            else:
+                n_gate_heads = gate_states.shape[-1]
+                attn_output = (
+                    attn_output.view(*input_shape, n_gate_heads, -1)
+                    * torch.sigmoid(gate_states).unsqueeze(-1)
+                ).reshape(*input_shape, -1)
 
         # Adapter seam: sub-layer transforms between attention output and the
         # o projection (e.g. BitNet's attn_sub_norm).
