@@ -684,3 +684,26 @@ def test_tokenize_and_concatenate_accepts_minimum_max_length(add_bos_token, max_
         else [[t] for t in text_tokens]
     )
     assert rows == expected
+
+
+@pytest.mark.parametrize("max_length, add_bos_token, expected_min", [(1, True, 2), (0, False, 1)])
+def test_tokenize_and_concatenate_streaming_rejects_max_length_at_call(
+    max_length, add_bos_token, expected_min
+):
+    """Streaming map() is lazy, so a check inside the mapped function would only fire on iteration."""
+    from datasets import Dataset, IterableDataset
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained("gpt2")
+    dataset = Dataset.from_dict({"text": ["Hello world"]}).to_iterable_dataset()
+    assert isinstance(dataset, IterableDataset)
+
+    with pytest.raises(ValueError, match=f"max_length must be at least {expected_min}"):
+        utils.tokenize_and_concatenate(
+            dataset,
+            tokenizer,
+            streaming=True,
+            max_length=max_length,
+            add_bos_token=add_bos_token,
+            set_format=False,
+        )
