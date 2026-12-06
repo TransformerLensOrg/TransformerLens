@@ -227,7 +227,7 @@ class PatchingResult:
         corrupted = self._broadcast_baseline()
         baseline = self.baseline
         assert baseline is not None  # _broadcast_baseline raised otherwise
-        clean = torch.as_tensor(clean_baseline, dtype=self.values.dtype, device=self.values.device)
+        clean = torch.as_tensor(clean_baseline, device=self.values.device)
         if clean.shape != baseline.shape:
             raise ValueError(
                 f"clean_baseline must match baseline shape {tuple(baseline.shape)}, "
@@ -440,6 +440,8 @@ def generic_activation_patch(
     averages a ``[batch]`` metric back to today's tensor; a mapping of metrics
     evaluates all of them on each patched forward. ``baseline=True`` adds one
     unpatched corrupted forward so effects and normalized recovery can be reported.
+    Result storage promotes the default floating dtype with the metric outputs,
+    so higher-precision metrics are not narrowed before computing effects.
 
     Args:
         model: The relevant model
@@ -516,8 +518,9 @@ def generic_activation_patch(
     per_example = reduce != "scalar"
     cell_shape = (len(index_df),) if flattened_output else tuple(index_axis_max_range)
     store_shape = (len(metrics),) + cell_shape + ((batch_size,) if per_example else ())
-    # Create an empty tensor to show the patched metric for each patch
-    store = torch.zeros(store_shape, device=model.cfg.device)
+    # Keep the historical default as a floor, including for integer metrics.
+    store_dtype = torch.get_default_dtype()
+    store: Optional[torch.Tensor] = None
 
     def evaluate(logits: torch.Tensor) -> torch.Tensor:
         """Every metric on one set of logits, shaped [metric, batch?] after validation."""
@@ -537,12 +540,13 @@ def generic_activation_patch(
                     "or reduce='none' to keep per-example values"
                 )
             rows.append(out.detach())
-        return torch.stack(rows).to(store.dtype)
+        return torch.stack(rows)
 
     baseline_values: Optional[torch.Tensor] = None
     if baseline:
         # Same entry point as the patched runs, with no hooks attached.
         baseline_values = evaluate(model.run_with_hooks(corrupted_tokens, fwd_hooks=[]))
+        store_dtype = torch.promote_types(store_dtype, baseline_values.dtype)
 
     # A generic patching hook - for each index, it applies the patch_setter appropriately to patch the activation
     def patching_hook(corrupted_activation, hook, index, clean_activation):
@@ -567,11 +571,20 @@ def generic_activation_patch(
             corrupted_tokens, fwd_hooks=[(current_activation_name, current_hook)]
         )
         values = evaluate(patched_logits)
+        store_dtype = torch.promote_types(store_dtype, values.dtype)
+        if store is None:
+            store = torch.zeros(store_shape, device=model.cfg.device, dtype=store_dtype)
+        elif store.dtype != store_dtype:
+            store = store.to(store_dtype)
         if flattened_output:
             store[:, c] = values
         else:
             store[(slice(None), *index)] = values
 
+    if store is None:
+        store = torch.zeros(store_shape, device=model.cfg.device, dtype=store_dtype)
+    if baseline_values is not None:
+        baseline_values = baseline_values.to(device=store.device, dtype=store.dtype)
     if reduce == "mean":
         store = store.mean(dim=-1)
         if baseline_values is not None:
