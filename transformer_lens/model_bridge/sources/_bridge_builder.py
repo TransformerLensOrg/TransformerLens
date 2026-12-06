@@ -102,6 +102,11 @@ _HF_PASSTHROUGH_ATTRS = [
     "block_auto_adjust_ff_dim",
     "block_ffn_dim_multiplier",
     "block_multiple_of",
+    # LFM3 (optional sandwich norms / per-head attention gate)
+    "use_sandwich_norm",
+    "use_attention_gate",
+    # Local-attention window (AGENTS.md "Config-attr propagation")
+    "sliding_window",
     # Hybrid/MoE architectures
     "layer_types",
     "moe_intermediate_size",
