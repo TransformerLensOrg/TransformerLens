@@ -360,7 +360,7 @@ def _granite_eager(bridge):
             bridge.blocks[i].mixer.eager_scan = False
 
 
-def _build_granite_bridge(device="cpu"):
+def _build_granite_bridge(device="cpu", position_embedding_type="rope"):
     """Fresh tiny Granite bridge on the given device (for device-parametrized tests)."""
     cfg = GraniteMoeHybridConfig(
         vocab_size=256,
@@ -381,7 +381,7 @@ def _build_granite_bridge(device="cpu"):
         mamba_d_conv=4,
         mamba_expand=2,
         mamba_chunk_size=16,
-        position_embedding_type="rope",
+        position_embedding_type=position_embedding_type,
         rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
     )
     cfg.architectures = ["GraniteMoeHybridForCausalLM"]
@@ -493,3 +493,12 @@ def test_granite_eager_scan_device_correctness(device):
     assert cache["blocks.0.mixer.hook_ssm_write"].device.type == dev_type
     rel = (eager.cpu() - fused.cpu()).abs().max().item() / max(fused.abs().max().item(), 1e-8)
     assert rel < 1e-4, f"eager vs fused rel diff on {device}: {rel:.2e}"
+
+
+def test_default_position_embedding_type_runs_without_rope():
+    """HF's default position_embedding_type=None builds no rotary_emb, so none is mapped."""
+    bridge = _build_granite_bridge(position_embedding_type=None)
+    tokens = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
+    assert "rotary_emb" not in bridge.adapter.component_mapping
+    with torch.no_grad():
+        assert torch.equal(bridge(tokens), bridge.original_model(tokens).logits)
