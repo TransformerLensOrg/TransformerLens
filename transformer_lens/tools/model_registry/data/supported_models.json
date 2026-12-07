@@ -6,9 +6,9 @@
     "min_downloads": 500,
     "scan_duration_seconds": 0.1
   },
-  "total_architectures": 150,
-  "total_models": 15771,
-  "total_verified": 1236,
+  "total_architectures": 152,
+  "total_models": 15775,
+  "total_verified": 1240,
   "total_provisional": 7,
   "models": [
     {
@@ -222159,6 +222159,66 @@
       "phase7_score": null,
       "phase8_score": null,
       "phase9_score": null
+    },
+    {
+      "architecture_id": "SiglipForImageClassification",
+      "model_id": "prithivMLmods/Gender-Classifier-Mini",
+      "status": 1,
+      "verified_date": "2026-12-07",
+      "metadata": null,
+      "note": "Full verification completed",
+      "phase1_score": 100.0,
+      "phase2_score": null,
+      "phase3_score": null,
+      "phase4_score": null,
+      "phase7_score": null,
+      "phase8_score": null,
+      "phase9_score": 100.0
+    },
+    {
+      "architecture_id": "SiglipForImageClassification",
+      "model_id": "prithivMLmods/Age-Classification-SigLIP2",
+      "status": 1,
+      "verified_date": "2026-12-07",
+      "metadata": null,
+      "note": "Full verification completed",
+      "phase1_score": 100.0,
+      "phase2_score": null,
+      "phase3_score": null,
+      "phase4_score": null,
+      "phase7_score": null,
+      "phase8_score": null,
+      "phase9_score": 100.0
+    },
+    {
+      "architecture_id": "SiglipForImageClassification",
+      "model_id": "prithivMLmods/siglip2-x256-explicit-content",
+      "status": 1,
+      "verified_date": "2026-12-07",
+      "metadata": null,
+      "note": "Full verification completed",
+      "phase1_score": 100.0,
+      "phase2_score": null,
+      "phase3_score": null,
+      "phase4_score": null,
+      "phase7_score": null,
+      "phase8_score": null,
+      "phase9_score": 100.0
+    },
+    {
+      "architecture_id": "SiglipVisionModel",
+      "model_id": "jingyaogong/siglip2-base-p32-256-ve",
+      "status": 1,
+      "verified_date": "2026-12-07",
+      "metadata": null,
+      "note": "Full verification completed",
+      "phase1_score": 100.0,
+      "phase2_score": null,
+      "phase3_score": null,
+      "phase4_score": null,
+      "phase7_score": null,
+      "phase8_score": null,
+      "phase9_score": 100.0
     }
   ]
 }

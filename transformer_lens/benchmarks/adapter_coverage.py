@@ -355,6 +355,9 @@ def _text_input(
 
 def _pixels(config: Any, device: Any, dtype: Any) -> Optional[torch.Tensor]:
     """A seeded image shaped from the config, so no processor is needed."""
+    if getattr(config, "image_size", None) is None:
+        # SigLIP classifiers keep the image geometry in a nested vision config.
+        config = getattr(config, "vision_config", None) or config
     size = getattr(config, "image_size", None)
     height, width = (size, size) if isinstance(size, int) else tuple(size or (0, 0))[:2]
     if not height or not width:

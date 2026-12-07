@@ -16,6 +16,8 @@ from transformers import (
     LlamaConfig,
     LlavaConfig,
     LlavaForConditionalGeneration,
+    SiglipConfig,
+    SiglipForImageClassification,
     ViTConfig,
     ViTForImageClassification,
     WhisperConfig,
@@ -65,6 +67,19 @@ def _vit(fault: Fault = None) -> Any:
         num_labels=5,
     )
     return _build("ViTForImageClassification", ViTForImageClassification, config, fault)
+
+
+def _siglip_classifier() -> Any:
+    vision = dict(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        image_size=28,
+        patch_size=14,
+    )
+    config = SiglipConfig(vision_config=vision, num_labels=5)
+    return _build("SiglipForImageClassification", SiglipForImageClassification, config)
 
 
 def _hubert(fault: Fault = None) -> Any:
@@ -220,6 +235,12 @@ class TestModelsWithoutText:
         assert result.details is not None
         assert result.details["logit_readout"]["status"] == "pass"
         assert result.details["logit_readout"]["read_at"] == "the first position"
+
+    def test_a_classifier_whose_image_size_is_in_its_vision_config_runs_on_pixels(self) -> None:
+        bridge, reference = _siglip_classifier()
+        report = runner.run_coverage_checks(bridge, reference_model=reference)
+        assert report["inputs"] == [{"kind": "image", "shapes": {"input": [1, 3, 28, 28]}}]
+        assert report["passed"] is True, report["blocking_findings"]
 
     def test_an_audio_model_runs_every_check_on_a_waveform(self) -> None:
         bridge, reference = _hubert()
