@@ -138,6 +138,8 @@ ARCHITECTURE_DESCRIPTIONS: dict[str, str] = {
     "DeiTModel": "Data-efficient Image Transformer (bare encoder)",
     "DeiTForImageClassification": "DeiT with a single CLS-token classification head",
     "DeiTForImageClassificationWithTeacher": "Distilled DeiT: CLS-token and distillation-token heads, averaged",
+    "Dinov2Model": "Meta's self-supervised DINOv2 vision Transformer (bare encoder)",
+    "Dinov2WithRegistersModel": "DINOv2 with register tokens (bare encoder)",
     "Wav2Vec2Model": "Facebook's Wav2Vec 2.0 for speech",
     "HubertModel": "Facebook's HuBERT for speech",
     "WhisperForConditionalGeneration": "OpenAI's Whisper speech recognition encoder-decoder (log-mel audio encoder, text decoder)",
