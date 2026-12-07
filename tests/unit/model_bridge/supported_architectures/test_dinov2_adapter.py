@@ -35,44 +35,43 @@ def _names(component: GeneralizedComponent) -> dict[str, str]:
     return {key: sub.name for key, sub in component.submodules.items()}
 
 
-def test_top_level_paths() -> None:
-    mapping = _adapter().component_mapping
-    assert {key: component.name for key, component in mapping.items()} == {
-        "embed": "embeddings",
-        "blocks": "encoder.layer",
-        "ln_final": "layernorm",
-    }
+class TestDinov2ComponentMapping:
+    def test_top_level_paths(self) -> None:
+        mapping = _adapter().component_mapping
+        assert {key: component.name for key, component in mapping.items()} == {
+            "embed": "embeddings",
+            "blocks": "encoder.layer",
+            "ln_final": "layernorm",
+        }
+
+    def test_block_paths_include_both_layer_scales(self) -> None:
+        assert _names(_adapter().component_mapping["blocks"]) == {
+            "ln1": "norm1",
+            "attn": "attention",
+            "ls1": "layer_scale1",
+            "ln2": "norm2",
+            "mlp": "mlp",
+            "ls2": "layer_scale2",
+        }
+
+    def test_attention_paths_span_self_attention_and_output(self) -> None:
+        attn = _adapter().component_mapping["blocks"].submodules["attn"]
+        assert _names(attn) == {
+            "q": "attention.query",
+            "k": "attention.key",
+            "v": "attention.value",
+            "o": "output.dense",
+        }
+
+    def test_mlp_wraps_fc1_and_fc2(self) -> None:
+        mlp = _adapter().component_mapping["blocks"].submodules["mlp"]
+        assert type(mlp) is MLPBridge
+        assert _names(mlp) == {"in": "fc1", "out": "fc2"}
 
 
-def test_block_paths_include_both_layer_scales() -> None:
-    assert _names(_adapter().component_mapping["blocks"]) == {
-        "ln1": "norm1",
-        "attn": "attention",
-        "ls1": "layer_scale1",
-        "ln2": "norm2",
-        "mlp": "mlp",
-        "ls2": "layer_scale2",
-    }
-
-
-def test_attention_paths_span_self_attention_and_output() -> None:
-    attn = _adapter().component_mapping["blocks"].submodules["attn"]
-    assert _names(attn) == {
-        "q": "attention.query",
-        "k": "attention.key",
-        "v": "attention.value",
-        "o": "output.dense",
-    }
-
-
-def test_mlp_wraps_fc1_and_fc2() -> None:
-    mlp = _adapter().component_mapping["blocks"].submodules["mlp"]
-    assert type(mlp) is MLPBridge
-    assert _names(mlp) == {"in": "fc1", "out": "fc2"}
-
-
-def test_swiglu_mlp_splits_fused_weights_in() -> None:
-    mlp = _adapter(use_swiglu_ffn=True).component_mapping["blocks"].submodules["mlp"]
-    assert isinstance(mlp, JointGateUpMLPBridge)
-    assert mlp.fused_attr == "weights_in"
-    assert mlp.submodules["out"].name == "weights_out"
+class TestDinov2SwiGLU:
+    def test_swiglu_mlp_splits_fused_weights_in(self) -> None:
+        mlp = _adapter(use_swiglu_ffn=True).component_mapping["blocks"].submodules["mlp"]
+        assert isinstance(mlp, JointGateUpMLPBridge)
+        assert mlp.fused_attr == "weights_in"
+        assert mlp.submodules["out"].name == "weights_out"

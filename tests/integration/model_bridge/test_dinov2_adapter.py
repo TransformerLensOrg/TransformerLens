@@ -73,33 +73,38 @@ def outputs(request, models):
     return out, cache, reference_out, expected
 
 
-def test_last_hidden_state_matches_hf(outputs):
-    out, _, reference_out, _ = outputs
-    torch.testing.assert_close(out, reference_out.last_hidden_state, rtol=0, atol=ATOL)
+class TestDinov2ForwardEquivalence:
+    def test_last_hidden_state_matches_hf(self, outputs):
+        out, _, reference_out, _ = outputs
+        torch.testing.assert_close(out, reference_out.last_hidden_state, rtol=0, atol=ATOL)
 
-
-def test_pooler_output_is_cls_row_of_ln_final(outputs):
-    _, cache, reference_out, _ = outputs
-    torch.testing.assert_close(
-        cache["ln_final.hook_out"][:, 0], reference_out.pooler_output, rtol=0, atol=ATOL
-    )
-
-
-def test_block_hooks_match_hf_modules(outputs, models):
-    _, cache, _, expected = outputs
-    bridge, _ = models
-    for i in range(bridge.cfg.n_layers):
-        for hook, (sub, side) in BLOCK_HOOKS.items():
-            want = expected[(_path(i, sub), side)]
-            # q/k/v and z are split per head on the bridge side.
-            got = cache[f"blocks.{i}.{hook}"].reshape(want.shape)
-            torch.testing.assert_close(got, want, rtol=0, atol=ATOL, msg=f"blocks.{i}.{hook}")
-
-
-def test_hook_pattern_matches_hf_attentions(outputs, models):
-    _, cache, reference_out, _ = outputs
-    bridge, _ = models
-    for i in range(bridge.cfg.n_layers):
+    def test_pooler_output_is_cls_row_of_ln_final(self, outputs):
+        _, cache, reference_out, _ = outputs
         torch.testing.assert_close(
-            cache[f"blocks.{i}.attn.hook_pattern"], reference_out.attentions[i], rtol=0, atol=ATOL
+            cache["ln_final.hook_out"][:, 0], reference_out.pooler_output, rtol=0, atol=ATOL
         )
+
+
+class TestDinov2HookShapes:
+    def test_block_hooks_match_hf_modules(self, outputs, models):
+        _, cache, _, expected = outputs
+        bridge, _ = models
+        for i in range(bridge.cfg.n_layers):
+            for hook, (sub, side) in BLOCK_HOOKS.items():
+                want = expected[(_path(i, sub), side)]
+                # q/k/v and z are split per head on the bridge side.
+                got = cache[f"blocks.{i}.{hook}"].reshape(want.shape)
+                torch.testing.assert_close(got, want, rtol=0, atol=ATOL, msg=f"blocks.{i}.{hook}")
+
+
+class TestDinov2AttentionPattern:
+    def test_hook_pattern_matches_hf_attentions(self, outputs, models):
+        _, cache, reference_out, _ = outputs
+        bridge, _ = models
+        for i in range(bridge.cfg.n_layers):
+            torch.testing.assert_close(
+                cache[f"blocks.{i}.attn.hook_pattern"],
+                reference_out.attentions[i],
+                rtol=0,
+                atol=ATOL,
+            )
