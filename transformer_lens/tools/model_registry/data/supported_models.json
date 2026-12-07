@@ -6,9 +6,9 @@
     "min_downloads": 500,
     "scan_duration_seconds": 0.1
   },
-  "total_architectures": 150,
-  "total_models": 15771,
-  "total_verified": 1236,
+  "total_architectures": 152,
+  "total_models": 15776,
+  "total_verified": 1241,
   "total_provisional": 7,
   "models": [
     {
@@ -222159,6 +222159,81 @@
       "phase7_score": null,
       "phase8_score": null,
       "phase9_score": null
+    },
+    {
+      "architecture_id": "Dinov2Model",
+      "model_id": "facebook/dinov2-small",
+      "status": 1,
+      "verified_date": "2026-12-07",
+      "metadata": null,
+      "note": "Full verification completed",
+      "phase1_score": 100.0,
+      "phase2_score": null,
+      "phase3_score": null,
+      "phase4_score": null,
+      "phase7_score": null,
+      "phase8_score": null,
+      "phase9_score": 100.0
+    },
+    {
+      "architecture_id": "Dinov2Model",
+      "model_id": "facebook/dinov2-base",
+      "status": 1,
+      "verified_date": "2026-12-07",
+      "metadata": null,
+      "note": "Full verification completed",
+      "phase1_score": 100.0,
+      "phase2_score": null,
+      "phase3_score": null,
+      "phase4_score": null,
+      "phase7_score": null,
+      "phase8_score": null,
+      "phase9_score": 100.0
+    },
+    {
+      "architecture_id": "Dinov2Model",
+      "model_id": "facebook/webssl-dino300m-full2b-224",
+      "status": 1,
+      "verified_date": "2026-12-07",
+      "metadata": null,
+      "note": "Full verification completed",
+      "phase1_score": 100.0,
+      "phase2_score": null,
+      "phase3_score": null,
+      "phase4_score": null,
+      "phase7_score": null,
+      "phase8_score": null,
+      "phase9_score": 100.0
+    },
+    {
+      "architecture_id": "Dinov2WithRegistersModel",
+      "model_id": "facebook/dinov2-with-registers-small",
+      "status": 1,
+      "verified_date": "2026-12-07",
+      "metadata": null,
+      "note": "Full verification completed",
+      "phase1_score": 100.0,
+      "phase2_score": null,
+      "phase3_score": null,
+      "phase4_score": null,
+      "phase7_score": null,
+      "phase8_score": null,
+      "phase9_score": 100.0
+    },
+    {
+      "architecture_id": "Dinov2WithRegistersModel",
+      "model_id": "facebook/dinov2-with-registers-base",
+      "status": 1,
+      "verified_date": "2026-12-07",
+      "metadata": null,
+      "note": "Full verification completed",
+      "phase1_score": 100.0,
+      "phase2_score": null,
+      "phase3_score": null,
+      "phase4_score": null,
+      "phase7_score": null,
+      "phase8_score": null,
+      "phase9_score": 100.0
     }
   ]
 }
