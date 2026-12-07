@@ -992,9 +992,8 @@ class TestRegistrySyncedWithFactory:
     # whose Hub checkpoints report a DIFFERENT arch string, so the scraper finds
     # zero rows for them. DeiTModel / DeiTForImageClassification are the current
     # cases — non-distilled facebook/deit-* configs report ViTForImageClassification,
-    # and distilled ones report DeiTForImageClassificationWithTeacher, which the
-    # ViT adapter refuses (unbridged distillation token). Zero rows is correct;
-    # do not fabricate registry entries to fill the gap.
+    # and distilled ones report DeiTForImageClassificationWithTeacher. Zero rows is
+    # correct; do not fabricate registry entries to fill the gap.
 
     def test_every_factory_arch_is_in_hf_supported(self):
         """Every non-excluded factory key must be present in HF_SUPPORTED_ARCHITECTURES."""
