@@ -40,42 +40,42 @@ def _pixels(size: str) -> tuple[torch.Tensor, dict]:
     return torch.randn(2, 3, height, width, generator=torch.Generator().manual_seed(0)), kwargs
 
 
-@pytest.mark.parametrize("size", SIZES)
-def test_classifier_matches_hf(classifier, size):
-    reference, bridge = classifier
-    pixel_values, kwargs = _pixels(size)
-    with torch.no_grad():
-        logits, cache = bridge.run_with_cache(pixel_values, **kwargs)
-        expected = reference(pixel_values=pixel_values, **kwargs).logits
-    torch.testing.assert_close(logits, expected)
-    torch.testing.assert_close(cache["unembed.hook_in"], cache["ln_final.hook_out"].mean(dim=1))
+class TestSiglipBridgeCreation:
+    def test_tower_routes_from_its_model_type(self, tower):
+        reference, bridge = tower
+        assert reference.config.architectures is None
+        assert bridge.cfg.architecture == "SiglipVisionModel"
+
+    @pytest.mark.parametrize("model", ["classifier", "tower"])
+    def test_config_describes_the_vision_tower(self, model, request):
+        _, bridge = request.getfixturevalue(model)
+        cfg = bridge.cfg
+        assert (cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_mlp, cfg.n_ctx) == (
+            768,
+            12,
+            12,
+            3072,
+            196,
+        )
 
 
-@pytest.mark.parametrize("size", SIZES)
-def test_tower_matches_hf(tower, size):
-    reference, bridge = tower
-    pixel_values, kwargs = _pixels(size)
-    with torch.no_grad():
-        out, cache = bridge.run_with_cache(pixel_values, **kwargs)
-        expected = reference(pixel_values=pixel_values, **kwargs)
-    torch.testing.assert_close(out, expected.last_hidden_state)
-    torch.testing.assert_close(cache["pooler.hook_out"], expected.pooler_output)
+class TestSiglipForwardEquivalence:
+    @pytest.mark.parametrize("size", SIZES)
+    def test_classifier_matches_hf(self, classifier, size):
+        reference, bridge = classifier
+        pixel_values, kwargs = _pixels(size)
+        with torch.no_grad():
+            logits, cache = bridge.run_with_cache(pixel_values, **kwargs)
+            expected = reference(pixel_values=pixel_values, **kwargs).logits
+        torch.testing.assert_close(logits, expected)
+        torch.testing.assert_close(cache["unembed.hook_in"], cache["ln_final.hook_out"].mean(dim=1))
 
-
-def test_tower_routes_from_its_model_type(tower):
-    reference, bridge = tower
-    assert reference.config.architectures is None
-    assert bridge.cfg.architecture == "SiglipVisionModel"
-
-
-@pytest.mark.parametrize("model", ["classifier", "tower"])
-def test_config_describes_the_vision_tower(model, request):
-    _, bridge = request.getfixturevalue(model)
-    cfg = bridge.cfg
-    assert (cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_mlp, cfg.n_ctx) == (
-        768,
-        12,
-        12,
-        3072,
-        196,
-    )
+    @pytest.mark.parametrize("size", SIZES)
+    def test_tower_matches_hf(self, tower, size):
+        reference, bridge = tower
+        pixel_values, kwargs = _pixels(size)
+        with torch.no_grad():
+            out, cache = bridge.run_with_cache(pixel_values, **kwargs)
+            expected = reference(pixel_values=pixel_values, **kwargs)
+        torch.testing.assert_close(out, expected.last_hidden_state)
+        torch.testing.assert_close(cache["pooler.hook_out"], expected.pooler_output)

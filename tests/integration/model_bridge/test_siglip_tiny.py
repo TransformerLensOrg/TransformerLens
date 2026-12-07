@@ -161,37 +161,49 @@ def _hf_tensors(reference: Any, inputs: dict) -> dict[str, torch.Tensor]:
     return expected
 
 
-def test_forward_matches_hf(reference, inputs, run):
-    out, _ = run
-    with torch.no_grad():
-        hf_out = reference(**inputs)
-    expected = hf_out.logits if hasattr(reference, "classifier") else hf_out.last_hidden_state
-    torch.testing.assert_close(out, expected)
-
-
-def test_every_hook_holds_the_tensor_of_the_hf_module_it_names(reference, inputs, run):
-    _, cache = run
-    expected = _hf_tensors(reference, inputs)
-    # AttentionBridge fires hook_attn_scores on HF's post-softmax weights, as for ViT.
-    hooks = {name for name in cache if not name.endswith("hook_attn_scores")}
-    assert hooks == set(expected)
-    for name in sorted(hooks):
-        torch.testing.assert_close(cache[name], expected[name], msg=name)
-
-
 @pytest.fixture(scope="module")
 def classifier():
     return _bridge(_reference("classifier"))
 
 
-def test_classifier_reads_the_mean_of_the_final_residual(classifier):
-    pixel_values = torch.randn(2, 3, 35, 42, generator=torch.Generator().manual_seed(3))
-    with torch.no_grad():
-        _, cache = classifier.run_with_cache(pixel_values, interpolate_pos_encoding=True)
-    torch.testing.assert_close(cache["unembed.hook_in"], cache["ln_final.hook_out"].mean(dim=1))
+class TestSiglipTinyBridgeCreation:
+    def test_classifier_config_describes_the_vision_tower(self, classifier):
+        cfg = classifier.cfg
+        assert (cfg.d_model, cfg.n_heads, cfg.d_head, cfg.n_layers, cfg.d_mlp) == (32, 4, 8, 2, 48)
+        assert (cfg.n_ctx, cfg.d_vocab) == (NUM_PATCHES, -1)
 
 
-def test_classifier_config_describes_the_vision_tower(classifier):
-    cfg = classifier.cfg
-    assert (cfg.d_model, cfg.n_heads, cfg.d_head, cfg.n_layers, cfg.d_mlp) == (32, 4, 8, 2, 48)
-    assert (cfg.n_ctx, cfg.d_vocab) == (NUM_PATCHES, -1)
+class TestSiglipTinyForwardEquivalence:
+    def test_forward_matches_hf(self, reference, inputs, run):
+        out, _ = run
+        with torch.no_grad():
+            hf_out = reference(**inputs)
+        expected = hf_out.logits if hasattr(reference, "classifier") else hf_out.last_hidden_state
+        torch.testing.assert_close(out, expected)
+
+
+class TestSiglipTinyHFDelegation:
+    def test_bridges_are_installed_in_the_hf_modules(self, classifier):
+        tower = classifier.original_model.vision_model
+        assert classifier.embed is tower.embeddings
+        assert classifier.blocks[0].attn.o is tower.encoder.layers[0].self_attn.out_proj
+        assert classifier.ln_final is tower.post_layernorm
+
+
+class TestSiglipTinyHookShapes:
+    def test_every_hook_holds_the_tensor_of_the_hf_module_it_names(self, reference, inputs, run):
+        _, cache = run
+        expected = _hf_tensors(reference, inputs)
+        # AttentionBridge fires hook_attn_scores on HF's post-softmax weights, as for ViT.
+        hooks = {name for name in cache if not name.endswith("hook_attn_scores")}
+        assert hooks == set(expected)
+        for name in sorted(hooks):
+            torch.testing.assert_close(cache[name], expected[name], msg=name)
+
+
+class TestSiglipTinyMeanPooling:
+    def test_classifier_reads_the_mean_of_the_final_residual(self, classifier):
+        pixel_values = torch.randn(2, 3, 35, 42, generator=torch.Generator().manual_seed(3))
+        with torch.no_grad():
+            _, cache = classifier.run_with_cache(pixel_values, interpolate_pos_encoding=True)
+        torch.testing.assert_close(cache["unembed.hook_in"], cache["ln_final.hook_out"].mean(dim=1))
