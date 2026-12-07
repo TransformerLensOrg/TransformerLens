@@ -6,9 +6,9 @@
     "min_downloads": 500,
     "scan_duration_seconds": 0.1
   },
-  "total_architectures": 150,
-  "total_models": 15771,
-  "total_verified": 1236,
+  "total_architectures": 151,
+  "total_models": 15774,
+  "total_verified": 1239,
   "total_provisional": 7,
   "models": [
     {
@@ -220536,6 +220536,51 @@
       "phase4_score": null,
       "phase7_score": null,
       "phase8_score": 100.0
+    },
+    {
+      "architecture_id": "BeitForImageClassification",
+      "model_id": "microsoft/beit-base-patch16-224",
+      "status": 1,
+      "verified_date": "2026-12-07",
+      "metadata": null,
+      "note": "Full verification completed",
+      "phase1_score": 100.0,
+      "phase2_score": null,
+      "phase3_score": null,
+      "phase4_score": null,
+      "phase7_score": null,
+      "phase8_score": null,
+      "phase9_score": 100.0
+    },
+    {
+      "architecture_id": "BeitForImageClassification",
+      "model_id": "microsoft/beit-base-patch16-224-pt22k-ft22k",
+      "status": 1,
+      "verified_date": "2026-12-07",
+      "metadata": null,
+      "note": "Full verification completed",
+      "phase1_score": 100.0,
+      "phase2_score": null,
+      "phase3_score": null,
+      "phase4_score": null,
+      "phase7_score": null,
+      "phase8_score": null,
+      "phase9_score": 100.0
+    },
+    {
+      "architecture_id": "BeitForImageClassification",
+      "model_id": "microsoft/dit-base-finetuned-rvlcdip",
+      "status": 1,
+      "verified_date": "2026-12-07",
+      "metadata": null,
+      "note": "Full verification completed",
+      "phase1_score": 100.0,
+      "phase2_score": null,
+      "phase3_score": null,
+      "phase4_score": null,
+      "phase7_score": null,
+      "phase8_score": null,
+      "phase9_score": 100.0
     },
     {
       "architecture_id": "ViTForImageClassification",

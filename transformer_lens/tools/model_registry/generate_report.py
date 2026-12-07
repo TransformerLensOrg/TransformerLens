@@ -166,6 +166,7 @@ ARCHITECTURE_DESCRIPTIONS: dict[str, str] = {
     "CLIPModel": "OpenAI's CLIP vision-language model",
     "SwinModel": "Microsoft's Swin Transformer for vision",
     "BeitModel": "Microsoft's BERT pre-training for images",
+    "BeitForImageClassification": "Microsoft BEiT and DiT with an image classification head",
     "ConvNextModel": "Facebook's ConvNeXt modernized ConvNet",
     "SegformerModel": "NVIDIA's SegFormer for segmentation",
     "SpeechT5Model": "Microsoft's SpeechT5 for speech tasks",

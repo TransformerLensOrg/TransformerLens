@@ -16,6 +16,7 @@ from transformer_lens.model_bridge.supported_architectures.baichuan import (
 from transformer_lens.model_bridge.supported_architectures.bamba import BambaArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.bart import BartArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.bd3lm import BD3LMArchitectureAdapter
+from transformer_lens.model_bridge.supported_architectures.beit import BeitArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.bert import BertArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.bitnet import BitNetArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.blenderbot import (
@@ -341,6 +342,7 @@ __all__ = [
     "BaichuanArchitectureAdapter",
     "BambaArchitectureAdapter",
     "BartArchitectureAdapter",
+    "BeitArchitectureAdapter",
     "BertArchitectureAdapter",
     "BitNetArchitectureAdapter",
     "BlenderbotArchitectureAdapter",
