@@ -1,0 +1,257 @@
+"""Tiny from_config BEiT tests: CI stand-in for the slow real-weights parity file."""
+
+import copy
+from functools import partial
+from typing import Any
+
+import pytest
+import torch
+from transformers import BeitConfig, BeitForImageClassification
+
+from transformer_lens.model_bridge.sources import build_bridge_from_module
+
+N_LAYERS = 2
+ATOL = 1e-5
+
+VARIANTS = {
+    "relative_bias": dict(use_relative_position_bias=True),
+    "shared_relative_bias": dict(use_shared_relative_position_bias=True),
+    # DiT checkpoints: absolute positions, no relative bias.
+    "absolute_positions": dict(use_absolute_position_embeddings=True),
+    "cls_pooling": dict(use_relative_position_bias=True, use_mean_pooling=False),
+}
+
+
+@pytest.fixture(scope="module", params=list(VARIANTS))
+def reference(request):
+    config = BeitConfig(
+        hidden_size=32,
+        num_hidden_layers=N_LAYERS,
+        num_attention_heads=4,
+        intermediate_size=48,
+        image_size=32,
+        patch_size=8,
+        num_labels=3,
+        layer_scale_init_value=0.1,
+        **VARIANTS[request.param],
+    )
+    torch.manual_seed(0)
+    model = BeitForImageClassification(config).eval()
+    model.config._attn_implementation = "eager"
+    # HF initializes biases and bias tables to zero and each layer scale to a constant,
+    # which would hide a misplaced hook or fold.
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith(("lambda_1", "lambda_2", "bias", "bias_table", "position_embeddings")):
+                param.uniform_(-0.5, 0.5)
+    return model
+
+
+def _bridge(reference):
+    return build_bridge_from_module(
+        copy.deepcopy(reference),
+        "BeitForImageClassification",
+        hf_config=copy.deepcopy(reference.config),
+        tokenizer=None,
+        dtype=torch.float32,
+        device="cpu",
+    )
+
+
+@pytest.fixture(scope="module")
+def bridge(reference):
+    return _bridge(reference)
+
+
+@pytest.fixture(scope="module", params=[(32, 32), (40, 48)], ids=["native", "interpolated"])
+def inputs(request):
+    height, width = request.param
+    pixel_values = torch.randn(2, 3, height, width, generator=torch.Generator().manual_seed(1))
+    return pixel_values, {"interpolate_pos_encoding": request.param != (32, 32)}
+
+
+@pytest.fixture(scope="module")
+def run(bridge, inputs):
+    pixel_values, kwargs = inputs
+    with torch.no_grad():
+        return bridge.run_with_cache(pixel_values, **kwargs)
+
+
+def _record(seen: dict, name: str, _module: Any, args: tuple, kwargs: dict, output: Any) -> None:
+    hook_in = args[0] if args else kwargs.get("hidden_states", kwargs.get("pixel_values"))
+    seen[name] = (hook_in, output)
+
+
+def _hf_tensors(reference: Any, pixel_values: torch.Tensor, kwargs: dict) -> dict:
+    """What each bridge hook should hold, read from forward hooks on the unfolded HF model."""
+    beit = reference.beit
+    mean_pooling = beit.pooler.layernorm is not None
+    modules = {
+        "embed": beit.embeddings,
+        "ln_final": beit.pooler.layernorm if mean_pooling else beit.layernorm,
+        "unembed": reference.classifier,
+    }
+    for i, layer in enumerate(beit.layers):
+        attn, mlp = layer.attention, layer.mlp
+        modules.update(
+            {
+                f"blocks.{i}": layer,
+                f"blocks.{i}.ln1": layer.layernorm_before,
+                f"blocks.{i}.attn": attn,
+                f"blocks.{i}.attn.q": attn.q_proj,
+                f"blocks.{i}.attn.k": attn.k_proj,
+                f"blocks.{i}.attn.v": attn.v_proj,
+                f"blocks.{i}.attn.o": attn.o_proj,
+                f"blocks.{i}.ln2": layer.layernorm_after,
+                f"blocks.{i}.mlp": mlp,
+                f"blocks.{i}.mlp.in": mlp.fc1,
+                f"blocks.{i}.mlp.out": mlp.fc2,
+            }
+        )
+    seen: dict = {}
+    handles = [
+        module.register_forward_hook(partial(_record, seen, name), with_kwargs=True)
+        for name, module in modules.items()
+    ]
+    with torch.no_grad():
+        reference(pixel_values=pixel_values, **kwargs)
+    for handle in handles:
+        handle.remove()
+
+    expected = {}
+    for name, (hook_in, output) in seen.items():
+        expected[f"{name}.hook_in"] = hook_in
+        # BeitAttention returns (output, weights).
+        expected[f"{name}.hook_out"] = output[0] if name.endswith(".attn") else output
+    for name, module in modules.items():
+        if isinstance(module, torch.nn.LayerNorm):
+            x, out = seen[name][0], expected[f"{name}.hook_out"]
+            expected[f"{name}.hook_normalized"] = (out - module.bias) / module.weight
+            var = x.var(-1, unbiased=False, keepdim=True)
+            expected[f"{name}.hook_scale"] = (var + module.eps).sqrt()
+
+    n_heads = reference.config.num_attention_heads
+
+    def heads(t: torch.Tensor) -> torch.Tensor:
+        return t.reshape(*t.shape[:-1], n_heads, -1)
+
+    for i, layer in enumerate(beit.layers):
+        b = f"blocks.{i}"
+        # BeitLayer scales these outputs before adding them to the residual stream.
+        for name in (f"{b}.attn.hook_out", f"{b}.attn.o.hook_out"):
+            expected[name] = layer.lambda_1 * expected[name]
+        for name in (f"{b}.mlp.hook_out", f"{b}.mlp.out.hook_out"):
+            expected[name] = layer.lambda_2 * expected[name]
+        for p in "qkv":
+            expected[f"{b}.attn.{p}.hook_out"] = heads(expected[f"{b}.attn.{p}.hook_out"])
+            expected[f"{b}.attn.hook_{p}"] = expected[f"{b}.attn.{p}.hook_out"]
+        expected[f"{b}.attn.o.hook_in"] = heads(expected[f"{b}.attn.o.hook_in"])
+        expected[f"{b}.attn.hook_z"] = expected[f"{b}.attn.o.hook_in"]
+        expected[f"{b}.attn.hook_pattern"] = seen[f"{b}.attn"][1][1]
+        expected[f"{b}.hook_resid_pre"] = expected[f"{b}.hook_in"]
+        expected[f"{b}.hook_resid_mid"] = expected[f"{b}.ln2.hook_in"]
+        expected[f"{b}.hook_resid_post"] = expected[f"{b}.hook_out"]
+        expected[f"{b}.hook_attn_out"] = expected[f"{b}.attn.hook_out"]
+        expected[f"{b}.hook_mlp_in"] = expected[f"{b}.mlp.hook_in"]
+        expected[f"{b}.hook_mlp_out"] = expected[f"{b}.mlp.hook_out"]
+        expected[f"{b}.mlp.hook_pre"] = expected[f"{b}.mlp.in.hook_out"]
+        expected[f"{b}.mlp.hook_post"] = expected[f"{b}.mlp.out.hook_in"]
+    expected["hook_embed"] = expected["embed.hook_out"]
+    expected["hook_unembed"] = expected["unembed.hook_out"]
+    return expected
+
+
+class TestBeitTinyBridgeCreation:
+    def test_n_ctx_counts_the_cls_token_and_patches(self, reference, bridge):
+        assert bridge.cfg.n_ctx == reference.beit.embeddings.patch_embeddings.num_patches + 1
+
+
+class TestBeitTinyForwardEquivalence:
+    def test_logits_match_hf(self, reference, inputs, run):
+        pixel_values, kwargs = inputs
+        with torch.no_grad():
+            expected = reference(pixel_values=pixel_values, **kwargs).logits
+        torch.testing.assert_close(run[0], expected, rtol=0, atol=ATOL)
+
+    def test_residual_stream_matches_hf_hidden_states(self, reference, inputs, run):
+        pixel_values, kwargs = inputs
+        with torch.no_grad():
+            hidden = reference(pixel_values=pixel_values, output_hidden_states=True, **kwargs)
+        _, cache = run
+        for i in range(N_LAYERS):
+            torch.testing.assert_close(
+                cache[f"blocks.{i}.hook_resid_pre"], hidden.hidden_states[i], rtol=0, atol=ATOL
+            )
+            torch.testing.assert_close(
+                cache[f"blocks.{i}.hook_resid_post"], hidden.hidden_states[i + 1], rtol=0, atol=ATOL
+            )
+
+    def test_fold_ln_keeps_logits(self, reference, inputs):
+        pixel_values, kwargs = inputs
+        bridge = _bridge(reference)
+        # Default processing raises on vision encoders (no embed.weight to center), as on ViT.
+        bridge.process_weights(
+            center_writing_weights=False, fold_value_biases=False, center_unembed=False
+        )
+        with torch.no_grad():
+            expected = reference(pixel_values=pixel_values, **kwargs).logits
+            torch.testing.assert_close(bridge(pixel_values, **kwargs), expected, rtol=0, atol=ATOL)
+
+
+class TestBeitTinyHFDelegation:
+    def test_bridges_are_installed_in_the_hf_modules(self, bridge):
+        beit = bridge.original_model.beit
+        assert bridge.embed is beit.embeddings
+        # prepare_model() folds the layer scale into these two in place.
+        assert bridge.blocks[0].attn.o is beit.layers[0].attention.o_proj
+        assert bridge.blocks[0].mlp.out is beit.layers[0].mlp.fc2
+
+
+class TestBeitTinyHookShapes:
+    def test_every_hook_holds_the_tensor_of_the_hf_module_it_names(self, reference, inputs, run):
+        pixel_values, kwargs = inputs
+        _, cache = run
+        expected = _hf_tensors(reference, pixel_values, kwargs)
+        # AttentionBridge fires hook_attn_scores on HF's post-softmax weights, as for ViT.
+        hooks = {name for name in cache if not name.endswith("hook_attn_scores")}
+        assert hooks == set(expected)
+        for name in sorted(hooks):
+            torch.testing.assert_close(cache[name], expected[name], rtol=0, atol=ATOL, msg=name)
+
+
+class TestBeitTinyLayerScale:
+    def test_residual_stream_is_the_sum_of_hooked_writes(self, run):
+        _, cache = run
+        for i in range(N_LAYERS):
+            resid_mid = cache[f"blocks.{i}.hook_resid_pre"] + cache[f"blocks.{i}.hook_attn_out"]
+            torch.testing.assert_close(cache[f"blocks.{i}.hook_resid_mid"], resid_mid)
+            resid_post = resid_mid + cache[f"blocks.{i}.hook_mlp_out"]
+            torch.testing.assert_close(cache[f"blocks.{i}.hook_resid_post"], resid_post)
+
+
+class TestBeitTinyRelativePositionBias:
+    def test_hook_pattern_includes_relative_position_bias(self, reference, inputs, run):
+        pixel_values, kwargs = inputs
+        with torch.no_grad():
+            attentions = reference(
+                pixel_values=pixel_values, output_attentions=True, **kwargs
+            ).attentions
+        _, cache = run
+        for i in range(N_LAYERS):
+            torch.testing.assert_close(
+                cache[f"blocks.{i}.attn.hook_pattern"], attentions[i], rtol=0, atol=ATOL
+            )
+
+
+class TestBeitTinyMeanPooling:
+    def test_classifier_reads_ln_final(self, run):
+        _, cache = run
+        resid = cache[f"blocks.{N_LAYERS - 1}.hook_resid_post"]
+        normalized = cache["ln_final.hook_out"]
+        if normalized.ndim == 2:
+            # Mean pooling: the final norm reads the mean of the patch tokens.
+            torch.testing.assert_close(cache["ln_final.hook_in"], resid[:, 1:].mean(1))
+        else:
+            torch.testing.assert_close(cache["ln_final.hook_in"], resid)
+            normalized = normalized[:, 0]
+        torch.testing.assert_close(cache["unembed.hook_in"], normalized)
