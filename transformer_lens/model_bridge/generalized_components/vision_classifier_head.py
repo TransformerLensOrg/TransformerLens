@@ -10,8 +10,8 @@ already pool the CLS token before calling self.classifier:
 So this component only ever receives an already-pooled (batch, hidden) tensor.
 No slicing needed here — this is a thin, hook-named pass-through.
 
-Deliberately NOT covering DeiTForImageClassificationWithTeacher (dual
-cls_classifier + distillation_classifier head) — see vit.py's docstring.
+DeiTForImageClassificationWithTeacher pools twice (token 0 into cls_classifier,
+token 1 into distillation_classifier), so it gets one of these per head.
 """
 
 from typing import Any

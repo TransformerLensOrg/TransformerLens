@@ -13,8 +13,9 @@ Tests cover:
 - Anti-drift config flags (is_visual_model, positional_embedding_type,
   normalization_type, supports_fold_ln, supports_generation)
 - prepare_model(): bare model / ViTForImageClassification / DeiTForImageClassification
-  prefix rebinding + classifier injection, and the DeiTForImageClassificationWithTeacher
-  guard rail
+  prefix rebinding + classifier injection, and DeiTForImageClassificationWithTeacher's
+  two heads
+- preprocess_weights(): folds ln_final into the distillation head only when asked
 
 NOTE (transformers ViT/DeiT flattening refactor): current transformers removed
 the separate `ViTEncoder`/`ViTSelfAttention`/`ViTSelfOutput`/`ViTIntermediate`/
@@ -36,6 +37,7 @@ integration test at tests/integration/model_bridge/test_vit_adapter.py instead):
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from transformer_lens.config.transformer_bridge_config import TransformerBridgeConfig
 from transformer_lens.conversion_utils.conversion_steps import RearrangeTensorConversion
@@ -289,7 +291,7 @@ class TestViTPrepareModel:
         return SimpleNamespace(deit=SimpleNamespace(), classifier=SimpleNamespace())
 
     def _deit_with_teacher(self) -> object:
-        """Dual cls_classifier + distillation_classifier — explicitly unsupported."""
+        """Dual cls_classifier + distillation_classifier (DeiTForImageClassificationWithTeacher)."""
         return SimpleNamespace(
             deit=SimpleNamespace(),
             cls_classifier=SimpleNamespace(),
@@ -355,14 +357,63 @@ class TestViTPrepareModel:
         adapter.prepare_model(self._deit_for_classification())
         assert adapter.component_mapping["unembed"].name == "classifier"
 
-    # -- DeiTForImageClassificationWithTeacher guard rail --------------------
+    # -- DeiTForImageClassificationWithTeacher --------------------------------
 
-    def test_deit_with_teacher_raises(self, adapter: ViTArchitectureAdapter) -> None:
-        with pytest.raises(NotImplementedError):
-            adapter.prepare_model(self._deit_with_teacher())
+    def test_deit_with_teacher_adds_deit_prefix(self, adapter: ViTArchitectureAdapter) -> None:
+        adapter.prepare_model(self._deit_with_teacher())
+        assert adapter.component_mapping["embed"].name == "deit.embeddings"
+        assert adapter.component_mapping["blocks"].name == "deit.layers"
+        assert adapter.component_mapping["ln_final"].name == "deit.layernorm"
 
-    def test_deit_with_teacher_message_mentions_reason(
-        self, adapter: ViTArchitectureAdapter
-    ) -> None:
-        with pytest.raises(NotImplementedError, match="distillation_classifier"):
-            adapter.prepare_model(self._deit_with_teacher())
+    def test_deit_with_teacher_maps_both_heads(self, adapter: ViTArchitectureAdapter) -> None:
+        adapter.prepare_model(self._deit_with_teacher())
+        mapping = adapter.component_mapping
+        assert mapping["unembed"].name == "cls_classifier"
+        assert mapping["distillation_unembed"].name == "distillation_classifier"
+        assert "pooler" not in mapping
+
+
+class TestViTPreprocessWeights:
+    """Only the distillation head gets an ln_final fold here; process_weights does the rest."""
+
+    def _state_dict(self, d_model: int = 8, labels: int = 3) -> dict[str, torch.Tensor]:
+        gen = torch.Generator().manual_seed(0)
+        return {
+            "ln_final.weight": torch.rand(d_model, generator=gen) + 0.5,
+            "ln_final.bias": torch.randn(d_model, generator=gen),
+            "unembed.weight": torch.randn(labels, d_model, generator=gen),
+            "unembed.bias": torch.randn(labels, generator=gen),
+            "distillation_unembed.weight": torch.randn(labels, d_model, generator=gen),
+            "distillation_unembed.bias": torch.randn(labels, generator=gen),
+        }
+
+    def test_folds_ln_final_into_distillation_head(self, adapter: ViTArchitectureAdapter) -> None:
+        state_dict = self._state_dict()
+        original = {k: v.clone() for k, v in state_dict.items()}
+        out = adapter.preprocess_weights(state_dict)
+        weight = original["distillation_unembed.weight"]
+        folded = weight * original["ln_final.weight"]
+        torch.testing.assert_close(
+            out["distillation_unembed.weight"], folded - folded.mean(dim=-1, keepdim=True)
+        )
+        torch.testing.assert_close(
+            out["distillation_unembed.bias"],
+            original["distillation_unembed.bias"] + weight @ original["ln_final.bias"],
+        )
+        for key in ("ln_final.weight", "ln_final.bias", "unembed.weight", "unembed.bias"):
+            assert torch.equal(out[key], original[key]), key
+
+    def test_no_fold_when_fold_ln_is_off(self, adapter: ViTArchitectureAdapter) -> None:
+        state_dict = self._state_dict()
+        original = {k: v.clone() for k, v in state_dict.items()}
+        adapter._fold_ln_requested = False
+        out = adapter.preprocess_weights(state_dict)
+        assert all(torch.equal(out[k], original[k]) for k in original)
+
+    def test_single_head_models_are_untouched(self, adapter: ViTArchitectureAdapter) -> None:
+        state_dict = {
+            k: v for k, v in self._state_dict().items() if not k.startswith("distillation")
+        }
+        original = {k: v.clone() for k, v in state_dict.items()}
+        out = adapter.preprocess_weights(state_dict)
+        assert all(torch.equal(out[k], original[k]) for k in original)

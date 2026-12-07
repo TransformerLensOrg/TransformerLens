@@ -10,7 +10,8 @@ wrap-don't-reimplement behavior against real HF checkpoints:
 - DeiT's distillation token is invisible to the adapter (sequence length
   differs from ViT's by one extra token, entirely inside VisionEmbeddingsBridge)
 - Bare ViTModel (no classifier) return-value shape via return_type="logits"
-- DeiTForImageClassificationWithTeacher is rejected, not silently mishandled
+- DeiTForImageClassificationWithTeacher: both heads hooked and matching HF, and
+  fold_ln folding ln_final into both of them
 - prepare_model() doesn't assume a `.encoder` wrapper exists on the HF model
   (transformers now puts blocks directly on `<prefix>.layers`)
 
@@ -20,19 +21,25 @@ previously declared as MODEL_DEIT_CLASSIFIER but never actually used):
 - google/vit-base-patch16-224          (ViTForImageClassification, prefix "vit.")
 - google/vit-base-patch16-224-in21k    (bare ViTModel, no prefix, no classifier)
 - facebook/deit-small-patch16-224      (DeiTForImageClassification, prefix "deit.")
-- facebook/deit-small-distilled-patch16-224 (bare DeiTModel, distillation token)
+- facebook/deit-small-distilled-patch16-224 (bare DeiTModel, distillation token;
+  and as DeiTForImageClassificationWithTeacher, the class its config names)
 
 NOTE ON RUNNING THESE: they download real weights from HuggingFace (a few
 hundred MB total) — same cost class as the existing Mamba/SmolLM3 integration
-tests, no special marker needed, but expect the first run to be slow.
+tests, no special marker needed, but expect the first run to be slow. The
+newer TestDeiTWithTeacherBridge is marked slow, as tests/AGENTS.md asks for
+non-cached checkpoints; TestDeiTWithTeacherTiny covers the same in CI.
 """
 
+import copy
 from types import SimpleNamespace
 
 import pytest
 import torch
 from transformers import (
+    DeiTConfig,
     DeiTForImageClassification,
+    DeiTForImageClassificationWithTeacher,
     DeiTModel,
     ViTForImageClassification,
     ViTModel,
@@ -42,6 +49,7 @@ from transformer_lens.model_bridge.bridge import TransformerBridge
 from transformer_lens.model_bridge.generalized_components.vision_classifier_head import (
     VisionClassifierHeadBridge,
 )
+from transformer_lens.model_bridge.sources import build_bridge_from_module
 
 MODEL_VIT_CLASSIFIER = "google/vit-base-patch16-224"
 MODEL_VIT_BARE = "google/vit-base-patch16-224-in21k"
@@ -271,8 +279,8 @@ MODEL_DEIT_DISTILLED = "facebook/deit-small-distilled-patch16-224"
 
 @pytest.fixture(scope="module")
 def deit_bridge():
-    # 2. Load the bare Hugging Face model manually to bypass the
-    # DeiTForImageClassificationWithTeacher dual-head that your adapter rejects.
+    # 2. Load the bare Hugging Face model manually: the checkpoint's config names
+    # DeiTForImageClassificationWithTeacher, which is tested below.
     hf_model = DeiTModel.from_pretrained(MODEL_DEIT_DISTILLED)
     hf_model.config.architectures = ["DeiTModel"]
 
@@ -322,37 +330,122 @@ class TestDeiTBridge:
 
 
 # ---------------------------------------------------------------------------
-# DeiTForImageClassificationWithTeacher — must raise, not silently mishandle
+# DeiTForImageClassificationWithTeacher — CLS-token and distillation-token heads,
+# averaged by HF's forward
 # ---------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def deit_teacher_bridge():
+    return TransformerBridge.boot_transformers(MODEL_DEIT_DISTILLED, device="cpu")
 
 
-class TestDeiTWithTeacherRejected:
-    def test_loading_raises_not_implemented(self):
-        """No small public DeiTForImageClassificationWithTeacher checkpoint is
-        assumed here — this drives the same code path prepare_model() exercises
-        via a HF class instance check, without a full weights download.
-        """
-        from transformers import DeiTConfig, DeiTForImageClassificationWithTeacher
+@pytest.mark.slow
+class TestDeiTWithTeacherBridge:
+    def test_boot_from_the_checkpoint_name_maps_both_heads(self, deit_teacher_bridge):
+        mapping = deit_teacher_bridge.adapter.component_mapping
+        assert mapping["blocks"].name == "deit.layers"
+        assert mapping["unembed"].name == "cls_classifier"
+        assert mapping["distillation_unembed"].name == "distillation_classifier"
 
-        from transformer_lens.model_bridge.supported_architectures.vit import (
-            ViTArchitectureAdapter,
+    def test_forward_matches_hf(self, deit_teacher_bridge):
+        pixel_values = _pixel_values(batch=2)
+        hf_model = deit_teacher_bridge.original_model
+        with torch.no_grad():
+            bridge_out = deit_teacher_bridge(pixel_values)
+            hf_out = hf_model(pixel_values).logits
+        max_diff = (bridge_out - hf_out).abs().max().item()
+        assert max_diff < 1e-4, f"Bridge vs HF max diff = {max_diff}"
+
+    def test_head_hooks_hold_each_head(self, deit_teacher_bridge):
+        pixel_values = _pixel_values(batch=2)
+        with torch.no_grad():
+            hf_out = deit_teacher_bridge.original_model(pixel_values)
+            _, cache = deit_teacher_bridge.run_with_cache(pixel_values)
+        final = cache["ln_final.hook_out"]
+        torch.testing.assert_close(cache["unembed.hook_in"], final[:, 0])
+        torch.testing.assert_close(cache["distillation_unembed.hook_in"], final[:, 1])
+        torch.testing.assert_close(cache["unembed.hook_out"], hf_out.cls_logits)
+        torch.testing.assert_close(
+            cache["distillation_unembed.hook_out"], hf_out.distillation_logits
         )
 
-        config = DeiTConfig(
-            hidden_size=32,
-            num_hidden_layers=2,
-            num_attention_heads=2,
-            intermediate_size=64,
-            image_size=32,
-            patch_size=16,
-            num_labels=10,
-        )
-        hf_model = DeiTForImageClassificationWithTeacher(config)
 
-        adapter = ViTArchitectureAdapter.__new__(ViTArchitectureAdapter)
-        adapter.cfg = None  # prepare_model() doesn't touch cfg before the raise
-        with pytest.raises(NotImplementedError):
-            ViTArchitectureAdapter.prepare_model(adapter, hf_model)
+def _tiny_deit_with_teacher() -> DeiTForImageClassificationWithTeacher:
+    torch.manual_seed(0)
+    config = DeiTConfig(
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        intermediate_size=48,
+        image_size=32,
+        patch_size=8,
+        num_labels=5,
+    )
+    model = DeiTForImageClassificationWithTeacher(config)
+    model.config._attn_implementation = "eager"
+    # HF initializes norm weights to one and biases to zero, which would hide a missed fold.
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "layernorm" in name and name.endswith("weight"):
+                param.uniform_(0.5, 1.5)
+            elif name.endswith("bias"):
+                param.uniform_(-0.5, 0.5)
+    return model.eval()
+
+
+def _tiny_bridge(model: DeiTForImageClassificationWithTeacher) -> TransformerBridge:
+    return build_bridge_from_module(
+        copy.deepcopy(model),
+        "DeiTForImageClassificationWithTeacher",
+        hf_config=copy.deepcopy(model.config),
+        tokenizer=None,
+        dtype=torch.float32,
+        device="cpu",
+    )
+
+
+class TestDeiTWithTeacherTiny:
+    """Random-weight from_config model: no download, so it runs in CI."""
+
+    @pytest.mark.parametrize(
+        "size,kwargs",
+        [((32, 32), {}), ((40, 48), {"interpolate_pos_encoding": True})],
+        ids=["native", "interpolated"],
+    )
+    def test_logits_and_heads_match_hf(self, size, kwargs):
+        model = _tiny_deit_with_teacher()
+        pixel_values = torch.randn(2, 3, *size, generator=torch.Generator().manual_seed(1))
+        with torch.no_grad():
+            hf_out = model(pixel_values, **kwargs)
+            logits, cache = _tiny_bridge(model).run_with_cache(pixel_values, **kwargs)
+        torch.testing.assert_close(logits, hf_out.logits)
+        torch.testing.assert_close(cache["unembed.hook_out"], hf_out.cls_logits)
+        torch.testing.assert_close(
+            cache["distillation_unembed.hook_out"], hf_out.distillation_logits
+        )
+        torch.testing.assert_close(cache["unembed.hook_in"], cache["ln_final.hook_out"][:, 0])
+        torch.testing.assert_close(
+            cache["distillation_unembed.hook_in"], cache["ln_final.hook_out"][:, 1]
+        )
+
+    def test_fold_ln_reaches_both_heads(self):
+        """center_writing_weights stays off: vision embeddings have no embed.weight (#2122)."""
+        model = _tiny_deit_with_teacher()
+        bridge = _tiny_bridge(model)
+        bridge.process_weights(center_writing_weights=False)
+        pixel_values = torch.randn(2, 3, 32, 32, generator=torch.Generator().manual_seed(1))
+        with torch.no_grad():
+            hf_out = model(pixel_values)
+            logits, cache = bridge.run_with_cache(pixel_values)
+
+        def centered(t: torch.Tensor) -> torch.Tensor:
+            return t - t.mean(dim=-1, keepdim=True)
+
+        # center_unembed shifts the CLS head, and so the averaged logits, by a per-row constant.
+        torch.testing.assert_close(centered(logits), centered(hf_out.logits))
+        torch.testing.assert_close(centered(cache["unembed.hook_out"]), centered(hf_out.cls_logits))
+        torch.testing.assert_close(
+            cache["distillation_unembed.hook_out"], hf_out.distillation_logits
+        )
 
 
 # ---------------------------------------------------------------------------
