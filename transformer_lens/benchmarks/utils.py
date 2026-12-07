@@ -164,6 +164,9 @@ def build_modality_input(
         return int(value) if isinstance(value, int) else default
 
     if getattr(cfg, "is_visual_model", False):
+        if getattr(hf_config, "image_size", None) is None:
+            # SigLIP classifiers keep the image geometry in a nested vision config.
+            hf_config = getattr(hf_config, "vision_config", None) or hf_config
         image_size = _from_config("image_size", 224)
         num_channels = _from_config("num_channels", 3)
         return torch.randn(
