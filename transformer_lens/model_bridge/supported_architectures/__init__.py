@@ -36,6 +36,9 @@ from transformer_lens.model_bridge.supported_architectures.deepseek_v3 import (
 from transformer_lens.model_bridge.supported_architectures.deepseek_v4 import (
     DeepSeekV4ArchitectureAdapter,
 )
+from transformer_lens.model_bridge.supported_architectures.dinov2 import (
+    Dinov2ArchitectureAdapter,
+)
 from transformer_lens.model_bridge.supported_architectures.dream import DreamArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.emu3 import Emu3ArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.ernie4_5 import (
@@ -351,6 +354,7 @@ __all__ = [
     "DeepSeekV2ArchitectureAdapter",
     "DeepSeekV3ArchitectureAdapter",
     "DeepSeekV4ArchitectureAdapter",
+    "Dinov2ArchitectureAdapter",
     "DreamArchitectureAdapter",
     "Emu3ArchitectureAdapter",
     "Ernie4_5ArchitectureAdapter",
