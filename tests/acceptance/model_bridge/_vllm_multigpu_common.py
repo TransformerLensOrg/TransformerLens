@@ -7,14 +7,32 @@ lives here so the tolerance band and boot profile can't drift between them.
 """
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import tempfile
+
 import pytest
 import torch
+
+
+def _on_vllm_cpu_build() -> bool:
+    try:
+        from vllm.platforms import current_platform
+    except ImportError:  # no vllm: --doctest-modules still imports this module
+        return False
+    return current_platform.is_cpu()
+
+
+# Without CUDA, vLLM's CPU build still runs every rank as its own worker process,
+# so the TP/PP layout is exercised (CI: .github/workflows/vllm-cpu.yml).
+ON_VLLM_CPU = not torch.cuda.is_available() and _on_vllm_cpu_build()
 
 MULTIGPU_MARKS = [
     pytest.mark.multigpu,
     pytest.mark.skipif(
-        not torch.cuda.is_available() or torch.cuda.device_count() < 2,
-        reason="needs >= 2 CUDA devices",
+        not ON_VLLM_CPU and (not torch.cuda.is_available() or torch.cuda.device_count() < 2),
+        reason="needs >= 2 CUDA devices or vLLM's CPU build",
     ),
 ]
 
@@ -39,17 +57,82 @@ def close(t1: torch.Tensor, t2: torch.Tensor) -> bool:
     return torch.allclose(t1, t2, atol=atol_eff, rtol=RTOL)
 
 
+def _cpu_boot_kwargs(parallel_kwargs: dict) -> dict:
+    """Explicit KV budget and per-rank core split for vLLM's CPU build."""
+    ranks = parallel_kwargs.get("tensor_parallel_size", 1) * parallel_kwargs.get(
+        "pipeline_parallel_size", 1
+    )
+    # vLLM's automatic binding wants one NUMA node per rank; split this host's cores instead.
+    cpus = sorted(os.sched_getaffinity(0))
+    share = len(cpus) // ranks
+    os.environ["VLLM_CPU_OMP_THREADS_BIND"] = "|".join(
+        ",".join(map(str, cpus[r * share : (r + 1) * share])) for r in range(ranks)
+    )
+    # 256 MiB holds 5x a 2048-token sequence of MODEL in fp32; 256 batched tokens
+    # cover the 5-token prompts (at 2048 the per-position buffers exhaust a 16 GB host).
+    return {"kv_cache_memory_bytes": 1 << 28, "max_num_batched_tokens": 256}
+
+
 def boot_multigpu(**parallel_kwargs):
     """Boot MODEL with the suites' shared fp32 profile; parallel sizes per test."""
     from transformer_lens.model_bridge.sources.vllm.source import boot_vllm
 
+    cpu_kwargs = _cpu_boot_kwargs(parallel_kwargs) if ON_VLLM_CPU else {}
     return boot_vllm(
         MODEL,
         dtype=torch.float32,
         max_model_len=2048,
         gpu_memory_utilization=0.35,
         **parallel_kwargs,
+        **cpu_kwargs,
     )
+
+
+# Hooks the pair suites suppress on the single-rank reference.
+REFERENCE_SUPPRESS_HOOKS = ("blocks.0.mlp.hook_out", f"blocks.{N_LAYERS - 1}.mlp.hook_out")
+
+
+class _RecordedReference:
+    """Single-rank results recorded in a child process (two resident engines exceed 16 GB)."""
+
+    def __init__(self, record: dict):
+        self._record = record
+
+    def run_with_cache(self, toks):
+        assert toks.tolist() == [PROMPT_IDS], "not recorded: extend _record_reference"
+        return self._record["cache_logits"], self._record["cache"]
+
+    def forward(self, toks, return_type="logits", intervene=None):
+        assert toks.tolist() == [PROMPT_IDS] and return_type == "logits", "not recorded"
+        if intervene is None:
+            return self._record["logits"]
+        ((hook, spec),) = intervene.items()
+        assert spec == {"op": "suppress"}, "not recorded: extend _record_reference"
+        return self._record["suppressed"][hook]
+
+
+def _record_reference(path: str) -> None:
+    bridge = boot_multigpu()
+    toks = torch.tensor([PROMPT_IDS])
+    cache_logits, cache = bridge.run_with_cache(toks)
+    record = {
+        "cache_logits": cache_logits,
+        "cache": dict(cache.items()),
+        "logits": bridge.forward(toks, return_type="logits"),
+        "suppressed": {
+            hook: bridge.forward(toks, return_type="logits", intervene={hook: {"op": "suppress"}})
+            for hook in REFERENCE_SUPPRESS_HOOKS
+        },
+    }
+    torch.save(record, path)
+    bridge.close()
+
+
+def _recorded_reference() -> _RecordedReference:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "reference.pt")
+        subprocess.run([sys.executable, __file__, path], check=True, timeout=1800)
+        return _RecordedReference(torch.load(path))
 
 
 def bridge_pair_fixture(**test_boot_kwargs):
@@ -58,6 +141,12 @@ def bridge_pair_fixture(**test_boot_kwargs):
 
     @pytest.fixture(scope="module")
     def bridges():
+        if ON_VLLM_CPU:
+            ref = _recorded_reference()
+            b2 = boot_multigpu(**test_boot_kwargs)
+            yield ref, b2
+            b2.close()
+            return
         b1 = boot_multigpu()
         b2 = boot_multigpu(**test_boot_kwargs)
         yield b1, b2
@@ -78,3 +167,7 @@ def assert_caches_match(cache1, cache2) -> None:
             f"{name}: max abs diff {(t1 - t2).abs().max().item():.3e} "
             f"(scale {t2.abs().max().item():.1f})"
         )
+
+
+if __name__ == "__main__":
+    _record_reference(sys.argv[1])
