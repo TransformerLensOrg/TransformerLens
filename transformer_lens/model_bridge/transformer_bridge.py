@@ -2526,6 +2526,23 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 ):
                     input_ids = input_ids.unsqueeze(0)
 
+            # Token ids and the attention mask go to the device the model takes its input on,
+            # as HookedTransformer.input_to_embed did, so callers needn't .to(device) them.
+            # Float tensors (inputs_embeds, start_at_layer residuals, audio, pixels) stay put.
+            input_device = self._input_device()
+            if input_device is not None:
+                if (
+                    isinstance(input_ids, torch.Tensor)
+                    and not input_ids.is_floating_point()
+                    and input_ids.device != input_device
+                ):
+                    input_ids = input_ids.to(input_device)
+                if (
+                    isinstance(attention_mask, torch.Tensor)
+                    and attention_mask.device != input_device
+                ):
+                    attention_mask = attention_mask.to(input_device)
+
             # Detect inputs_embeds: if the tensor is floating point, it's pre-computed
             # embeddings (e.g., from multimodal models) rather than token IDs.
             _is_inputs_embeds = (
