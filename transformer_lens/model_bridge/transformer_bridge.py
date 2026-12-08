@@ -882,6 +882,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 self.cfg.output_logits_soft_cap,
             )
             center_unembed = False
+        # A bare encoder (ViTModel, DeiTModel) has no unembedding to center.
+        if "unembed" not in (self.adapter.component_mapping or {}):
+            center_unembed = False
 
         if verbose:
             print("  Extracting state dict from existing model...")

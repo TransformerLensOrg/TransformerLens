@@ -188,6 +188,8 @@ def postprocess_weights(self, bridge: Any) -> None:
 
 It is exact only when every read of a residual stream goes through a LayerNorm, so post-LN members (BART, Marian) must not declare one. [`whisper.py`](whisper.py) is the reference implementation; pin it with a tiny `from_config` test asserting logits match HF up to a per-position constant after `enable_compatibility_mode()`.
 
+Vision encoders declare one too ([`vit.py`](vit.py)): the walk centers a token table (`embed.weight`) and folds `ln_final` into `unembed`, but a patch embedding has no table and a bare encoder no unembedding.
+
 ---
 
 ## Tokenizer policy
