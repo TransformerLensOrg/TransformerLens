@@ -147,12 +147,13 @@ def sample_logits(
             final_logits = final_logits.masked_fill(indices_to_remove, -float("inf"))
         # top_p after top_k, as HuggingFace applies them; generate's HF paths do the same.
         if top_p is not None:
-            sorted_logits, sorted_indices = torch.sort(final_logits, descending=True)
+            # Same cutoff as HuggingFace's TopPLogitsWarper: sort ascending and drop the
+            # tokens whose cumulative mass is at most 1 - top_p, so a token that brings
+            # the kept mass exactly to top_p ends the set. Always keep the top token.
+            sorted_logits, sorted_indices = torch.sort(final_logits, descending=False)
             cumulative_probs = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
-            # We round up - we want prob >= top_p not <top_p
-            sorted_indices_to_remove = cumulative_probs > top_p
-            sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
-            sorted_indices_to_remove[..., 0] = 0
+            sorted_indices_to_remove = cumulative_probs <= (1 - top_p)
+            sorted_indices_to_remove[..., -1] = False
             indices_to_remove = sorted_indices_to_remove.scatter(
                 -1, sorted_indices, sorted_indices_to_remove
             )

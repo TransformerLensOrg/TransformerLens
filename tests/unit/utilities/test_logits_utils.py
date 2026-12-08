@@ -261,3 +261,37 @@ class TestTopKAndTopPTogether:
     def test_top_k_still_binds_when_top_p_keeps_more(self, monkeypatch):
         logits = torch.tensor([[4.0, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0]])
         assert self._kept_tokens(monkeypatch, logits, top_k=2, top_p=0.99) == {0, 1}
+
+    @pytest.mark.parametrize(
+        "logits, kwargs",
+        [
+            # Reviewer's case: top_k keeps the two tied tokens, whose mass is exactly
+            # top_p each, so HF keeps one of them.
+            ([[0.0, 0.0, -10.0]], {"top_k": 2, "top_p": 0.5}),
+            # The same exact cutoff with top_p alone.
+            ([[1.0, 1.0]], {"top_p": 0.5}),
+            ([[0.0, 0.0, 0.0, 0.0]], {"top_p": 0.5}),
+        ],
+    )
+    def test_exact_top_p_cutoff_keeps_as_many_tokens_as_hf(self, monkeypatch, logits, kwargs):
+        from transformers.generation.logits_process import (
+            TopKLogitsWarper,
+            TopPLogitsWarper,
+        )
+
+        logits = torch.tensor(logits)
+        hf = logits.clone()
+        if "top_k" in kwargs:
+            hf = TopKLogitsWarper(top_k=kwargs["top_k"])(None, hf)
+        hf = TopPLogitsWarper(top_p=kwargs["top_p"])(None, hf)
+
+        kept = self._kept_tokens(monkeypatch, logits, **kwargs)
+
+        # Count, not identity: which of the tied tokens survives depends on sort order.
+        assert len(kept) == int(torch.isfinite(hf[0]).sum())
+
+    def test_tiny_top_p_still_keeps_the_top_token(self, monkeypatch):
+        # 1 - 1e-8 rounds to 1.0 against float32 probabilities, so every cumulative
+        # mass is "at most 1 - top_p"; the most likely token must survive anyway.
+        logits = torch.tensor([[2.0, 1.0, 0.0]])
+        assert self._kept_tokens(monkeypatch, logits, top_p=1e-8) == {0}
