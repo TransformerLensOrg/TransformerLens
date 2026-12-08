@@ -1,0 +1,94 @@
+# Real-engine tier for the vLLM backend on vLLM's CPU build. Every other vLLM test
+# in CI mocks the engine; this job boots it: the parity report (boot_vllm vs
+# boot_transformers, fp32) and the TP=2 / PP=2 acceptance suites on CPU ranks.
+# It covers capture, interventions, the rank layout and logit reconstruction on
+# small ungated models; CUDA graphs, GPU kernels' numerics and gated models still
+# need a GPU run (tests/QUARANTINES.md).
+name: vLLM CPU
+
+on:
+  pull_request:
+    branches:
+      - main
+      - dev*
+    paths:
+      - "transformer_lens/model_bridge/sources/vllm/**"
+      - "transformer_lens/model_bridge/remote_bridge.py"
+      - "tests/acceptance/model_bridge/*vllm*"
+      - "tests/unit/model_bridge/test_vllm_driver.py"
+      - "scripts/vllm_parity_report.py"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/vllm-cpu.yml"
+  schedule:
+    - cron: "0 6 * * *" # nightly; inert until this file reaches main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # As in checks.yml: retry HF 429s outside pytest (the parity report downloads models), and
+  # hard-exit with the real status when lingering native threads would hang shutdown.
+  TRANSFORMERLENS_HF_RETRY: "1"
+  TL_FORCE_EXIT_AFTER_TESTS: "1"
+
+jobs:
+  vllm-cpu:
+    name: vLLM CPU (parity + TP/PP)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+          activate-environment: true
+          enable-cache: true
+      - name: Re-use HuggingFace models cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/huggingface/hub/models--HuggingFaceTB--SmolLM2-135M
+            ~/.cache/huggingface/hub/models--Qwen--Qwen2.5-0.5B
+          key: ${{ runner.os }}-huggingface-models-vllm-cpu-v1
+      - name: Install dependencies
+        run: |
+          uv lock --check
+          uv sync --no-default-groups --group dev
+          # The [vllm] extra locks vLLM's CUDA build. Its x86 CPU wheel of the same version is a
+          # GitHub release asset (not on PyPI) and pins torch==2.11.0+cpu from PyTorch's index.
+          uv pip install \
+            "vllm @ https://github.com/vllm-project/vllm/releases/download/v0.20.2/vllm-0.20.2+cpu-cp38-abi3-manylinux_2_35_x86_64.whl" \
+            --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
+      - name: Check the vLLM CPU build loads
+        # Fails here, not as silent skips later; prints which kernel library this CPU got.
+        run: |
+          uv run --no-sync python -c "
+          import torch, vllm
+          from vllm.platforms import current_platform
+          assert current_platform.is_cpu() and vllm.__version__ == '0.20.2', vllm.__version__
+          current_platform.import_kernels()
+          libs = {l.split('/')[-1].strip() for l in open('/proc/self/maps') if '/vllm/_C' in l}
+          print(torch.__version__, torch.backends.cpu.get_cpu_capability(), vllm.__version__, sorted(libs))
+          assert libs, 'no vllm kernel library loaded'
+          "
+      - name: vLLM driver unit tests (real vllm import)
+        run: uv run --no-sync pytest tests/unit/model_bridge/test_vllm_driver.py -v -rs
+      - name: vLLM parity report
+        run: uv run --no-sync python scripts/vllm_parity_report.py
+        env:
+          TL_PARITY_MODELS: HuggingFaceTB/SmolLM2-135M,Qwen/Qwen2.5-0.5B
+          TL_PARITY_ALL_LAYERS: "1"
+          TL_PARITY_STRICT: "1"
+      - name: TP=2 / PP=2 acceptance suites
+        # One file per pytest process, as each file's docstring asks.
+        run: |
+          for f in test_vllm_multigpu.py test_vllm_multigpu_pos.py test_vllm_multigpu_pp.py; do
+            uv run --no-sync pytest "tests/acceptance/model_bridge/$f" -m multigpu -v -rs
+          done

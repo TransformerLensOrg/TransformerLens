@@ -225,7 +225,7 @@ def _make_capture_hook(
     materialize: bool = False,
     per_position: bool = False,
 ):
-    """GPU-only, dynamic-shape-safe affine + first-write-wins capture into pre-allocated buffers.
+    """Device-resident, dynamic-shape-safe affine + first-write-wins capture into pre-allocated buffers.
 
     When ``materialize=True`` (decoder layers), treat the module's output as
     vLLM's fused-residual ``(mlp_delta, residual)`` tuple: capture
