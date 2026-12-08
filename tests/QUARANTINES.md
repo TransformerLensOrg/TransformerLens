@@ -32,23 +32,23 @@ Rule ([AGENTS.md §10](../AGENTS.md#10-hard-rules)): **never add `xfail` / `skip
 
 ---
 
-## ⚠️ Coverage gap — no automated lane (real vLLM)
+## Real vLLM — CPU lane only ([`vllm-cpu.yml`](../.github/workflows/vllm-cpu.yml))
 
 | Path | Marker | Trigger |
 |---|---|---|
-| [`unit/model_bridge/test_vllm_driver.py`](unit/model_bridge/test_vllm_driver.py) (×18) | `importorskip("vllm")` per-test | `uv sync --extra vllm` on a Linux CUDA machine (validated band: `vllm 0.20.x`) |
+| [`unit/model_bridge/test_vllm_driver.py`](unit/model_bridge/test_vllm_driver.py) (×18) | `importorskip("vllm")` per-test | any `vllm 0.20.x` install: `uv sync --extra vllm` on a Linux CUDA machine, or vLLM's CPU wheel as in `vllm-cpu.yml` |
 
-A `[vllm]` extra exists (Linux-only marker; declared conflicting with `[lit]` in `[tool.uv]` — vllm needs `numpy>=2` via `opencv-python-headless` while `lit-nlp` caps `numpy<2`), but CI does not install it: vllm is GPU-only and its 15 real-engine tests would not pass on CPU runners (the file's other tests mock the LLM and run everywhere). Note the extra's `vllm 0.20.x` band exact-pins `torch==2.11.0`, which is what the project lockfile resolves to. The real-engine execution path is otherwise covered only by the manual GPU run of [`demos/vLLM_Bridge_Integration_Test.ipynb`](../demos/vLLM_Bridge_Integration_Test.ipynb).
+A `[vllm]` extra exists (Linux-only marker; declared conflicting with `[lit]` in `[tool.uv]` — vllm needs `numpy>=2` via `opencv-python-headless` while `lit-nlp` caps `numpy<2`), but the `checks.yml` jobs do not install it, so these tests skip there (the file's other tests mock the LLM and run everywhere). Note the extra's `vllm 0.20.x` band exact-pins `torch==2.11.0`, which is what the project lockfile resolves to. `vllm-cpu.yml` installs vLLM's CPU wheel of the band (with `torch==2.11.0+cpu`) on pull requests that touch the backend, nightly and on demand, and runs this file, `scripts/vllm_parity_report.py` and the multi-GPU suites below on CPU. CUDA-graph capture and GPU kernels' numerics are covered only by the manual GPU run of [`demos/vLLM_Bridge_Integration_Test.ipynb`](../demos/vLLM_Bridge_Integration_Test.ipynb).
 
-**Un-skip:** a GPU CI lane that installs vllm, or locally on a CUDA machine with `vllm==0.20.2` installed alongside the project env.
+**Un-skip:** the CPU lane already runs them; locally, install vLLM's CPU wheel the way `vllm-cpu.yml` does, or `vllm==0.20.2` on a CUDA machine.
 
-## Multi-GPU tier — `-m multigpu` (no automated lane)
+## Multi-GPU tier — `-m multigpu` (CPU lane in `vllm-cpu.yml`; GPU runs manual)
 
-[`acceptance/model_bridge/test_vllm_multigpu.py`](acceptance/model_bridge/test_vllm_multigpu.py) validates the vLLM driver's `tensor_parallel_size=2` path (capture replication, sharded-unembed gather, intervention parity vs TP=1). Gated on `importorskip("vllm")` + `torch.cuda.device_count() >= 2`, so it skips everywhere except a provisioned multi-GPU box. **Validated 2026-07-15 on 2×A6000** (vllm 0.20.2, Qwen2.5-0.5B): both multigpu files pass, plus `TL_PARITY_TP=2` parity and the TP=1 parity regression.
+[`acceptance/model_bridge/test_vllm_multigpu.py`](acceptance/model_bridge/test_vllm_multigpu.py) validates the vLLM driver's `tensor_parallel_size=2` path (capture replication, sharded-unembed gather, intervention parity vs TP=1). Gated on `importorskip("vllm")` + (`torch.cuda.device_count() >= 2` or vLLM's CPU build), so the `checks.yml` jobs skip it; `vllm-cpu.yml` runs it and its siblings on two CPU ranks, with the single-rank reference recorded in a child process (two resident engines exceed a 16 GB runner). **Validated 2026-07-15 on 2×A6000** (vllm 0.20.2, Qwen2.5-0.5B): both multigpu files pass, plus `TL_PARITY_TP=2` parity and the TP=1 parity regression.
 
 [`acceptance/model_bridge/test_vllm_multigpu_pp.py`](acceptance/model_bridge/test_vllm_multigpu_pp.py) validates the `pipeline_parallel_size=2` path (cross-stage capture merge, layout tripwire, first/last-stage intervention parity, logit reconstruction from last-stage gathers). Same gating. **Validated 2026-07-15 on 2×A6000** (vllm 0.20.2, Qwen2.5-0.5B): 6/6 pass, plus `TL_PARITY_PP=2` parity and the single-rank parity regression.
 
-**Un-skip:** run on a >= 2-GPU Linux box with the `vllm` extra: `uv run pytest tests/acceptance/model_bridge/test_vllm_multigpu.py -m multigpu -v` (and the `_pos` / `_pp` siblings, each in its own process), plus `TL_PARITY_TP=2` / `TL_PARITY_PP=2` runs of `scripts/vllm_parity_report.py`.
+**Un-skip:** on CPU, `vllm-cpu.yml` runs them; on GPUs, run on a >= 2-GPU Linux box with the `vllm` extra: `uv run pytest tests/acceptance/model_bridge/test_vllm_multigpu.py -m multigpu -v` (and the `_pos` / `_pp` siblings, each in its own process), plus `TL_PARITY_TP=2` / `TL_PARITY_PP=2` runs of `scripts/vllm_parity_report.py`.
 
 ---
 

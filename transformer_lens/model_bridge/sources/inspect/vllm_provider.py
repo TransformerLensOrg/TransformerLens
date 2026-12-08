@@ -11,7 +11,7 @@ plugin + worker_extension wiring needed for capture), eval-native generation via
 worker extension. The capture wire format matches the HF provider's, so the existing
 ``InspectDriver`` consumes it unchanged.
 
-vLLM is GPU-only and imported lazily inside ``__init__`` / ``_generate_*`` so this
+vLLM is imported lazily inside ``__init__`` / ``_generate_*`` so this
 module imports cleanly in environments without vLLM (matching the HF provider pattern).
 """
 from __future__ import annotations
