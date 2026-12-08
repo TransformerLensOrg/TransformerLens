@@ -841,6 +841,70 @@ class TestVLLMDriverGenerate:
         assert driver._llm.collective_rpc.call_args_list[1].kwargs == {"args": (spec,)}
 
 
+class TestRemoteBridgeGenerate:
+    """RemoteBridge.generate: one driver call, prompt + new tokens, optional cache."""
+
+    def test_returns_prompt_plus_new_tokens(self, vllm_prompt_api):
+        driver = _generating_driver([5, 6, 7])
+        bridge = RemoteBridge(adapter=_adapter(), tokenizer=None, driver=driver)
+        spec = {"embed.hook_out": {"op": "add", "value": 1.0}}
+        out = bridge.generate(
+            torch.tensor([[1, 2]]),
+            max_new_tokens=3,
+            eos_token_id=3,
+            do_sample=False,
+            intervene=spec,
+        )
+        assert torch.equal(out, torch.tensor([[1, 2, 5, 6, 7]]))
+        assert driver._llm.generate.call_count == 1
+        assert driver._llm.collective_rpc.call_args.kwargs == {"args": (spec,)}
+        sampling = sys.modules["vllm"].SamplingParams.call_args.kwargs
+        assert sampling["stop_token_ids"] == [3] and sampling["temperature"] == 0.0
+
+    def test_no_stop_set_without_stop_at_eos(self, vllm_prompt_api):
+        driver = _generating_driver([5, 6])
+        bridge = RemoteBridge(adapter=_adapter(), tokenizer=None, driver=driver)
+        bridge.generate(torch.tensor([1, 2]), max_new_tokens=2, stop_at_eos=False)
+        sampling = sys.modules["vllm"].SamplingParams.call_args.kwargs
+        assert sampling["stop_token_ids"] is None and sampling["ignore_eos"] is True
+
+    def test_return_cache_runs_the_output_with_the_same_specs(self, vllm_prompt_api):
+        driver = _generating_driver([5, 6])
+        bridge = RemoteBridge(adapter=_adapter(), tokenizer=None, driver=driver)
+        spec = {"embed.hook_out": {"op": "add", "value": 1.0}}
+        driver._llm.collective_rpc.return_value = [{"embed.hook_out": torch.ones(4, 4)}]
+        out, cache = bridge.generate(
+            torch.tensor([[1, 2]]),
+            max_new_tokens=2,
+            stop_at_eos=False,
+            return_cache=True,
+            names_filter="embed.hook_out",
+            intervene=spec,
+        )
+        assert torch.equal(out, torch.tensor([[1, 2, 5, 6]]))
+        prompts = driver._llm.generate.call_args.kwargs["prompts"]
+        assert prompts[0]["prompt_token_ids"] == [1, 2, 5, 6]
+        pushed = [
+            c.kwargs["args"][0]
+            for c in driver._llm.collective_rpc.call_args_list
+            if c.args[0] == "tl_set_interventions"
+        ]
+        assert pushed == [spec, spec]
+        assert cache["embed.hook_out"].shape == (1, 4, 4)
+
+    def test_rejects_registered_hooks(self):
+        """Remote hooks replay on captures; generation captures nothing to replay."""
+        bridge = RemoteBridge(adapter=_adapter(), tokenizer=None, driver=_driver(captures={}))
+        bridge.add_hook("embed.hook_out", lambda act, hook: act)
+        with pytest.raises(NotImplementedError, match="cannot fire hooks"):
+            bridge.generate(torch.tensor([[1, 2]]), max_new_tokens=2, stop_at_eos=False)
+
+    def test_rejects_batches(self):
+        bridge = RemoteBridge(adapter=_adapter(), tokenizer=None, driver=_driver(captures={}))
+        with pytest.raises(NotImplementedError, match="single sequence"):
+            bridge.generate(torch.tensor([[1, 2], [3, 4]]), max_new_tokens=2, stop_at_eos=False)
+
+
 class TestVLLMDriverSpecKeyValidation:
     """Unknown spec keys and mis-shaped values must fail loud, not silently degrade."""
 
