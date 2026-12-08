@@ -35,7 +35,10 @@ from transformer_lens.conversion_utils.conversion_steps import RearrangeTensorCo
 from transformer_lens.conversion_utils.param_processing_conversion import (
     ParamProcessingConversion,
 )
-from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
+from transformer_lens.model_bridge.architecture_adapter import (
+    ArchitectureAdapter,
+    ResidualLayout,
+)
 from transformer_lens.model_bridge.generalized_components import (
     AttentionBridge,
     BlockBridge,
@@ -206,3 +209,27 @@ class ViTArchitectureAdapter(ArchitectureAdapter):
         )
         if not with_classifier and getattr(hf_model, "pooler", None) is not None:
             self.component_mapping["pooler"] = LinearBridge(name="pooler.dense")
+
+    def residual_layout(self) -> ResidualLayout:
+        """Where weight processing folds and centers; the default walk needs a token table.
+
+        A bare encoder returns ``ln_final``'s output, so there it keeps its gain. The
+        embeddings module is not in the state dict and stays uncentered, which leaves the
+        output unchanged: every read of the residual stream is through a LayerNorm.
+        """
+        norm_readers: Dict[str, list[str]] = {}
+        residual_writers: list[str] = []
+        value_output_pairs: list[tuple[str, str]] = []
+        for i in range(self.cfg.n_layers):
+            block = f"blocks.{i}"
+            norm_readers[f"{block}.ln1"] = [f"{block}.attn.{p}" for p in "qkv"]
+            norm_readers[f"{block}.ln2"] = [f"{block}.mlp.in"]
+            residual_writers += [f"{block}.attn.o", f"{block}.mlp.out"]
+            value_output_pairs.append((f"{block}.attn.v", f"{block}.attn.o"))
+        if "unembed" in self.get_component_mapping():
+            norm_readers["ln_final"] = ["unembed"]
+        return ResidualLayout(
+            norm_readers=norm_readers,
+            residual_writers=residual_writers,
+            value_output_pairs=value_output_pairs,
+        )
