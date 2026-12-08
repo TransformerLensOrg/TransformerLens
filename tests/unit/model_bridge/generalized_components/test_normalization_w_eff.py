@@ -24,6 +24,10 @@ def _bridge(component, uses_rms_norm, rmsnorm_uses_offset, uses_weight_offset=No
         component.weight.copy_(torch.linspace(-0.4, 0.7, D))
         if getattr(component, "bias", None) is not None:
             component.bias.copy_(torch.linspace(-0.1, 0.2, D))
+    return _bridge_for(component, uses_rms_norm, rmsnorm_uses_offset, uses_weight_offset)
+
+
+def _bridge_for(component, uses_rms_norm, rmsnorm_uses_offset, uses_weight_offset=None):
     bridge = NormalizationBridge(
         "ln",
         SimpleNamespace(
@@ -101,3 +105,17 @@ def test_w_eff_follows_edits_to_w():
         component.weight.fill_(2.0)
 
     torch.testing.assert_close(bridge.w_eff, torch.full((D,), 3.0))
+
+
+def test_bf16_gemma_w_eff_adds_the_offset_in_float32():
+    # Gemma's HF forward multiplies by `1.0 + weight.float()`. In bf16, 1 + 1/256 rounds to 1.0.
+    component = GemmaRMSNorm(D, eps=EPS).to(torch.bfloat16)
+    with torch.no_grad():
+        component.weight.fill_(1 / 256)
+    bridge = _bridge_for(component, uses_rms_norm=True, rmsnorm_uses_offset=True)
+    x = torch.randn(2, 3, D, dtype=torch.bfloat16)
+
+    assert bridge.w_eff.dtype == torch.float32
+    torch.testing.assert_close(bridge.w_eff, torch.full((D,), 1.00390625), rtol=0, atol=0)
+    torch.testing.assert_close(bridge.w_eff, 1.0 + component.weight.float(), rtol=0, atol=0)
+    torch.testing.assert_close(bridge(x), component(x), rtol=0, atol=0)

@@ -115,11 +115,18 @@ class NormalizationBridge(GeneralizedComponent):
         (frozen-scale attributions, folding a norm into a reading vector) should use ``w_eff``.
         It is what this bridge's own forward multiplies by, and is computed on access, so it
         follows edits to ``w``.
+
+        The offset is added in float32 when ``w`` is half precision, as Gemma's HF forward does
+        (``1.0 + weight.float()``): in bf16, ``1 + 1/256`` rounds to ``1.0``.
         """
         weight = getattr(self.original_component, "weight", None)
         if weight is None:
             return None
-        return (1.0 + weight) if self.uses_weight_offset else weight
+        if not self.uses_weight_offset:
+            return weight
+        if weight.dtype not in (torch.float32, torch.float64):
+            weight = weight.float()
+        return 1.0 + weight
 
     def _eps(self) -> float | torch.Tensor:
         """The wrapped norm's epsilon (``eps`` or ``variance_epsilon``), else the config's."""
