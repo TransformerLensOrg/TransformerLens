@@ -1,6 +1,8 @@
 """Framework-agnostic bridge surface shared by TransformerBridge and RemoteBridge."""
 from __future__ import annotations
 
+import functools
+import gc
 import inspect
 import re
 import warnings
@@ -46,6 +48,30 @@ _BLOCK_LIST_ATTRS = ("blocks", "encoder_blocks", "decoder_blocks", "L_blocks", "
 # Encoder blocks name self-attention ``attn``; decoder blocks name it ``self_attn``
 # (``cross_attn`` is a separate submodule, deliberately excluded from stacking).
 _SELF_ATTENTION_NAMES = {"attn": ("attn", "self_attn")}
+
+
+def _gc_paused(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Pause Python's cyclic garbage collector for the duration of a hooked run.
+
+    A hooked run allocates thousands of short-lived objects (hook closures, torch hook
+    handles, cache entries). Each allocation burst triggers generational collections
+    that walk the whole heap, which a loaded model makes large (~0.5M tracked objects
+    for GPT-2): about a quarter of ``run_with_cache``'s wall time. The objects are freed
+    by refcounting anyway; any cycles are collected after the run, once the collector
+    is re-enabled. Nested calls and callers who disabled gc themselves are left alone.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        if not gc.isenabled():
+            return fn(*args, **kwargs)
+        gc.disable()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            gc.enable()
+
+    return wrapper
 
 
 def _validate_execution_kwargs(kwargs: Mapping[str, Any], caller: str) -> None:
@@ -1500,6 +1526,7 @@ class BridgeCore:
 
     # ---- high-level execution: run_with_hooks ----
 
+    @_gc_paused
     def run_with_hooks(
         self,
         input: Any,
@@ -1695,6 +1722,7 @@ class BridgeCore:
         """Run with cache - placeholder implementation."""
         pass
 
+    @_gc_paused
     def run_with_cache(
         self,
         input: Union[str, List[str], torch.Tensor],
