@@ -1348,6 +1348,12 @@ class JacobianLens:
         used so attention-sink positions — whose residual norms run orders of
         magnitude above typical positions — do not inflate the scale.
 
+        The median is taken over the steered positions of each sequence, so a
+        sequence's scale does not depend on the other rows in the batch. With
+        ``positions=None`` it covers every position the hook sees, padding
+        included, so a padded row's scale can differ from the same prompt run
+        unpadded; pass ``positions`` to restrict it.
+
         Args:
             model: The model the hooks will run on.
             token: The concept token to steer toward.
