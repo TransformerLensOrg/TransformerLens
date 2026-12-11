@@ -113,6 +113,9 @@ MetricFn = Callable[[Float[torch.Tensor, "batch pos d_vocab"]], torch.Tensor]
 Reduce = Literal["scalar", "mean", "none"]
 _REDUCE_MODES = ("scalar", "mean", "none")
 _RESULT_AXIS_RENAMES = {"head_index": "head", "dest_pos": "pos"}
+# Tokens per patched forward when generic_activation_patch picks patch_batch_size itself: the corrupted
+# batch is repeated until about this many tokens run per forward (GPT-2: ~0.8 GB of fp32 logits).
+_AUTO_PATCH_TOKENS = 4096
 
 
 @dataclass
@@ -322,6 +325,7 @@ def generic_activation_patch(
     *,
     reduce: Literal["scalar", "mean"] = "scalar",
     baseline: Literal[False] = False,
+    patch_batch_size: Optional[int] = None,
 ) -> torch.Tensor:
     ...
 
@@ -342,6 +346,7 @@ def generic_activation_patch(
     *,
     reduce: Literal["scalar", "mean"] = "scalar",
     baseline: Literal[False] = False,
+    patch_batch_size: Optional[int] = None,
 ) -> Tuple[torch.Tensor, pd.DataFrame]:
     ...
 
@@ -362,6 +367,7 @@ def generic_activation_patch(
     *,
     reduce: Literal["none"],
     baseline: bool = False,
+    patch_batch_size: Optional[int] = None,
 ) -> PatchingResult:
     ...
 
@@ -382,6 +388,7 @@ def generic_activation_patch(
     *,
     reduce: Reduce = "scalar",
     baseline: Literal[True],
+    patch_batch_size: Optional[int] = None,
 ) -> PatchingResult:
     ...
 
@@ -402,6 +409,7 @@ def generic_activation_patch(
     *,
     reduce: Reduce = "scalar",
     baseline: bool = False,
+    patch_batch_size: Optional[int] = None,
 ) -> PatchingResult:
     ...
 
@@ -421,6 +429,7 @@ def generic_activation_patch(
     *,
     reduce: str = "scalar",  # Reduce; widened so the ValueError below fires before beartype
     baseline: bool = False,
+    patch_batch_size: Optional[int] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, pd.DataFrame], PatchingResult]:
     """
     A generic function to do activation patching, will be specialised to specific use cases.
@@ -453,6 +462,7 @@ def generic_activation_patch(
         return_index_df: A Boolean flag for whether to return the dataframe of indices too (tensor return only; a ``PatchingResult`` always carries ``index_df``)
         reduce: ``"scalar"`` (default, metric returns a scalar, tensor return), ``"mean"`` (metric returns ``[batch]``, averaged, tensor return) or ``"none"`` (metric returns ``[batch]``, kept, ``PatchingResult`` return)
         baseline: Also evaluate the metric on the unpatched corrupted run and return a ``PatchingResult`` carrying it
+        patch_batch_size: How many patches to run per forward pass. Each patch gets its own copy of the corrupted batch, stacked along the batch dimension, so one forward evaluates ``patch_batch_size`` patches. ``None`` (default) repeats the corrupted batch until a forward runs about 4,096 tokens and halves it on CUDA out-of-memory; ``1`` runs one forward per patch. Results match the one-at-a-time loop up to floating-point differences between batch sizes.
 
     Returns:
         patched_output: The tensor of the patching metric for each patch. By default it has one dimension for each index dimension, via index_df set explicitly it is flattened with one element per row.
@@ -544,33 +554,78 @@ def generic_activation_patch(
         # Same entry point as the patched runs, with no hooks attached.
         baseline_values = evaluate(model.run_with_hooks(corrupted_tokens, fwd_hooks=[]))
 
-    # A generic patching hook - for each index, it applies the patch_setter appropriately to patch the activation
-    def patching_hook(corrupted_activation, hook, index, clean_activation):
-        if corrupted_activation.requires_grad:
-            corrupted_activation = corrupted_activation.clone()
-        return patch_setter(corrupted_activation, index, clean_activation)
+    rows = [index_row.to_list() for _, index_row in index_df.iterrows()]
+    act_names = [utils.get_act_name(activation_name, layer=index[0]) for index in rows]
 
-    for c, index_row in enumerate(tqdm((list(index_df.iterrows())))):
-        index = index_row[1].to_list()
-
-        # The current activation name is just the activation name plus the layer (assumed to be the first element of the input)
-        current_activation_name = utils.get_act_name(activation_name, layer=index[0])
-
-        # The hook function cannot receive additional inputs, so we use partial to include the specific index and the corresponding clean activation
-        current_hook = partial(
-            patching_hook,
-            index=index,
-            clean_activation=clean_cache[current_activation_name],
+    def run_patches(cells: Sequence[int]) -> None:
+        """One forward pass for ``cells``: copy ``k`` of the corrupted batch gets ``cells[k]``'s patch."""
+        n = len(cells)
+        tokens = (
+            corrupted_tokens
+            if n == 1
+            else corrupted_tokens.repeat(n, *([1] * (corrupted_tokens.ndim - 1)))
         )
+        by_hook: Dict[str, List[Tuple[int, List[Any]]]] = {}
+        for k, c in enumerate(cells):
+            by_hook.setdefault(act_names[c], []).append((k, rows[c]))
 
-        patched_logits = model.run_with_hooks(
-            corrupted_tokens, fwd_hooks=[(current_activation_name, current_hook)]
-        )
-        values = evaluate(patched_logits)
-        if flattened_output:
-            store[:, c] = values
-        else:
-            store[(slice(None), *index)] = values
+        def patching_hook(corrupted_activation, hook, patches, clean_activation):
+            if corrupted_activation.requires_grad:
+                corrupted_activation = corrupted_activation.clone()
+            if n == 1:
+                return patch_setter(corrupted_activation, patches[0][1], clean_activation)
+            for k, index in patches:
+                chunk = corrupted_activation[k * batch_size : (k + 1) * batch_size]
+                patched = patch_setter(chunk, index, clean_activation)
+                if (
+                    patched is not chunk
+                ):  # a setter that returns a new tensor instead of editing in place
+                    corrupted_activation[k * batch_size : (k + 1) * batch_size] = patched
+            return corrupted_activation
+
+        fwd_hooks = [
+            (
+                name,
+                partial(patching_hook, patches=patches, clean_activation=clean_cache[name]),
+            )
+            for name, patches in by_hook.items()
+        ]
+        patched_logits = model.run_with_hooks(tokens, fwd_hooks=fwd_hooks)
+        for k, c in enumerate(cells):
+            values = evaluate(
+                patched_logits if n == 1 else patched_logits[k * batch_size : (k + 1) * batch_size]
+            )
+            if flattened_output:
+                store[:, c] = values
+            else:
+                store[(slice(None), *rows[c])] = values
+
+    n_cells = len(rows)
+    if patch_batch_size is not None:
+        if patch_batch_size < 1:
+            raise ValueError(f"patch_batch_size must be a positive integer, got {patch_batch_size}")
+        per_forward, auto = int(patch_batch_size), False
+    elif not isinstance(corrupted_tokens, torch.Tensor) or corrupted_tokens.ndim != 2:
+        per_forward, auto = 1, False
+    else:
+        per_forward, auto = max(1, _AUTO_PATCH_TOKENS // max(1, corrupted_tokens.numel())), True
+    per_forward = min(per_forward, max(n_cells, 1))
+
+    progress = tqdm(total=n_cells)
+    start = 0
+    while start < n_cells:
+        cells = list(range(start, min(start + per_forward, n_cells)))
+        try:
+            run_patches(cells)
+        except torch.cuda.OutOfMemoryError:
+            if not auto or per_forward == 1:
+                raise
+            per_forward = max(1, per_forward // 2)
+            torch.cuda.empty_cache()
+            continue
+        start += len(cells)
+        progress.update(len(cells))
+    progress.close()
 
     if reduce == "mean":
         store = store.mean(dim=-1)
