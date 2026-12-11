@@ -105,6 +105,29 @@ class NormalizationBridge(GeneralizedComponent):
             return self._uses_weight_offset_override
         return self.uses_rms_norm and bool(getattr(self.config, "rmsnorm_uses_offset", False))
 
+    @property
+    def w_eff(self) -> Optional[torch.Tensor]:
+        """The vector the normalized input is multiplied by: ``1 + w`` when this norm stores its
+        scale as an offset from 1 (``uses_weight_offset``: Gemma's RMSNorm, LayerNorm1P), else ``w``.
+        None for a norm without a learnable scale.
+
+        ``w`` is the wrapped module's raw ``weight``, so code that applies the norm's scale by hand
+        (frozen-scale attributions, folding a norm into a reading vector) should use ``w_eff``.
+        It is what this bridge's own forward multiplies by, and is computed on access, so it
+        follows edits to ``w``.
+
+        The offset is added in float32 when ``w`` is half precision, as Gemma's HF forward does
+        (``1.0 + weight.float()``): in bf16, ``1 + 1/256`` rounds to ``1.0``.
+        """
+        weight = getattr(self.original_component, "weight", None)
+        if weight is None:
+            return None
+        if not self.uses_weight_offset:
+            return weight
+        if weight.dtype not in (torch.float32, torch.float64):
+            weight = weight.float()
+        return 1.0 + weight
+
     def _eps(self) -> float | torch.Tensor:
         """The wrapped norm's epsilon (``eps`` or ``variance_epsilon``), else the config's."""
         for attr in ("eps", "variance_epsilon"):
@@ -159,10 +182,10 @@ class NormalizationBridge(GeneralizedComponent):
         """Apply weight/bias in float32 before casting back (matches HF precision)."""
         component = self.original_component
         # Parameterless norms (HRM-Text, NanoChat, elementwise_affine=False) have no gain.
-        weight = getattr(component, "weight", None)
+        # Gemma RMSNorm and LayerNorm1P store affine weight as an offset from 1 (see w_eff).
+        weight = self.w_eff
         if weight is not None:
-            # Gemma RMSNorm and LayerNorm1P store affine weight as an offset from 1.
-            hidden_states = hidden_states * ((1.0 + weight) if self.uses_weight_offset else weight)
+            hidden_states = hidden_states * weight
         if (
             not self.uses_rms_norm
             and component is not None
