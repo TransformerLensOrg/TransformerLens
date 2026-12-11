@@ -108,6 +108,25 @@ def test_sign_flip_float64_is_invariant_to_positive_scale(exact_max_n: int):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("exact_max_n", [0, 12])
+@pytest.mark.parametrize("alternative", ["two-sided", "greater", "less"])
+def test_sign_flip_avoids_overflow_in_means(
+    dtype: torch.dtype, exact_max_n: int, alternative: str
+) -> None:
+    ordinary = torch.ones(6, dtype=dtype)
+    large = ordinary * (0.75 * torch.finfo(dtype).max)
+    expected = sign_flip_permutation_pvalue(
+        ordinary, exact_max_n=exact_max_n, alternative=alternative
+    )
+    actual = sign_flip_permutation_pvalue(
+        torch.stack((ordinary, large)), exact_max_n=exact_max_n, alternative=alternative
+    )
+    if exact_max_n:
+        assert expected.item() == {"two-sided": 2, "greater": 1, "less": 64}[alternative] / 64
+    torch.testing.assert_close(actual, expected.expand_as(actual), rtol=0, atol=0)
+
+
 def test_sign_flip_preserves_small_float64_effects():
     effects = torch.tensor([1.0, 1e-8], dtype=torch.float64)
     p = sign_flip_permutation_pvalue(effects)

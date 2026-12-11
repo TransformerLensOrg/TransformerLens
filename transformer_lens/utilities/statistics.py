@@ -127,14 +127,18 @@ def sign_flip_permutation_pvalue(
     n = moved.shape[-1]
     if n < 1:
         raise ValueError("cannot permute an empty axis")
-    observed = moved.mean(dim=-1, keepdim=True)  # [..., 1]
+    # A positive power-of-two rescale preserves comparisons and bounds every signed sum.
+    divisor = 2.0 ** n.bit_length()
+    peak = moved.abs().amax(dim=-1, keepdim=True)
+    samples = torch.where(peak > torch.finfo(moved.dtype).max / divisor, moved / divisor, moved)
+    observed = samples.mean(dim=-1, keepdim=True)  # [..., 1]
     if n <= exact_max_n:
-        hits = _sign_flip_hits(moved, observed, alternative, _exact_sign_chunks(n, moved))
+        hits = _sign_flip_hits(samples, observed, alternative, _exact_sign_chunks(n, samples))
         pvalue = hits / 2**n
     else:
         gen = generator if generator is not None else derive_generator(0)
-        signs = _random_sign_chunks(n, n_permutations, gen, moved)
-        hits = _sign_flip_hits(moved, observed, alternative, signs)
+        signs = _random_sign_chunks(n, n_permutations, gen, samples)
+        hits = _sign_flip_hits(samples, observed, alternative, signs)
         pvalue = (hits + 1.0) / (n_permutations + 1.0)
     # NaN compares false against every null mean and an infinite effect makes the tie
     # tolerance infinite, so either would read as a maximally significant 0.
