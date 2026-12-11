@@ -1204,3 +1204,45 @@ def test_process_weights_keeps_float64_precision(architecture):
         actual = bridge(tokens).log_softmax(-1)
     # Weights rounded to float32 put the log-probs about 1e-8 off.
     torch.testing.assert_close(actual, expected, rtol=0, atol=1e-12)
+
+
+REFACTOR_WITHOUT_FOLD_LN_CONFIGS = {
+    "GPTNeoForCausalLM": BIAS_CREATING_CONFIGS["GPTNeoForCausalLM"],
+    "OPTForCausalLM": dict(
+        model_type="opt",
+        hidden_size=32,
+        ffn_dim=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        word_embed_proj_dim=32,
+        max_position_embeddings=32,
+    ),
+}
+
+
+@pytest.mark.parametrize("architecture", sorted(REFACTOR_WITHOUT_FOLD_LN_CONFIGS))
+def test_refactor_without_fold_ln_preserves_logprobs(architecture):
+    """Refactoring needs no prior fold_ln to supply the Q/K/V biases it concatenates."""
+    hf_config = AutoConfig.for_model(
+        vocab_size=64, **REFACTOR_WITHOUT_FOLD_LN_CONFIGS[architecture]
+    )
+    hf_config.architectures = [architecture]
+    hf_model = AutoModelForCausalLM.from_config(hf_config).to(torch.float64).eval()
+    tokens = torch.tensor([[1, 2, 3, 4]])
+    with torch.no_grad():
+        expected = hf_model(tokens).logits.log_softmax(-1)
+    bridge = build_bridge_from_module(hf_model, architecture, hf_config=hf_config)
+
+    bridge.enable_compatibility_mode(
+        disable_warnings=True,
+        fold_ln=False,
+        center_writing_weights=False,
+        center_unembed=False,
+        fold_value_biases=False,
+        refactor_factored_attn_matrices=True,
+    )
+
+    with torch.no_grad():
+        actual = bridge(tokens).log_softmax(-1)
+    # GPT-Neo upcasts attention to float32, so float64 is only good to ~1e-5.
+    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-4)

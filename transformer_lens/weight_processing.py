@@ -1912,6 +1912,14 @@ class ProcessWeights:
         return state_dict
 
     @staticmethod
+    def _per_head_bias(bias: Optional[torch.Tensor], weight: torch.Tensor) -> torch.Tensor:
+        """Return ``bias`` as [n_heads, d_head], zeros if the projection has none."""
+        n_heads, d_head = weight.shape[0], weight.shape[-1]
+        if bias is None:
+            return torch.zeros(n_heads, d_head, dtype=weight.dtype, device=weight.device)
+        return bias.reshape(n_heads, d_head)
+
+    @staticmethod
     def refactor_factored_attn_matrices(
         state_dict: Dict[str, torch.Tensor], cfg, adapter=None
     ) -> Dict[str, torch.Tensor]:
@@ -2004,9 +2012,10 @@ class ProcessWeights:
                 b_K_key, state_dict, state_dict.get(b_K_key), cfg, adapter, l
             )
             assert W_Q is not None, f"W_Q not found at key {W_Q_key}"
-            assert b_Q is not None, f"b_Q not found at key {b_Q_key}"
             assert W_K is not None, f"W_K not found at key {W_K_key}"
-            assert b_K is not None, f"b_K not found at key {b_K_key}"
+            # Only fold_ln creates missing biases and reshapes flat ones, and it may be off.
+            b_Q = ProcessWeights._per_head_bias(b_Q, W_Q)
+            b_K = ProcessWeights._per_head_bias(b_K, W_K)
 
             W_Q_eff = torch.cat([W_Q, b_Q[:, None, :]], dim=1)
             W_K_eff = torch.cat([W_K, b_K[:, None, :]], dim=1)
@@ -2046,8 +2055,9 @@ class ProcessWeights:
             )
             assert W_V is not None, f"W_V not found at key {W_V_key}"
             assert W_O is not None, f"W_O not found at key {W_O_key}"
-            assert b_V is not None, f"b_V not found at key {b_V_key}"
-            assert b_O is not None, f"b_O not found at key {b_O_key}"
+            b_V = ProcessWeights._per_head_bias(b_V, W_V)
+            if b_O is None:
+                b_O = torch.zeros(W_O.shape[-1], dtype=W_O.dtype, device=W_O.device)
 
             # Add singleton dimension for broadcasting
             b_V_expanded = einops.rearrange(b_V, "head_index d_head -> head_index d_head 1")
