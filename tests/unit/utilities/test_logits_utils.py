@@ -219,3 +219,79 @@ class TestApplyRepetitionPenalty:
         original = logits.clone()
         _apply_repetition_penalty(logits, torch.tensor([[0, 1]]), penalty=2.0)
         assert torch.equal(logits, original)
+
+
+class TestTopKAndTopPTogether:
+    """top_k and top_p set together filter by both, in HuggingFace's order (top_k, then top_p).
+
+    sample_logits applied only top_k and silently dropped top_p, while generate's
+    HuggingFace paths (hf_generate, the stateful fallback) apply both, so one call
+    sampled from different distributions depending on the path.
+    """
+
+    @staticmethod
+    def _kept_tokens(monkeypatch, logits: torch.Tensor, **kwargs) -> set[int]:
+        seen = {}
+        real = torch.distributions.categorical.Categorical
+
+        def recording(logits=None, **kw):
+            seen["logits"] = logits
+            return real(logits=logits, **kw)
+
+        monkeypatch.setattr(torch.distributions.categorical, "Categorical", recording)
+        sample_logits(logits.clone(), **kwargs)
+        return set(torch.isfinite(seen["logits"][0]).nonzero().flatten().tolist())
+
+    def test_matches_hf_top_k_then_top_p(self, monkeypatch):
+        from transformers.generation.logits_process import (
+            TopKLogitsWarper,
+            TopPLogitsWarper,
+        )
+
+        # Probabilities fall off steeply, so top_p keeps fewer tokens than top_k does.
+        logits = torch.tensor([[4.0, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0]])
+        hf = TopPLogitsWarper(top_p=0.8)(None, TopKLogitsWarper(top_k=5)(None, logits.clone()))
+        expected = set(torch.isfinite(hf[0]).nonzero().flatten().tolist())
+
+        kept = self._kept_tokens(monkeypatch, logits, top_k=5, top_p=0.8)
+
+        assert kept == expected
+        assert len(kept) < 5, "top_p must narrow the top_k set here"
+
+    def test_top_k_still_binds_when_top_p_keeps_more(self, monkeypatch):
+        logits = torch.tensor([[4.0, 3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0]])
+        assert self._kept_tokens(monkeypatch, logits, top_k=2, top_p=0.99) == {0, 1}
+
+    @pytest.mark.parametrize(
+        "logits, kwargs",
+        [
+            # Reviewer's case: top_k keeps the two tied tokens, whose mass is exactly
+            # top_p each, so HF keeps one of them.
+            ([[0.0, 0.0, -10.0]], {"top_k": 2, "top_p": 0.5}),
+            # The same exact cutoff with top_p alone.
+            ([[1.0, 1.0]], {"top_p": 0.5}),
+            ([[0.0, 0.0, 0.0, 0.0]], {"top_p": 0.5}),
+        ],
+    )
+    def test_exact_top_p_cutoff_keeps_as_many_tokens_as_hf(self, monkeypatch, logits, kwargs):
+        from transformers.generation.logits_process import (
+            TopKLogitsWarper,
+            TopPLogitsWarper,
+        )
+
+        logits = torch.tensor(logits)
+        hf = logits.clone()
+        if "top_k" in kwargs:
+            hf = TopKLogitsWarper(top_k=kwargs["top_k"])(None, hf)
+        hf = TopPLogitsWarper(top_p=kwargs["top_p"])(None, hf)
+
+        kept = self._kept_tokens(monkeypatch, logits, **kwargs)
+
+        # Count, not identity: which of the tied tokens survives depends on sort order.
+        assert len(kept) == int(torch.isfinite(hf[0]).sum())
+
+    def test_tiny_top_p_still_keeps_the_top_token(self, monkeypatch):
+        # 1 - 1e-8 rounds to 1.0 against float32 probabilities, so every cumulative
+        # mass is "at most 1 - top_p"; the most likely token must survive anyway.
+        logits = torch.tensor([[2.0, 1.0, 0.0]])
+        assert self._kept_tokens(monkeypatch, logits, top_p=1e-8) == {0}

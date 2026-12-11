@@ -89,7 +89,7 @@ def sample_logits(
 
     final_logits has shape [batch, vocab_size]
     We divide the logits by temperature before softmaxing and sampling - high temperature = more uniform, low = more argmaxy. Temp = 0.0 is greedy sampling; a negative temperature raises ValueError.
-    We apply top_k and top_p filtering to the logits, to encourage diversity. top_k = 10 means we only sample from the 10 most likely tokens. top_p = 0.9 means we only sample from the top 90% of tokens, and then renormalise the distribution. top_k and top_p are mutually exclusive. By default we apply neither and just sample from the full distribution.
+    We apply top_k and top_p filtering to the logits, to encourage diversity. top_k = 10 means we only sample from the 10 most likely tokens. top_p = 0.9 means we only sample from the top 90% of tokens, and then renormalise the distribution. If both are set, top_k is applied first and top_p then filters what is left, as in HuggingFace. By default we apply neither and just sample from the full distribution.
 
     Frequency penalty is a penalty on the probability of a token, proportional to the number of times it has been generated so far. This encourages the model to generate new tokens, rather than repeating itself. It is a hyperparameter, and should be tuned. It is applied to the logits before sampling. If this is non-zero it is required to input the input_tokens. It must be non-negative (a negative value raises ValueError), and it has no effect on greedy (temperature 0.0) sampling.
 
@@ -145,13 +145,15 @@ def sample_logits(
             top_logits, top_idx = final_logits.topk(top_k, dim=-1)
             indices_to_remove = final_logits < top_logits[..., -1].unsqueeze(-1)
             final_logits = final_logits.masked_fill(indices_to_remove, -float("inf"))
-        elif top_p is not None:
-            sorted_logits, sorted_indices = torch.sort(final_logits, descending=True)
+        # top_p after top_k, as HuggingFace applies them; generate's HF paths do the same.
+        if top_p is not None:
+            # Same cutoff as HuggingFace's TopPLogitsWarper: sort ascending and drop the
+            # tokens whose cumulative mass is at most 1 - top_p, so a token that brings
+            # the kept mass exactly to top_p ends the set. Always keep the top token.
+            sorted_logits, sorted_indices = torch.sort(final_logits, descending=False)
             cumulative_probs = sorted_logits.softmax(dim=-1).cumsum(dim=-1)
-            # We round up - we want prob >= top_p not <top_p
-            sorted_indices_to_remove = cumulative_probs > top_p
-            sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
-            sorted_indices_to_remove[..., 0] = 0
+            sorted_indices_to_remove = cumulative_probs <= (1 - top_p)
+            sorted_indices_to_remove[..., -1] = False
             indices_to_remove = sorted_indices_to_remove.scatter(
                 -1, sorted_indices, sorted_indices_to_remove
             )
