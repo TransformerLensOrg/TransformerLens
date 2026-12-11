@@ -888,7 +888,8 @@ class AttentionBridge(GeneralizedComponent):
         summed = per_head.sum(dim=-2)
         if bias is not None:
             summed = summed + bias
-        return summed
+        # attn.o never runs on this path; fire its output hook so aliases of it still fire.
+        return self.o.hook_out(summed)
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         """Simplified forward pass - minimal wrapping around original component.
