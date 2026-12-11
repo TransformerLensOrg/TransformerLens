@@ -1339,7 +1339,7 @@ class JacobianLens:
         """Hooks that steer the residual stream along a token's J-lens vector.
 
         At each layer the unit-normalized lens vector is added, scaled by
-        ``alpha`` times the activation's **median** per-position residual norm:
+        ``alpha`` times the **median** per-position residual norm of each sequence:
         ``h <- h + alpha * median||h|| * v̂``. This norm-matched
         parameterization follows the steering description in the reference
         implementation's experiment protocols; the paper's minimal form is
@@ -1347,6 +1347,12 @@ class JacobianLens:
         :meth:`lens_vectors` output to your own hook. The median (not mean) is
         used so attention-sink positions — whose residual norms run orders of
         magnitude above typical positions — do not inflate the scale.
+
+        The median is taken over the steered positions of each sequence, so a
+        sequence's scale does not depend on the other rows in the batch. With
+        ``positions=None`` it covers every position the hook sees, padding
+        included, so a padded row's scale can differ from the same prompt run
+        unpadded; pass ``positions`` to restrict it.
 
         Args:
             model: The model the hooks will run on.
@@ -1376,7 +1382,9 @@ class JacobianLens:
                 device_units: Dict[torch.device, torch.Tensor] = device_units,
             ) -> Float[torch.Tensor, "batch pos d_model"]:
                 local_unit = _cached_on_device(unit, device_units, selected.device)
-                scale = alpha * selected.float().norm(dim=-1).median()
+                # Per sequence: one scale pooled over the batch would make a prompt's steering
+                # depend on its batch companions.
+                scale = alpha * selected.float().norm(dim=-1).median(dim=1).values[:, None, None]
                 return selected.float() + scale * local_unit
 
             hooks.append(
