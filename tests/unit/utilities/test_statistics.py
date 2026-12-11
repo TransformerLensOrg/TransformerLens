@@ -80,6 +80,21 @@ def test_bootstrap_ci_matches_per_cell_loop_and_median():
         bootstrap_ci(x, confidence=1.0)
 
 
+def test_bootstrap_ci_median_averages_the_two_middle_values():
+    # Every resample of [0, 1] has median 0, 0.5 or 1 with probabilities 1/4, 1/2, 1/4
+    # (the mean of the two middle values); torch.median would give 0 three times out of four.
+    x = torch.tensor([0.0, 1.0])
+    low, high = bootstrap_ci(x, statistic="median", confidence=0.4, n_resamples=4000)
+    assert low.item() == high.item() == 0.5
+    # The interval of the median is equivariant under negation.
+    torch.manual_seed(0)
+    effects = torch.randn(4, 8)
+    lo, hi = bootstrap_ci(effects, statistic="median", n_resamples=2000)
+    lo_neg, hi_neg = bootstrap_ci(-effects, statistic="median", n_resamples=2000)
+    torch.testing.assert_close(lo, -hi_neg)
+    torch.testing.assert_close(hi, -lo_neg)
+
+
 @pytest.mark.parametrize("statistic", ["mean", "median"])
 def test_bootstrap_ci_preserves_float64_values(statistic: str):
     x = torch.full((2, 8), 1.00000001, dtype=torch.float64)
