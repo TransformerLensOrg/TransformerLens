@@ -257,6 +257,12 @@ def evaluate_on_dataset(
     truncate: int = 100,
     device: Optional[Union[str, torch.device]] = None,
 ) -> float:
+    """Mean loss over at most ``truncate`` batches of ``data_loader``.
+
+    ``truncate`` must be a positive integer.
+    """
+    if truncate < 1:
+        raise ValueError(f"truncate must be a positive integer, got {truncate}")
     # Default to the model's device; a hardcoded "cuda" crashes CPU/MPS callers.
     if device is None:
         device = model.cfg.device
@@ -273,7 +279,8 @@ def evaluate_on_dataset(
         loss = model(batch["tokens"].to(device), return_type="loss", **mask_kwargs).mean()
         running_loss += loss.item()
         total += 1
-        if total > truncate:
+        # >= so that `truncate` batches are scored, not truncate + 1.
+        if total >= truncate:
             break
     return running_loss / total
 
