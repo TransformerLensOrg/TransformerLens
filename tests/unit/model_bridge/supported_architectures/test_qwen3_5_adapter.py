@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch.nn as nn
+from transformers import Qwen3_5ForCausalLM as _Qwen3_5ForCausalLM
+from transformers import Qwen3_5TextConfig
 
 from tests.unit.model_bridge.supported_architectures.helpers import (
     identity_hook_logit_error,
@@ -18,14 +20,6 @@ from transformer_lens.factories.architecture_adapter_factory import (
     SUPPORTED_ARCHITECTURES,
 )
 from transformer_lens.tools.model_registry import HF_SUPPORTED_ARCHITECTURES
-
-try:
-    from transformers import Qwen3_5ForCausalLM as _Qwen3_5ForCausalLM
-    from transformers import Qwen3_5TextConfig
-
-    _QWEN3_5_AVAILABLE = True
-except ImportError:
-    _QWEN3_5_AVAILABLE = False
 
 
 @pytest.fixture
@@ -339,10 +333,6 @@ class TestQwen3_5ConfigAttributes:
         )
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5GatedQProjWeightProcessing:
     """Weight processing runs on a real tiny model and must leave the gated q_proj alone.
 
@@ -416,10 +406,6 @@ class TestQwen3_5GatedQProjWeightProcessing:
         assert gate.float().std() > 0
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5ComponentTypes:
     """Top-level bridge classes — guards against silent type substitution."""
 
@@ -432,10 +418,6 @@ class TestQwen3_5ComponentTypes:
         return Qwen3_5ArchitectureAdapter(_make_bridge_cfg())
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5AttnSubmodules:
     """Full-attention layers wire Qwen3-pattern submodules."""
 
@@ -462,10 +444,6 @@ class TestQwen3_5AttnSubmodules:
             assert sub.name == expected_path
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5HybridSpecifics:
     """Qwen3.5-specific config invariants."""
 
@@ -482,10 +460,6 @@ class TestQwen3_5HybridSpecifics:
         assert getattr(adapter.cfg, "gated_q_proj", False) is True
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5ArchitectureGuards:
     """Guards against drift from Qwen3 conventions."""
 
@@ -599,10 +573,6 @@ def _make_tiny_processable_bridge():
     return TransformerBridge(hf_model, adapter, tokenizer=MagicMock()), hf_model
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5Integration:
     """End-to-end tests; linear-attn falls back to torch when flash-linear-attention is absent."""
 
@@ -702,10 +672,6 @@ class TestQwen3_5Integration:
             )
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5RMSNormOffset:
     """Norm paths the bridge computes itself must apply HF's (1 + weight) scale."""
 
@@ -726,10 +692,6 @@ class TestQwen3_5RMSNormOffset:
         assert error < 1e-5
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5GatedDeltaNetEffectiveAttention:
     """Faithfulness gate for GatedDeltaNetBridge.compute_effective_attention.
 
@@ -831,10 +793,6 @@ class TestQwen3_5GatedDeltaNetEffectiveAttention:
         )
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5GatedDeltaNetState:
     """Faithful recurrent-state reconstruction + eager-scan interventions for GDN.
 
@@ -973,10 +931,6 @@ class TestQwen3_5GatedDeltaNetState:
             assert torch.equal(St, S[:, t])
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5GatedDeltaNetEagerScan:
     """Opt-in eager_scan path: fused-kernel parity, hook_ssm_state interventions."""
 
@@ -1159,10 +1113,6 @@ def _make_tiny_gqa_bridge():
     )
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5GatedDeltaNetGQA:
     """Cover the GDN GQA expansion (n_v_heads > n_k_heads) in CI, not just env-gated
     real-weight tests. Forward parity requires the Q/K repeat_interleave to be correct."""
