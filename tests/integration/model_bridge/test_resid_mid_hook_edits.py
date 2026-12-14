@@ -136,3 +136,31 @@ def test_standalone_ln2_call_leaves_its_input_alone(bridge) -> None:
     with bridge.hooks(fwd_hooks=[(f"blocks.{LAYER}.hook_resid_mid", lambda act, hook: act * 2)]):
         ln2(x)
     assert torch.equal(x.detach(), before)
+
+
+def test_resid_mid_edit_keeps_tensor_saved_by_mlp_in_hook(bridge) -> None:
+    tokens = bridge.to_tokens(CLEAN)
+    mid = f"blocks.{LAYER}.hook_resid_mid"
+    _, base = bridge.run_with_cache(tokens, names_filter=mid)
+    use_hook_mlp_in = bridge.cfg.use_hook_mlp_in
+    aux, seen = [], []
+
+    def record_aux_loss(act: torch.Tensor, hook: object) -> None:
+        # Autograd saves act for the square's backward; the activation is not replaced.
+        seen.append(act.detach().clone())
+        aux.append(act.square().mean())
+
+    bridge.set_use_hook_mlp_in(True)
+    try:
+        loss = bridge.run_with_hooks(
+            tokens,
+            return_type="loss",
+            fwd_hooks=[
+                (f"blocks.{LAYER}.hook_mlp_in", record_aux_loss),
+                (mid, lambda act, hook: act + 0.01),
+            ],
+        )
+        (loss + aux[0]).backward()
+    finally:
+        bridge.set_use_hook_mlp_in(use_hook_mlp_in)
+    torch.testing.assert_close(seen[0], base[mid] + 0.01, atol=1e-5, rtol=1e-5)

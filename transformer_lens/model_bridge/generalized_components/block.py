@@ -5,7 +5,7 @@ This module contains the bridge component for transformer blocks.
 from __future__ import annotations
 
 import functools
-from typing import Any, Callable, Dict, List, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional
 
 import torch
 
@@ -14,6 +14,11 @@ from transformer_lens.model_bridge.exceptions import StopAtLayerException
 from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
 )
+
+if TYPE_CHECKING:
+    from transformer_lens.model_bridge.generalized_components.normalization import (
+        NormalizationBridge,
+    )
 
 # Layer-type variant submodule names. Tuple for deterministic iteration order.
 # Extend here when adding new hybrid variant types.
@@ -190,11 +195,11 @@ class BlockBridge(GeneralizedComponent):
             handle = ln1.register_forward_pre_hook(self._capture_pre_ln1)
             self._capture_hook_handles.append(handle)
 
-        # Registered before the hook_mlp_in capture so it records the residual
-        # itself, not a tensor a hook_mlp_in hook returned.
+        # Registered before the hook_mlp_in capture: hook_resid_mid edits the residual
+        # before any hook_mlp_in hook sees (and possibly saves) the tensor.
         resid_mid_norm = self._resid_mid_norm()
         if resid_mid_norm is not None:
-            handle = resid_mid_norm.register_forward_pre_hook(self._capture_resid_mid)
+            handle = resid_mid_norm.register_forward_pre_hook(self._hook_resid_mid)
             self._capture_hook_handles.append(handle)
 
         # hook_mlp_in must capture the MLP-branch entry point: ln2's input on
@@ -215,7 +220,7 @@ class BlockBridge(GeneralizedComponent):
             return None
         return target
 
-    def _resid_mid_norm(self) -> Optional[torch.nn.Module]:
+    def _resid_mid_norm(self) -> Optional[NormalizationBridge]:
         """The norm whose ``hook_in`` is ``hook_resid_mid``; None when the alias points elsewhere."""
         from transformer_lens.model_bridge.generalized_components.normalization import (
             NormalizationBridge,
@@ -230,9 +235,11 @@ class BlockBridge(GeneralizedComponent):
         return norm
 
     # Bound-method hooks (not closures): torch.compile traces them, and deepcopy rebinds them.
-    def _capture_resid_mid(self, module: torch.nn.Module, args: tuple) -> None:
-        if self._in_block_forward and args and isinstance(args[0], torch.Tensor):
-            module._resid_mid_residual = args[0]
+    def _hook_resid_mid(self, _module: torch.nn.Module, args: tuple) -> None:
+        norm = self._resid_mid_norm()
+        if norm is not None and self._in_block_forward and args:
+            if isinstance(args[0], torch.Tensor):
+                norm.hook_resid_mid_in_place(args[0])
 
     def _capture_pre_ln1(self, _module: torch.nn.Module, args: tuple) -> None:
         if args and isinstance(args[0], torch.Tensor):
@@ -300,6 +307,9 @@ class BlockBridge(GeneralizedComponent):
             output = self.original_component(*args, **filtered_kwargs)
         finally:
             object.__setattr__(self, "_in_block_forward", False)
+            resid_mid_norm = self._resid_mid_norm()
+            if resid_mid_norm is not None:
+                resid_mid_norm._resid_mid_hooked = False
             self._clear_attention_capture()
         force_tuple_for_bare_tensor = self._is_standalone_hidden_state_call(args, filtered_kwargs)
         return self._apply_output_hook(
