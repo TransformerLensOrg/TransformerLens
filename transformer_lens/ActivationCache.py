@@ -540,6 +540,13 @@ class ActivationCache:
         """Labels of :meth:`_mixer_stack`'s rows for block ``layer``."""
         return [self._mixer_label(layer, name) for name in self._mixer_out_names(layer)]
 
+    def _pos_embed_in_resid(self) -> bool:
+        """Whether ``hook_pos_embed`` is a residual term: shortformer feeds it to attention only."""
+        if not self.has_pos_embed:
+            return False
+        kind = getattr(getattr(self.model, "cfg", None), "positional_embedding_type", None)
+        return not (isinstance(kind, str) and kind.lower() == "shortformer")
+
     def _decomposition_layer(self, layer: Optional[int]) -> int:
         """``None`` / ``-1`` mean the full stack: the residual entering the unembedding."""
         if layer is None or layer == -1:
@@ -688,7 +695,7 @@ class ActivationCache:
             if self.has_embed:
                 rows = self._input_feature_terms()
                 plan.append(([label for label, _ in rows], lambda: [row for _, row in rows]))
-            if self.has_pos_embed:
+            if self._pos_embed_in_resid():
                 plan.append((["pos_embed"], read("hook_pos_embed")))
         for l in range(layer):
             add_between_block_features(l)
@@ -1058,6 +1065,10 @@ class ActivationCache:
         Decomposes the residual stream input to layer L into a stack of the output of previous
         layers. The sum of these is the input to layer L (plus embedding and pos embedding). This is
         useful for attributing model behaviour to different components of the residual stream
+
+        Shortformer models are the exception for the pos embedding: they add it to the attention
+        query and key inputs only, never to the residual stream, so it is not part of the sum and
+        there is no ``pos_embed`` row even though ``hook_pos_embed`` is cached.
 
         Args:
             layer:
@@ -2114,7 +2125,9 @@ class ActivationCache:
            ``layer > 0``; ``d_mlp`` rows per block with an MLP when
            ``expand_neurons=True``, else one row per MLP output)
         4. ``embed`` (1 row, including any post-embedding runtime multiplier)
-        5. ``pos_embed`` (1 row, if the model has positional embeddings)
+        5. ``pos_embed`` (1 row, if the model has positional embeddings; none on shortformer
+           models, whose positional embeddings go to the attention query and key inputs only
+           and never enter the residual stream)
         6. ``bias`` (1 row, the accumulated layer biases)
 
         ``return_labels=True`` returns a list of strings in the same order, so
@@ -2245,7 +2258,7 @@ class ActivationCache:
                     embed = _project_onto(embed, project_2d)
                 labels.append(label)
                 components.append(embed)
-        if self.has_pos_embed:
+        if self._pos_embed_in_resid():
             pos_embed = pos_slice.apply(self["pos_embed"], -2)[None]
             if ln_folded:
                 pos_embed = _ln_then_project(pos_embed)
