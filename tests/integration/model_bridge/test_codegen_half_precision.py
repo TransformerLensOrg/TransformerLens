@@ -3,7 +3,8 @@
 Loading with ``dtype=`` keeps CodeGen's ``embed_positions`` in fp32, so RoPE
 promotes Q and K. With a cache, HF casts K back to the model dtype before the
 update; the bridge must too, or the cache promotes V and ``out_proj`` gets fp32
-input. Without a cache HF keeps K in fp32, and so must the bridge.
+input. Without a cache HF keeps K in fp32 before transformers 5.24 (from 5.24 it
+casts Q and K back on every call), and so must the bridge.
 """
 
 import copy
@@ -11,6 +12,7 @@ import copy
 import pytest
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, DynamicCache
+from transformers.models.codegen import modeling_codegen
 
 from transformer_lens.model_bridge.sources import build_bridge_from_module
 
@@ -25,6 +27,10 @@ _CONFIG = dict(
     bos_token_id=1,
     eos_token_id=2,
 )
+
+# transformers 5.24 (huggingface/transformers#50965) moved the table to
+# CodeGenModel.rotary_emb and casts the rotated Q and K to the model dtype on every call.
+_HF_524 = hasattr(modeling_codegen, "CodeGenRotaryEmbedding")
 
 # Rounding K to the model dtype or not moves these log-probs by ~2e-3 (bf16) and
 # ~5e-4 (fp16); the bridge reproduces HF's half-precision forward exactly.
@@ -60,7 +66,8 @@ def tokens():
 )
 def test_forward_matches_hf(tokens, dtype, atol, use_cache):
     model, bridge = _build(dtype)
-    assert model.transformer.h[0].attn.embed_positions.dtype == torch.float32
+    owner = model.transformer.rotary_emb if _HF_524 else model.transformer.h[0].attn
+    assert owner.embed_positions.dtype == torch.float32
     with torch.no_grad():
         expected = model(tokens, use_cache=use_cache).logits
         actual = bridge(tokens, use_cache=use_cache)
@@ -85,7 +92,7 @@ def test_cached_decode_step_matches_hf(tokens, dtype):
 
 @pytest.mark.parametrize(
     "use_cache,k_dtype",
-    [(True, torch.bfloat16), (False, torch.float32)],
+    [(True, torch.bfloat16), (False, torch.bfloat16 if _HF_524 else torch.float32)],
     ids=["cached", "uncached"],
 )
 def test_hook_rot_k_shows_the_key_attention_uses(tokens, use_cache, k_dtype):

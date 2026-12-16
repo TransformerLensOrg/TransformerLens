@@ -14,6 +14,8 @@ Optional parameters (may be absent in some CodeGen checkpoints):
 from typing import Any, Callable, Dict, Optional, Tuple, cast
 
 import torch
+import transformers
+from packaging import version
 
 from transformer_lens.conversion_utils.conversion_steps.base_tensor_conversion import (
     BaseTensorConversion,
@@ -24,6 +26,10 @@ from transformer_lens.model_bridge.generalized_components.base import (
 from transformer_lens.model_bridge.generalized_components.joint_qkv_attention import (
     JointQKVAttentionBridge,
 )
+
+# transformers 5.24 (huggingface/transformers#50965) casts the rotated Q and K back to
+# the value dtype on every call; earlier versions cast K only before a cache update.
+_CASTS_ROTATED_QK = version.parse(transformers.__version__).release >= (5, 24)
 
 # ---------------------------------------------------------------------------
 # Rotary helpers — GPT-J / CodeGen style ("rotate_every_two")
@@ -371,9 +377,10 @@ class CodeGenAttentionBridge(JointQKVAttentionBridge):
             else:
                 q = _apply_rotary_pos_emb(q, sin, cos)
                 k = _apply_rotary_pos_emb(k, sin, cos)
-            # The fp32 sin/cos table promotes K, and a cache seeded with fp32 K promotes
-            # V too. HF casts K back only when caching; uncached it stays fp32.
-            if self._kv_cache_from_kwargs(kwargs) is not None:
+            # The fp32 sin/cos table promotes Q and K; a cache seeded with fp32 K promotes V too.
+            if _CASTS_ROTATED_QK:
+                q, k = q.to(v.dtype), k.to(v.dtype)
+            elif self._kv_cache_from_kwargs(kwargs) is not None:
                 k = k.to(v.dtype)
             q, k = self._apply_rotary_hooks(q, k)
 
