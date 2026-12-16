@@ -24,7 +24,7 @@ def bridge():
     ).eval()
 
 
-# With this seed, greedy decoding continues [4, 5, 6] with 6, 6, EOS and never emits EOS
+# With this seed, greedy decoding continues [4, 5, 6] with 6, EOS and never emits EOS
 # from [1, 2, 3].
 EOS = 7
 
@@ -43,8 +43,14 @@ def eos_bridge_and_reference():
     )
     cfg._attn_implementation = "eager"
     with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(4)
         model = GPT2LMHeadModel(cfg).eval()
+        # Re-draw the weights so the greedy outputs above do not depend on the
+        # library's init scheme (GPT-2's changed in huggingface/transformers#47459).
+        torch.manual_seed(360)
+        with torch.no_grad():
+            for param in model.parameters():
+                if param.dim() > 1:
+                    param.normal_(mean=0.0, std=0.02)
     reference = copy.deepcopy(model)
     bridge = build_bridge_from_module(
         model, "GPT2LMHeadModel", hf_config=cfg, tokenizer=None, device="cpu"
