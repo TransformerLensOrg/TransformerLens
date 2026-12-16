@@ -9,6 +9,7 @@ states and masks, Lightning Indexer selections, attention projections, and MoE
 routing/expert outputs.
 """
 
+import warnings
 from typing import Any, Dict, Optional
 
 import torch
@@ -181,7 +182,20 @@ class DeepseekV4CompressorBridge(GeneralizedComponent):
 
         compressed_kv, block_bias = output
         compressed_kv = self.hook_out(compressed_kv)
-        if isinstance(block_bias, torch.Tensor):
+        if isinstance(block_bias, torch.Tensor) and block_bias.dtype == torch.bool:
+            # transformers >= 5.26 returns a visibility mask; hook the bias attention builds from it.
+            bias = torch.zeros_like(block_bias, dtype=compressed_kv.dtype)
+            bias = bias.masked_fill(~block_bias, float("-inf")).unsqueeze(1)
+            bias = self.hook_block_bias(bias)
+            if not ((bias == 0) | (bias == float("-inf"))).all():
+                warnings.warn(
+                    f"A hook on {self.hook_block_bias.name} set values other than 0 and -inf, "
+                    "but transformers >= 5.26 passes attention a visibility mask instead of this "
+                    "bias: entries at 0 stay visible and every other entry is hidden.",
+                    UserWarning,
+                )
+            block_bias = bias.squeeze(1) == 0
+        elif isinstance(block_bias, torch.Tensor):
             block_bias = self.hook_block_bias(block_bias)
         return compressed_kv, block_bias
 

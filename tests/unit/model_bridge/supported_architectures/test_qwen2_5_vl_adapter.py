@@ -56,10 +56,34 @@ class TestQwen2_5_VLComponentMapping:
         """Qwen2.5-VL's tower has rotary (not learned pos) and a gated MLP."""
         tower = adapter.component_mapping["vision_encoder"]
         assert tower.name == "model.visual"
-        assert tower.submodules["pos_embed"].name == "rotary_pos_emb"
         block = tower.submodules["blocks"]
         assert block.submodules["mlp"].submodules["gate"].name == "gate_proj"
         assert adapter.component_mapping["vision_projector"].name == "model.visual.merger"
+
+    def test_vision_rotary_resolves_on_installed_transformers(self, adapter):
+        """transformers 5.26 renamed the tower's rotary_pos_emb to rotary_emb."""
+        from transformers import Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration
+
+        hf_model = Qwen2_5_VLForConditionalGeneration(
+            Qwen2_5_VLConfig(
+                text_config=dict(
+                    vocab_size=64,
+                    hidden_size=32,
+                    intermediate_size=64,
+                    num_hidden_layers=1,
+                    num_attention_heads=2,
+                    num_key_value_heads=1,
+                ),
+                vision_config=dict(
+                    depth=1, hidden_size=16, intermediate_size=32, num_heads=2, out_hidden_size=32
+                ),
+            )
+        )
+        tower = adapter.component_mapping["vision_encoder"]
+        name = f"{tower.name}.{tower.submodules['pos_embed'].name}"
+        rotary = adapter.get_remote_component(hf_model, name)
+        # The class was renamed too (Qwen2_5_VisionRotaryEmbedding in older releases).
+        assert type(rotary).__name__.endswith("VisionRotaryEmbedding")
 
 
 class TestQwen2_5_VLRegistration:
