@@ -92,9 +92,15 @@ class TestDinov2TinyForwardEquivalence:
 class TestDinov2TinyHFDelegation:
     def test_bridges_are_installed_in_the_hf_modules(self, bridge):
         layer = bridge.original_model.encoder.layer[0]
-        # _Dinov2AttentionBridge calls attention.attention and attention.output itself.
-        assert bridge.blocks[0].attn.q is layer.attention.attention.query
-        assert bridge.blocks[0].attn.o is layer.attention.output.dense
+        attention = layer.attention
+        # transformers 5.18 flattened Dinov2Attention; before it, _Dinov2AttentionBridge
+        # calls attention.attention and attention.output itself.
+        if hasattr(attention, "q_proj"):
+            q, o = attention.q_proj, attention.o_proj
+        else:
+            q, o = attention.attention.query, attention.output.dense
+        assert bridge.blocks[0].attn.q is q
+        assert bridge.blocks[0].attn.o is o
         assert bridge.blocks[0].ls1 is layer.layer_scale1
         assert bridge.blocks[0].ls2 is layer.layer_scale2
 

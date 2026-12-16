@@ -33,6 +33,13 @@ BLOCK_HOOKS = {
     "hook_mlp_out": ("layer_scale2", "output"),
     "hook_resid_post": ("", "output"),
 }
+# transformers 5.18 flattened Dinov2Attention into q_proj/k_proj/v_proj/o_proj.
+FLAT_ATTENTION_HOOKS = {
+    "attn.hook_q": ("attention.q_proj", "output"),
+    "attn.hook_k": ("attention.k_proj", "output"),
+    "attn.hook_v": ("attention.v_proj", "output"),
+    "attn.hook_z": ("attention.o_proj", "input"),
+}
 
 
 @pytest.fixture(scope="module", params=MODELS)
@@ -46,6 +53,12 @@ def models(request):
 
 def _path(layer: int, sub: str) -> str:
     return f"encoder.layer.{layer}" + (f".{sub}" if sub else "")
+
+
+def _block_hooks(reference) -> dict[str, tuple[str, str]]:
+    if hasattr(reference.encoder.layer[0].attention, "q_proj"):
+        return {**BLOCK_HOOKS, **FLAT_ATTENTION_HOOKS}
+    return BLOCK_HOOKS
 
 
 @pytest.fixture(scope="module", params=SIZES)
@@ -63,7 +76,11 @@ def outputs(request, models):
 
         return hook
 
-    paths = {_path(i, sub) for i in range(bridge.cfg.n_layers) for sub, _ in BLOCK_HOOKS.values()}
+    paths = {
+        _path(i, sub)
+        for i in range(bridge.cfg.n_layers)
+        for sub, _ in _block_hooks(reference).values()
+    }
     handles = [reference.get_submodule(p).register_forward_hook(record(p)) for p in paths]
     with torch.no_grad():
         reference_out = reference(pixel_values=pixel_values, output_attentions=True)
@@ -88,9 +105,9 @@ class TestDinov2ForwardEquivalence:
 class TestDinov2HookShapes:
     def test_block_hooks_match_hf_modules(self, outputs, models):
         _, cache, _, expected = outputs
-        bridge, _ = models
+        bridge, reference = models
         for i in range(bridge.cfg.n_layers):
-            for hook, (sub, side) in BLOCK_HOOKS.items():
+            for hook, (sub, side) in _block_hooks(reference).items():
                 want = expected[(_path(i, sub), side)]
                 # q/k/v and z are split per head on the bridge side.
                 got = cache[f"blocks.{i}.{hook}"].reshape(want.shape)
