@@ -15,6 +15,16 @@ def bridge():
     return TransformerBridge.boot_transformers(MODEL, device="cpu", dtype=torch.float32)
 
 
+def _with_image_tokens(bridge, tokens):
+    """Append one 512x512 tile's image tokens, which HF checks against the image features
+    (huggingface/transformers#49738)."""
+    config = bridge.original_model.config
+    vision = config.vision_config
+    count = (vision.image_size // vision.patch_size) ** 2 // config.scale_factor**2
+    image = torch.full((tokens.shape[0], count), config.image_token_id, dtype=tokens.dtype)
+    return torch.cat([tokens, image], dim=1)
+
+
 class TestIdefics3BridgeCreation:
     def test_adapter_and_components(self, bridge):
         from transformer_lens.model_bridge.supported_architectures.idefics3 import (
@@ -99,7 +109,7 @@ class TestSiglipVisionLayerHooks:
         torch.manual_seed(0)
         with torch.no_grad():
             bridge(
-                torch.randint(0, bridge.cfg.d_vocab - 10, (1, 8)),
+                _with_image_tokens(bridge, torch.randint(0, bridge.cfg.d_vocab - 10, (1, 8))),
                 pixel_values=torch.randn(1, 1, 3, 512, 512),
             )
 
@@ -132,7 +142,10 @@ class TestSiglipVisionLayerHooks:
             getattr(layer, alias).add_hook(partial(record, name=alias))
         torch.manual_seed(0)
         with torch.no_grad():
-            bridge(sample_tokens, pixel_values=torch.randn(1, 1, 3, 512, 512))
+            bridge(
+                _with_image_tokens(bridge, sample_tokens),
+                pixel_values=torch.randn(1, 1, 3, 512, 512),
+            )
         for alias in self.ALIASES:
             assert alias in fired, f"{alias} never fired"
             assert fired[alias][-1] == bridge.cfg.vision_hidden_size
