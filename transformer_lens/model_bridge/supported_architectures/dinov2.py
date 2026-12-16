@@ -6,6 +6,8 @@ Supports HF `Dinov2Model` and `Dinov2WithRegistersModel` (bare encoders).
 from typing import Any
 
 import torch
+import transformers
+from packaging import version
 
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
@@ -20,10 +22,14 @@ from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
 )
 
+# transformers 5.18 (huggingface/transformers#46266) flattened Dinov2Attention into
+# q_proj/k_proj/v_proj/o_proj and the SwiGLU FFN into gate_proj/up_proj/down_proj.
+_FLAT_LAYOUT = version.parse(transformers.__version__).release >= (5, 18)
+
 
 class _Dinov2BlockBridge(BlockBridge):
-    """Dinov2Encoder passes each layer the hidden states alone and expects a bare tensor
-    back, which the tuple-normalizing heuristic would otherwise wrap."""
+    """Before transformers 5.18 Dinov2Encoder passes each layer the hidden states alone and
+    expects a bare tensor back, which the tuple-normalizing heuristic would otherwise wrap."""
 
     @staticmethod
     def _is_standalone_hidden_state_call(args: tuple, kwargs: dict) -> bool:
@@ -31,18 +37,24 @@ class _Dinov2BlockBridge(BlockBridge):
 
 
 class _Dinov2AttentionBridge(AttentionBridge):
-    """Dinov2Attention drops the weights its inner self-attention returns, so the two
-    halves run here to fire hook_pattern on them."""
+    """Before transformers 5.18 Dinov2Attention drops the weights its inner self-attention
+    returns, so the two halves run here to fire hook_pattern on them."""
 
-    def forward(self, hidden_states: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, **kwargs: Any) -> Any:
         attention: Any = self.original_component
         hidden_states = self.hook_in(hidden_states)
-        context, pattern = attention.attention(hidden_states, **kwargs)
+        if _FLAT_LAYOUT:
+            output, pattern = attention(hidden_states, **kwargs)
+        else:
+            context, pattern = attention.attention(hidden_states, **kwargs)
+            output = attention.output(context, hidden_states)
         # Only eager attention returns the weights, and only post-softmax ones, so
         # hook_attn_scores stays silent.
         if pattern is not None:
             self._fire_post_hoc_hook(self.hook_pattern, pattern, "hook_pattern")
-        return self.hook_out(attention.output(context, hidden_states))
+        output = self.hook_out(output)
+        # From 5.18 Dinov2Layer unpacks (output, weights).
+        return (output, pattern) if _FLAT_LAYOUT else output
 
 
 class Dinov2ArchitectureAdapter(ArchitectureAdapter):
@@ -84,7 +96,9 @@ class Dinov2ArchitectureAdapter(ArchitectureAdapter):
         }
 
         mlp: MLPBridge
-        if swiglu:
+        if swiglu and _FLAT_LAYOUT:
+            mlp = self._gated_mlp()
+        elif swiglu:
             mlp = JointGateUpMLPBridge(
                 name="mlp",
                 config=self.cfg,
@@ -113,12 +127,21 @@ class Dinov2ArchitectureAdapter(ArchitectureAdapter):
                     "attn": _Dinov2AttentionBridge(
                         name="attention",
                         config=self.cfg,
-                        submodules={
-                            "q": LinearBridge(name="attention.query"),
-                            "k": LinearBridge(name="attention.key"),
-                            "v": LinearBridge(name="attention.value"),
-                            "o": LinearBridge(name="output.dense"),
-                        },
+                        submodules=(
+                            {
+                                "q": LinearBridge(name="q_proj"),
+                                "k": LinearBridge(name="k_proj"),
+                                "v": LinearBridge(name="v_proj"),
+                                "o": LinearBridge(name="o_proj"),
+                            }
+                            if _FLAT_LAYOUT
+                            else {
+                                "q": LinearBridge(name="attention.query"),
+                                "k": LinearBridge(name="attention.key"),
+                                "v": LinearBridge(name="attention.value"),
+                                "o": LinearBridge(name="output.dense"),
+                            }
+                        ),
                     ),
                     "ls1": GeneralizedComponent(name="layer_scale1"),
                     "ln2": NormalizationBridge(
