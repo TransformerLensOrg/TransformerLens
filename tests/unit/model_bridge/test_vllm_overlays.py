@@ -1,8 +1,11 @@
 """The vLLM overlays the registry picks for GPT-2 and GPT-NeoX.
 
 vLLM loads these checkpoints by their HF parameter names, so its module tree
-mirrors HF's; a tiny randomly initialized HF model stands in for it here. The
-real engine is checked by ``scripts/vllm_parity_report.py``.
+mirrors HF's; a tiny randomly initialized HF model stands in for it here. One
+exception: from transformers 5.14 on, HF's GPT-NeoX names its unembedding
+``lm_head`` and loads the checkpoint's ``embed_out`` into it (transformers
+#47198), while vLLM keeps the checkpoint's name. The real engine is checked by
+``scripts/vllm_parity_report.py``.
 """
 from __future__ import annotations
 
@@ -97,6 +100,8 @@ def test_capture_modules_output_spec_width(hf_config, model_cls):
 def test_unembed_path_is_the_output_embedding(hf_config, model_cls):
     model = model_cls(hf_config)
     first = _overlay(hf_config).unembed_paths()[0]
+    if first == "embed_out" and not hasattr(model, "embed_out"):
+        first = "lm_head"  # HF's name for it from transformers 5.14 on
     assert resolve_dot_path(model, f"{first}.weight") is model.get_output_embeddings().weight
 
 
