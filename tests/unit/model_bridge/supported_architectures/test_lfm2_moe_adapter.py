@@ -9,6 +9,7 @@ Tests cover:
 """
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -100,13 +101,14 @@ def _fake_attn(layer_idx: int) -> SimpleNamespace:
 
 def _fake_hf_model(pos_emb: object, n_layers: int = 2) -> SimpleNamespace:
     """Stub hf_model exposing everything setup_component_testing walks:
-    - .model.pos_emb                                           -> rotary wiring (lfm2MoE names rotary "pos_emb")
+    - .model.rotary_emb / .model.pos_emb                       -> rotary wiring (pos_emb before transformers 5.26)
     - .config._attn_implementation                             -> top-level eager flip
     - .model.layers[*].self_attn.config._attn_implementation   -> per-layer eager flip
     """
     return SimpleNamespace(
         config=SimpleNamespace(_attn_implementation="sdpa"),
         model=SimpleNamespace(
+            rotary_emb=pos_emb,
             pos_emb=pos_emb,
             layers=[
                 SimpleNamespace(self_attn=_fake_attn(i))
@@ -114,6 +116,27 @@ def _fake_hf_model(pos_emb: object, n_layers: int = 2) -> SimpleNamespace:
                 if layer_types[i] == "full_attention"
             ],
         ),
+    )
+
+
+def _tiny_hf_model() -> Any:
+    """A two-layer Lfm2MoeForCausalLM from the installed transformers."""
+    from transformers import Lfm2MoeConfig, Lfm2MoeForCausalLM
+
+    return Lfm2MoeForCausalLM(
+        Lfm2MoeConfig(
+            vocab_size=64,
+            hidden_size=32,
+            num_hidden_layers=2,
+            layer_types=["conv", "full_attention"],
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            intermediate_size=64,
+            moe_intermediate_size=48,
+            num_experts=4,
+            num_experts_per_tok=2,
+            num_dense_layers=1,
+        )
     )
 
 
@@ -175,8 +198,17 @@ class TestLfm2MoeAdapterComponentMapping:
     ) -> None:
         assert isinstance(adapter.component_mapping["rotary_emb"], RotaryEmbeddingBridge)
 
-    def test_rotary_emb_name(self, adapter: Lfm2MoeArchitectureAdapter) -> None:
-        assert adapter.component_mapping["rotary_emb"].name == "model.pos_emb"
+    def test_rotary_emb_name_resolves_on_installed_transformers(
+        self, adapter: Lfm2MoeArchitectureAdapter
+    ) -> None:
+        """transformers 5.26 renamed Lfm2MoeModel.pos_emb to rotary_emb."""
+        from transformers.models.lfm2_moe.modeling_lfm2_moe import (
+            Lfm2MoeRotaryEmbedding,
+        )
+
+        hf_model = _tiny_hf_model()
+        name = adapter.component_mapping["rotary_emb"].name
+        assert isinstance(adapter.get_remote_component(hf_model, name), Lfm2MoeRotaryEmbedding)
 
     def test_blocks_is_block_bridge(self, adapter: Lfm2MoeArchitectureAdapter) -> None:
         """Sequential attn/conv & MLP requires BlockBridge, not ParallelBlockBridge."""
@@ -438,14 +470,18 @@ class TestLfm2SetupComponentTesting:
     def test_sets_rotary_emb_on_template_attention(
         self, adapter: Lfm2MoeArchitectureAdapter
     ) -> None:
-        rotary_emb = object()
+        """Reads the rotary module of the installed transformers (renamed in 5.26)."""
+        from transformers.models.lfm2_moe.modeling_lfm2_moe import (
+            Lfm2MoeRotaryEmbedding,
+        )
+
         attn_template = adapter.get_generalized_component("blocks.0.attn")
         assert isinstance(attn_template, PositionEmbeddingsAttentionBridge)
         assert attn_template._rotary_emb is None
 
-        adapter.setup_component_testing(_fake_hf_model(rotary_emb))
+        adapter.setup_component_testing(_tiny_hf_model())
 
-        assert attn_template._rotary_emb is rotary_emb
+        assert isinstance(attn_template._rotary_emb, Lfm2MoeRotaryEmbedding)
 
     def test_sets_rotary_emb_on_each_bridge_model_attention(
         self, adapter: Lfm2MoeArchitectureAdapter

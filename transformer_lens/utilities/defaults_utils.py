@@ -74,6 +74,8 @@ class LocallyOverridenDefaults:
         """
         Override default values upon entering the context.
         """
+        # Validate everything before mutating: __exit__ does not run when __enter__ raises,
+        # so a bad later override would leak the earlier ones.
         for property, override in self.overrides.items():
             info = self.values_with_defaults[property]
             if info["skip_overriding"]:
@@ -84,6 +86,11 @@ class LocallyOverridenDefaults:
             assert (
                 override in valid_values  # type: ignore
             ), f"{property} must be one of {valid_values}, but got {override}."
+
+        for property, override in self.overrides.items():
+            info = self.values_with_defaults[property]
+            if info["skip_overriding"]:
+                continue
 
             # Fetch current default and store it to restore later
             default_location = info["default_location"]

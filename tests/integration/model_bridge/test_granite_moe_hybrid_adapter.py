@@ -493,3 +493,24 @@ def test_granite_eager_scan_device_correctness(device):
     assert cache["blocks.0.mixer.hook_ssm_write"].device.type == dev_type
     rel = (eager.cpu() - fused.cpu()).abs().max().item() / max(fused.abs().max().item(), 1e-8)
     assert rel < 1e-4, f"eager vs fused rel diff on {device}: {rel:.2e}"
+
+
+def test_default_position_embedding_type_runs_without_rope(hf_model, tokens):
+    """HF's default position_embedding_type=None builds no rotary_emb, so none is mapped."""
+    cfg = GraniteMoeHybridConfig.from_dict(hf_model.config.to_dict())
+    cfg.position_embedding_type = None
+    model = AutoModelForCausalLM.from_config(cfg).to(torch.float32).eval()
+    reference = copy.deepcopy(model)
+    bridge_config = build_bridge_config_from_hf(
+        cfg, "GraniteMoeHybridForCausalLM", "granitemoehybrid-tiny", torch.float32
+    )
+    adapter = GraniteMoeHybridArchitectureAdapter(bridge_config)
+    bridge = TransformerBridge(model=model, adapter=adapter, tokenizer=_MockTokenizer())
+    try:
+        assert "rotary_emb" not in bridge.adapter.component_mapping
+        with torch.no_grad():
+            torch.testing.assert_close(
+                bridge(tokens), reference(tokens).logits, rtol=1e-5, atol=1e-7
+            )
+    finally:
+        bridge.close()
