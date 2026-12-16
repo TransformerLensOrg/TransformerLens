@@ -913,6 +913,24 @@ def test_shortformer_input_to_embed_round_trip():
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("attn_only", [True, False])
+def test_shortformer_residual_decompositions_leave_out_pos_embed(attn_only):
+    bridge = TransformerBridge.boot_native(_shortformer_cfg(attn_only=attn_only))
+    tokens = torch.tensor([[1, 5, 3, 5, 2, 7], [4, 4, 0, 9, 9, 1]])
+    with torch.no_grad():
+        _, cache = bridge.run_with_cache(tokens)
+    resid_post = cache[f"blocks.{bridge.cfg.n_layers - 1}.hook_resid_post"]
+
+    components, labels = cache.decompose_resid(return_labels=True)
+    assert "pos_embed" not in labels
+    assert "pos_embed" not in cache.decompose_resid_labels()
+    torch.testing.assert_close(components.sum(0), resid_post, atol=1e-5, rtol=1e-4)
+
+    full, full_labels = cache.get_full_resid_decomposition(return_labels=True)
+    assert "pos_embed" not in full_labels
+    torch.testing.assert_close(full.sum(0), resid_post, atol=1e-5, rtol=1e-4)
+
+
 @pytest.mark.parametrize("normalization_type", [None, "LN", "LNPre", "RMS", "RMSPre"])
 @pytest.mark.filterwarnings("ignore:NativeArchitectureAdapter does not support")
 def test_shortformer_compatibility_mode_preserves_predictions(normalization_type):

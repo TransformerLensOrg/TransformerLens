@@ -11,6 +11,9 @@ be text-only-correct but wrong for image runs; attention stays HF-native.
 
 from typing import Any
 
+import transformers
+from packaging import version
+
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
     AttentionBridge,
@@ -27,6 +30,12 @@ from transformer_lens.model_bridge.generalized_components.base import (
 from transformer_lens.model_bridge.generalized_components.qwen3_5_vision_encoder import (
     Qwen3_5VisionBlockBridge,
     Qwen3_5VisionEncoderBridge,
+)
+
+# transformers 5.26 (huggingface/transformers#50537) renamed the vision tower's
+# rotary_pos_emb to rotary_emb.
+_VISION_ROTARY_ATTR = (
+    "rotary_emb" if version.parse(transformers.__version__).release >= (5, 26) else "rotary_pos_emb"
 )
 
 
@@ -61,7 +70,7 @@ class Qwen2_5_VLArchitectureAdapter(ArchitectureAdapter):
                 name="model.visual",
                 config=self.cfg,
                 submodules={
-                    "pos_embed": GeneralizedComponent(name="rotary_pos_emb"),
+                    "pos_embed": GeneralizedComponent(name=_VISION_ROTARY_ATTR),
                     "blocks": Qwen3_5VisionBlockBridge(
                         name="blocks",
                         submodules={
