@@ -15,8 +15,8 @@ cancel (gpt2's folded ``ln_final`` bias makes them differ), so::
 We assert these for ``TransformerBridge``
 (compatibility mode) — the latter is the reason issue #1263 exists.
 
-These tests load gpt2 (cached), so they live in ``integration/`` per
-``tests/AGENTS.md``.
+These tests use cached GPT-2 and a randomly initialized Gemma 2 to cover both
+ordinary logits and the pre-soft-cap attribution convention.
 """
 
 import pytest
@@ -142,6 +142,58 @@ class TestDirectLogitAttributionBridge:
     @pytest.mark.parametrize("unit", ["component", "head"])
     def test_decomposition_reconstructs_logit(self, gpt2_bridge_compat, unit):
         _assert_complete_decomposition(gpt2_bridge_compat, unit)
+
+
+def test_dla_attributes_pre_softcap_logits():
+    import torch
+    from transformers import Gemma2Config, Gemma2ForCausalLM
+
+    from transformer_lens.model_bridge.sources import build_bridge_from_module
+    from transformer_lens.tools.analysis import direct_logit_attribution
+
+    cap = 0.1
+    config = Gemma2Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        query_pre_attn_scalar=8,
+        max_position_embeddings=32,
+        sliding_window=8,
+        final_logit_softcapping=cap,
+    )
+    config._attn_implementation = "eager"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        hf = Gemma2ForCausalLM(config).eval()
+    bridge = build_bridge_from_module(
+        hf, "Gemma2ForCausalLM", hf_config=config, device="cpu", dtype=torch.float32
+    ).eval()
+    bridge.enable_compatibility_mode(center_unembed=False)
+    tokens = torch.tensor([[2, 3, 4, 5]])
+
+    with torch.no_grad():
+        logits, cache = bridge.run_with_cache(tokens)
+        pre_cap = cache["unembed.hook_out"][0, -1]
+        post_cap = logits[0, -1]
+        torch.testing.assert_close(post_cap, cap * torch.tanh(pre_cap / cap))
+        answer, incorrect = int(pre_cap.argmax()), int(pre_cap.argmin())
+        bias_diff = bridge.b_U[answer] - bridge.b_U[incorrect]
+        expected = pre_cap[answer] - pre_cap[incorrect] - bias_diff
+        capped_diff = post_cap[answer] - post_cap[incorrect] - bias_diff
+        assert (expected - capped_diff).abs().item() > 1e-2
+
+        by_prompt = direct_logit_attribution(
+            bridge, tokens, answer_tokens=answer, incorrect_tokens=incorrect
+        )
+        by_cache = direct_logit_attribution(
+            bridge, cache=cache, answer_tokens=answer, incorrect_tokens=incorrect
+        )
+        torch.testing.assert_close(by_prompt.attribution.sum(), expected, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(by_cache.attribution, by_prompt.attribution)
 
 
 class TestDirectLogitAttributionBridgeGuards:

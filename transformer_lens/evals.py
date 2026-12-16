@@ -257,6 +257,12 @@ def evaluate_on_dataset(
     truncate: int = 100,
     device: Optional[Union[str, torch.device]] = None,
 ) -> float:
+    """Mean loss over at most ``truncate`` batches of ``data_loader``.
+
+    ``truncate`` must be a positive integer.
+    """
+    if truncate < 1:
+        raise ValueError(f"truncate must be a positive integer, got {truncate}")
     # Default to the model's device; a hardcoded "cuda" crashes CPU/MPS callers.
     if device is None:
         device = model.cfg.device
@@ -273,7 +279,8 @@ def evaluate_on_dataset(
         loss = model(batch["tokens"].to(device), return_type="loss", **mask_kwargs).mean()
         running_loss += loss.item()
         total += 1
-        if total > truncate:
+        # >= so that `truncate` batches are scored, not truncate + 1.
+        if total >= truncate:
             break
     return running_loss / total
 
@@ -299,8 +306,14 @@ def induction_loss(
     if device is None:
         device = model.cfg.device
     warn_if_mps(device)
-    # Make the repeated sequence
-    first_half_tokens = torch.randint(100, 20000, (batch_size, subseq_len)).to(device)
+    # Sample IDs valid both as inputs and as next-token targets.
+    upper = min(20000, model.cfg.d_vocab)
+    d_vocab_out = getattr(model.cfg, "d_vocab_out", -1)
+    if d_vocab_out > 0:
+        upper = min(upper, d_vocab_out)
+    # Keep at least 100 choices when possible without changing the usual lower bound.
+    lower = min(100, max(0, upper - 100))
+    first_half_tokens = torch.randint(lower, upper, (batch_size, subseq_len)).to(device)
     repeated_tokens = einops.repeat(first_half_tokens, "b p -> b (2 p)")
 
     # Use the provided prepend_bos as an override if it's not None;
