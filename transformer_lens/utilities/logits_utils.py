@@ -96,6 +96,8 @@ def sample_logits(
     Repetition penalty (HuggingFace-style) divides positive logits by the penalty value and multiplies negative logits by it for any token that has appeared in the sequence. A value of 1.0 means no penalty. Values > 1.0 discourage repetition. It must be positive (zero or a negative value raises ValueError). This is applied before temperature scaling.
 
     When ``top_k`` exceeds the vocabulary size it is clamped to the vocabulary size (matching HuggingFace), rather than raising an error.
+
+    Sampling runs in float32, as in HuggingFace, so float16 and bfloat16 logits keep the same top_k and top_p set as float32 scores.
     """
     if freq_penalty < 0:
         # The penalty is applied only when positive, so a negative value would
@@ -119,6 +121,10 @@ def sample_logits(
         return final_logits.argmax(dim=-1)
     else:
         # Sample from the distribution
+
+        # HuggingFace casts the scores to float32 before every warper. In half precision the
+        # top_p softmax underflows tail probabilities, so the cutoff would drop tokens.
+        final_logits = final_logits.to(torch.float32)
 
         # Apply repetition penalty before temperature scaling
         if repetition_penalty != 1.0 and tokens is not None:
@@ -159,5 +165,4 @@ def sample_logits(
             )
             final_logits = final_logits.masked_fill(indices_to_remove, -float("inf"))
 
-        final_logits = final_logits.to(torch.float32)
         return torch.distributions.categorical.Categorical(logits=final_logits).sample()

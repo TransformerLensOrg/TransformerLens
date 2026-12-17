@@ -224,9 +224,8 @@ class TestApplyRepetitionPenalty:
 class TestTopKAndTopPTogether:
     """top_k and top_p set together filter by both, in HuggingFace's order (top_k, then top_p).
 
-    sample_logits applied only top_k and silently dropped top_p, while generate's
-    HuggingFace paths (hf_generate, the stateful fallback) apply both, so one call
-    sampled from different distributions depending on the path.
+    The kept set is read off the logits passed to the sampler and compared with the one
+    HuggingFace's TopKLogitsWarper and TopPLogitsWarper leave, including at an exact top_p cutoff.
     """
 
     @staticmethod
@@ -265,10 +264,9 @@ class TestTopKAndTopPTogether:
     @pytest.mark.parametrize(
         "logits, kwargs",
         [
-            # Reviewer's case: top_k keeps the two tied tokens, whose mass is exactly
-            # top_p each, so HF keeps one of them.
+            # top_k keeps two tied tokens that each hold exactly top_p of the mass: HF keeps one.
             ([[0.0, 0.0, -10.0]], {"top_k": 2, "top_p": 0.5}),
-            # The same exact cutoff with top_p alone.
+            # The same exact cutoff with top_p alone, on two and on four tied tokens.
             ([[1.0, 1.0]], {"top_p": 0.5}),
             ([[0.0, 0.0, 0.0, 0.0]], {"top_p": 0.5}),
         ],
@@ -295,3 +293,54 @@ class TestTopKAndTopPTogether:
         # mass is "at most 1 - top_p"; the most likely token must survive anyway.
         logits = torch.tensor([[2.0, 1.0, 0.0]])
         assert self._kept_tokens(monkeypatch, logits, top_p=1e-8) == {0}
+
+
+class TestHalfPrecisionTopP:
+    """On float16 and bfloat16 logits, the kept set matches HuggingFace's.
+
+    HuggingFace casts the scores to float32 before the temperature, top_k and top_p warpers.
+    A softmax in half precision underflows the tail probabilities to zero, so a cumulative
+    mass cut in half precision drops tail tokens even at top_p=1.0.
+    """
+
+    VOCAB = 50_000
+
+    @staticmethod
+    def _hf_kept(logits, temperature=1.0, top_k=None, top_p=None) -> set[int]:
+        from transformers.generation.logits_process import (
+            TemperatureLogitsWarper,
+            TopKLogitsWarper,
+            TopPLogitsWarper,
+        )
+
+        scores = logits.to(torch.float32)
+        if temperature != 1.0:
+            scores = TemperatureLogitsWarper(temperature)(None, scores)
+        if top_k is not None:
+            scores = TopKLogitsWarper(top_k=top_k)(None, scores)
+        if top_p is not None:
+            scores = TopPLogitsWarper(top_p=top_p)(None, scores)
+        return set(torch.isfinite(scores[0]).nonzero().flatten().tolist())
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("temperature", [1.0, 0.7, 1.5])
+    @pytest.mark.parametrize(
+        "top_k, top_p", [(None, 1.0), (None, 0.9), (None, 0.5), (50, 0.95), (1000, 1.0)]
+    )
+    def test_kept_set_matches_hf(self, monkeypatch, dtype, temperature, top_k, top_p):
+        torch.manual_seed(0)
+        logits = (torch.randn(1, self.VOCAB) * 3).to(dtype)
+        kwargs = {"temperature": temperature, "top_k": top_k, "top_p": top_p}
+
+        kept = TestTopKAndTopPTogether._kept_tokens(monkeypatch, logits, **kwargs)
+
+        assert kept == self._hf_kept(logits, **kwargs)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_top_p_one_keeps_every_token(self, monkeypatch, dtype):
+        torch.manual_seed(0)
+        logits = (torch.randn(1, self.VOCAB) * 3).to(dtype)
+
+        kept = TestTopKAndTopPTogether._kept_tokens(monkeypatch, logits, top_p=1.0)
+
+        assert len(kept) == self.VOCAB
