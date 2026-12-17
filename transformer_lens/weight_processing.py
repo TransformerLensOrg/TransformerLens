@@ -1680,10 +1680,11 @@ class ProcessWeights:
                         b_V_key, new_b_V, cfg, adapter, layer
                     )
                 elif is_split_format and len(b_V.shape) == 1 and len(W_O.shape) == 3:
-                    # Split bias [n_heads * d_head] with W_O already in TL format [n_heads, d_head, d_model]
+                    # Split bias [n_kv_heads * d_head] with W_O already in TL format [n_heads, d_head, d_model]
                     n_heads = cfg.n_heads
                     d_head = cfg.d_head
-                    b_V_reshaped = b_V.reshape(n_heads, d_head)
+                    # One row per KV head; repeated across the query heads below.
+                    b_V_reshaped = b_V.reshape(-1, d_head)
                     if getattr(cfg, "n_key_value_heads", None) is not None:
                         b_V_reshaped = torch.repeat_interleave(
                             b_V_reshaped, dim=0, repeats=cfg.n_heads // cfg.n_key_value_heads
