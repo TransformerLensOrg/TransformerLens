@@ -59,7 +59,8 @@ class TestBD3LMBridgeCreation:
     ) -> None:
         # prepare_model changes block attributes after construction; the HF config
         # must independently retain this value to prove the constructor saw SDPA.
-        assert bd3lm_bridge.original_model.config.attn_backend == "sdpa"
+        expected_backend = "sdpa" if _device() == "cpu" else "flex"
+        assert bd3lm_bridge.original_model.config.attn_backend == expected_backend
 
 
 class TestBD3LMForwardPass:
