@@ -137,3 +137,17 @@ def test_convert_tl_checkpoint_supports_gated_mlp_and_rms_norm():
         f"blocks.{i}.mlp.{part}.bias" for i in range(bridge_cfg.n_layers) for part in ("in", "out")
     }
     _assert_forward_matches(bridge, reference)
+
+
+@pytest.mark.parametrize("variant", ["rotary", "rotary_adjacent"])
+def test_convert_tl_checkpoint_supports_rotary(variant):
+    checkpoint, reference, bridge_cfg = _load(variant)
+    checkpoint = {
+        k: v for k, v in checkpoint.items() if not k.endswith(("rotary_sin", "rotary_cos"))
+    }
+    converted = convert_tl_checkpoint(checkpoint, bridge_cfg)
+    bridge = TransformerBridge.boot_native(bridge_cfg)
+    result = bridge.load_state_dict(converted, strict=True)
+    assert result.missing_keys == []
+    assert result.unexpected_keys == []
+    _assert_forward_matches(bridge, reference)
