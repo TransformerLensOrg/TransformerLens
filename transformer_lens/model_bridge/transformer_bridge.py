@@ -3950,6 +3950,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             chat templates.
         """
         self._ensure_generation_supported("generate")
+        # Match HF generate; with no steps the loop has nothing to concatenate.
+        if max_new_tokens < 1:
+            raise ValueError(f"`max_new_tokens` must be greater than 0, but is {max_new_tokens}.")
 
         # Stateful dispatch is decided after input parsing so we can fall back
         # to hf_generate() for input types the stateful loop doesn't handle.
@@ -4634,6 +4637,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             the uncached loop, as generate() does; custom stopping criteria are unsupported.
         """
         self._ensure_generation_supported("generate_stream")
+        if max_new_tokens < 1:
+            raise ValueError(f"`max_new_tokens` must be greater than 0, but is {max_new_tokens}.")
         if getattr(self.cfg, "is_audio_seq2seq", False):
             raise NotImplementedError(
                 "generate_stream() is not supported for audio seq2seq models yet; use "
