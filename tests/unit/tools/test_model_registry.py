@@ -438,10 +438,10 @@ class TestVerificationHistory:
 
 
 class TestApi:
-    def test_get_unsupported_architectures_orders_by_model_count(
+    def test_get_unsupported_architectures_keeps_relevance_order(
         self, registry_data_dir, monkeypatch
     ):
-        """The gaps report is stored in relevancy order; the API documents model-count order."""
+        """The result is in relevance order (the report order), not model-count order."""
         from transformer_lens.tools.model_registry import api
 
         relevancy_ordered = {
@@ -460,10 +460,13 @@ class TestApi:
         api.clear_cache()
 
         gaps = api.get_unsupported_architectures()
-        assert [g.architecture_id for g in gaps] == ["B", "C", "A"]
+        assert [g.architecture_id for g in gaps] == ["A", "B", "C"]
 
         top_two = api.get_unsupported_architectures(top_n=2)
-        assert [g.architecture_id for g in top_two] == ["B", "C"]
+        assert [g.architecture_id for g in top_two] == ["A", "B"]
+
+        at_least_30 = api.get_unsupported_architectures(min_models=30)
+        assert [g.architecture_id for g in at_least_30] == ["B", "C"]
 
     def test_get_supported_models(self, registry_data_dir, monkeypatch):
         from transformer_lens.tools.model_registry import api
