@@ -825,7 +825,14 @@ class BridgeCore:
                         "return_type='predictions' decodes [MASK] tokens, but this "
                         "tokenizer has no mask token; use return_type='logits' instead."
                     )
-                logprobs = logits[input_ids == self.tokenizer.mask_token_id].log_softmax(dim=-1)
+                mask = input_ids == self.tokenizer.mask_token_id
+                # A prompt with no mask would silently drop out of the decoded result.
+                if not mask.any(dim=-1).all():
+                    raise ValueError(
+                        "return_type='predictions' needs a mask token in every prompt, but a "
+                        "prompt has no mask token; use return_type='logits' instead."
+                    )
+                logprobs = logits[mask].log_softmax(dim=-1)
                 preds = self.tokenizer.decode(logprobs.argmax(dim=-1))
                 if " " in preds:
                     parts = preds.split(" ")
