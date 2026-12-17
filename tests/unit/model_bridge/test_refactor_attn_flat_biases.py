@@ -23,10 +23,14 @@ def _hf_and_bridge(architecture: str, config: Any) -> tuple[Any, Any]:
         torch.manual_seed(0)
         hf_model = AutoModelForCausalLM.from_config(config).eval()
         # HF initialises biases to zero; non-zero ones are what the refactor must carry.
+        # Init-scale Q/K weights give near-uniform attention, where b_Q barely moves the
+        # logits, so scale them up until attention is peaked and each head's bias matters.
         with torch.no_grad():
             for name, param in hf_model.named_parameters():
                 if name.endswith("bias"):
                     param.normal_(std=0.5)
+                elif any(key in name for key in ("q_proj", "k_proj", "query_key_value")):
+                    param.normal_(std=1.0)
     bridge = build_bridge_from_module(
         copy.deepcopy(hf_model), architecture, hf_config=copy.deepcopy(config), device="cpu"
     ).eval()
@@ -58,12 +62,18 @@ def test_refactor_keeps_logits_with_flat_qkv_biases(
     make: Callable[[], tuple[Any, Any]], fold_ln: bool
 ) -> None:
     hf_model, bridge = make()
+    # fold_value_biases would zero b_V before the refactor, so keep it to refactor a real b_V.
     bridge.enable_compatibility_mode(
-        disable_warnings=True, fold_ln=fold_ln, refactor_factored_attn_matrices=True
+        disable_warnings=True,
+        fold_ln=fold_ln,
+        fold_value_biases=False,
+        refactor_factored_attn_matrices=True,
     )
 
     with torch.no_grad():
         expected = hf_model(TOKENS).logits.log_softmax(-1)
         actual = bridge(TOKENS).log_softmax(-1)
 
+    # Heads are distinguishable only through their own biases, so a bias reshaped in the
+    # wrong head order changes the logits.
     torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
