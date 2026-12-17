@@ -6,7 +6,7 @@ organized into a single ProcessWeights class with static methods. These function
 to modify transformer model weights for better interpretability and analysis.
 """
 import re
-from typing import Any, Dict, Optional, Union, overload
+from typing import Any, Dict, Optional, Union, cast, overload
 
 import einops
 import torch
@@ -397,18 +397,9 @@ class ProcessWeights:
             )
 
             # Auto-reshape 1D biases for 3D weights (e.g., OPT)
-            def _reshape_bias_if_needed(bias, weight):
-                if bias is not None and weight is not None:
-                    if len(weight.shape) == 3 and len(bias.shape) == 1:
-                        n_heads = weight.shape[0]
-                        d_head = weight.shape[2]
-                        if bias.shape[0] == n_heads * d_head:
-                            return bias.reshape(n_heads, d_head)
-                return bias
-
-            bq_tensor = _reshape_bias_if_needed(bq_tensor, wq_tensor)
-            bk_tensor = _reshape_bias_if_needed(bk_tensor, wk_tensor)
-            bv_tensor = _reshape_bias_if_needed(bv_tensor, wv_tensor)
+            bq_tensor = ProcessWeights._reshape_bias_per_head(bq_tensor, wq_tensor)
+            bk_tensor = ProcessWeights._reshape_bias_per_head(bk_tensor, wk_tensor)
+            bv_tensor = ProcessWeights._reshape_bias_per_head(bv_tensor, wv_tensor)
 
         return {
             "wq": wq_tensor,
@@ -1912,12 +1903,26 @@ class ProcessWeights:
         return state_dict
 
     @staticmethod
+    def _reshape_bias_per_head(
+        bias: Optional[torch.Tensor], weight: Optional[torch.Tensor]
+    ) -> Optional[torch.Tensor]:
+        """Reshape a flat [n_heads * d_head] bias to [n_heads, d_head] to match a 3D weight.
+
+        Any other bias (None, already per-head, or a weight that isn't 3D) is returned as is.
+        """
+        if bias is not None and weight is not None and weight.dim() == 3 and bias.dim() == 1:
+            n_heads, d_head = weight.shape[0], weight.shape[2]
+            if bias.shape[0] == n_heads * d_head:
+                return bias.reshape(n_heads, d_head)
+        return bias
+
+    @staticmethod
     def _per_head_bias(bias: Optional[torch.Tensor], weight: torch.Tensor) -> torch.Tensor:
         """Return ``bias`` as [n_heads, d_head], zeros if the projection has none."""
-        n_heads, d_head = weight.shape[0], weight.shape[-1]
         if bias is None:
+            n_heads, d_head = weight.shape[0], weight.shape[-1]
             return torch.zeros(n_heads, d_head, dtype=weight.dtype, device=weight.device)
-        return bias.reshape(n_heads, d_head)
+        return cast(torch.Tensor, ProcessWeights._reshape_bias_per_head(bias, weight))
 
     @staticmethod
     def refactor_factored_attn_matrices(

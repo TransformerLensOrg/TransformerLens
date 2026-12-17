@@ -1228,6 +1228,12 @@ def test_refactor_without_fold_ln_preserves_logprobs(architecture):
     )
     hf_config.architectures = [architecture]
     hf_model = AutoModelForCausalLM.from_config(hf_config).to(torch.float64).eval()
+    # from_config zero-initialises biases, which would hide a dropped or misordered one.
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for name, param in hf_model.named_parameters():
+            if name.endswith("bias"):
+                param.normal_(std=0.5)
     tokens = torch.tensor([[1, 2, 3, 4]])
     with torch.no_grad():
         expected = hf_model(tokens).logits.log_softmax(-1)
