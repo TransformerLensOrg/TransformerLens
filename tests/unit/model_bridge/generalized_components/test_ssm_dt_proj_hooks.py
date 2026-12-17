@@ -49,11 +49,21 @@ class _InlineDtMixer(torch.nn.Module):
         self.dt_proj = torch.nn.Linear(RANK, CHANNELS)
         self.other = torch.nn.Linear(RANK, CHANNELS)
 
-    def forward(self, time_step: torch.Tensor, use_other: bool = False, during=None, before=None):
+    def forward(
+        self,
+        time_step: torch.Tensor,
+        use_other: bool = False,
+        during=None,
+        before=None,
+        quantized: bool = False,
+    ):
         if before is not None:
             before()  # as a hook on an earlier submodule of the mixer would
         proj = self.other if use_other else self.dt_proj
-        dt = proj.weight @ time_step.transpose(1, 2)  # [batch, channels, seq]
+        if quantized:  # transformers' branch for quantized weights calls the module
+            dt = (proj(time_step) - proj.bias).transpose(1, 2)
+        else:
+            dt = proj.weight @ time_step.transpose(1, 2)  # [batch, channels, seq]
         return mamba_selective_scan(dt, proj.bias.float(), during=during)
 
 
@@ -173,6 +183,47 @@ def test_route_under_inference_mode_keeps_the_scan_input_bit_exact(monkeypatch) 
     assert seen["out"].shape == (16, 512, CHANNELS)
 
 
+@pytest.mark.parametrize("transform", ["jvp", "jacfwd"])
+@pytest.mark.parametrize("wrt", ["input", "hook_out"])
+def test_route_carries_forward_mode_derivatives(wrt, transform) -> None:
+    """Unedited hooks keep transformers' product, which must still carry jvp tangents."""
+    mixer, reference, dt_proj = _bridged_inline_mixer()
+    time_step = torch.randn(2, 5, RANK)
+    if wrt == "input":
+        primal = time_step
+        expected_fn = reference
+    else:  # the hook returns a tensor with the hooked values and its own tangent
+        # Integers make the product exact, so these values equal the ones hooked under jvp.
+        time_step = torch.randint(-3, 4, (2, 5, RANK)).float()
+        with torch.no_grad():
+            dt_proj.original_component.weight.copy_(torch.randint(-3, 4, (CHANNELS, RANK)))
+        seen: dict = {}
+        dt_proj.hook_out.add_hook(_record(seen, "out"))
+        with torch.no_grad(), route_dt_proj_matmul(mixer, "dt_proj"):
+            mixer(time_step)
+        dt_proj.hook_out.remove_hooks()
+        primal = seen["out"]
+        expected_fn = lambda x: F.softplus(x).transpose(1, 2)  # noqa: E731
+
+    def routed(x):
+        if wrt == "input":
+            inputs = x
+        else:
+            dt_proj.hook_out.add_hook(lambda tensor, hook: x)
+            inputs = time_step
+        with route_dt_proj_matmul(mixer, "dt_proj"):
+            return mixer(inputs)
+
+    if transform == "jvp":
+        tangent = torch.randn_like(primal)
+        got = torch.func.jvp(routed, (primal,), (tangent,))
+        expected = torch.func.jvp(expected_fn, (primal,), (tangent,))
+    else:
+        got = torch.func.jacfwd(routed)(primal)
+        expected = torch.func.jacfwd(expected_fn)(primal)
+    torch.testing.assert_close(got, expected)
+
+
 def test_route_detached_hook_out_stops_the_gradient() -> None:
     mixer, reference, dt_proj = _bridged_inline_mixer()
     dt_proj.hook_out.add_hook(lambda tensor, hook: tensor.detach())
@@ -240,18 +291,26 @@ def test_route_leaves_other_matmuls_alone() -> None:
     assert seen == {}
 
 
-def test_route_ends_at_the_scan() -> None:
+@pytest.mark.parametrize("quantized", [False, True], ids=["inline", "quantized"])
+def test_route_ends_at_the_scan(quantized) -> None:
     mixer, _, dt_proj = _bridged_inline_mixer()
     calls = []
     dt_proj.hook_in.add_hook(lambda tensor, hook: calls.append(hook.name))
     weight = dt_proj.original_component.weight
-    product_in_scan = lambda: weight @ torch.randn(2, RANK, 5)  # noqa: E731
+    modes_before = torch.overrides._get_current_function_mode_stack()
+    modes_in_scan = []
+
+    def in_scan() -> None:
+        modes_in_scan.append(torch.overrides._get_current_function_mode_stack())
+        weight @ torch.randn(2, RANK, 5)
+
     scan_before = sys.modules[__name__].mamba_selective_scan
     with torch.no_grad():
         with route_dt_proj_matmul(mixer, "dt_proj"):
-            mixer(torch.randn(2, 5, RANK), during=product_in_scan)
-        product_in_scan()
+            mixer(torch.randn(2, 5, RANK), during=in_scan, quantized=quantized)
+        in_scan()
     assert len(calls) == 1
+    assert modes_in_scan == [modes_before, modes_before]
     assert sys.modules[__name__].mamba_selective_scan is scan_before
 
 
@@ -324,9 +383,10 @@ def test_route_keeps_concurrent_forwards_apart() -> None:
     assert sys.modules[__name__].mamba_selective_scan is scan_before
 
 
+@pytest.mark.parametrize("quantized", [False, True], ids=["inline", "quantized"])
 @pytest.mark.parametrize("inner", ["same", "other", "unbridged"])
 @pytest.mark.parametrize("start", ["mixer", "dt_proj"])
-def test_route_nested_forward_hooks_only_its_own_product(start, inner) -> None:
+def test_route_nested_forward_hooks_only_its_own_product(start, inner, quantized) -> None:
     """Each nested forward fires its own dt_proj hooks once, at its own depth."""
     mixer, reference, dt_proj = _bridged_inline_mixer()
     bridges = {"outer": dt_proj}
@@ -346,7 +406,7 @@ def test_route_nested_forward_hooks_only_its_own_product(start, inner) -> None:
         if depth == 0:
             depth = 1
             with route_dt_proj_matmul(inner_mixer, "dt_proj"):
-                outputs["inner"] = inner_mixer(time_step)
+                outputs["inner"] = inner_mixer(time_step, quantized=quantized)
             depth = 0
 
     def record(label: str, side: str):
@@ -361,8 +421,9 @@ def test_route_nested_forward_hooks_only_its_own_product(start, inner) -> None:
     scan_before = sys.modules[__name__].mamba_selective_scan
     with torch.no_grad():
         with route_dt_proj_matmul(mixer, "dt_proj"):
-            outputs["outer"] = mixer(time_step, before=run_inner if start == "mixer" else None)
-        expected = reference(time_step)
+            before = run_inner if start == "mixer" else None
+            outputs["outer"] = mixer(time_step, before=before, quantized=quantized)
+        expected = reference(time_step, quantized=quantized)
 
     inner_fired = {
         "same": [(1, "outer", "in"), (1, "outer", "out")],
@@ -493,6 +554,21 @@ def test_hf_mixer_dt_proj_hook_gradients_match_hf(arch, build) -> None:
     torch.testing.assert_close(weight_grad, linear.weight.grad)
     torch.testing.assert_close(grad_out.sum(dim=(0, 1)), linear.bias.grad)
     torch.testing.assert_close(grad_in, grad_out @ linear.weight)
+
+
+@pytest.mark.parametrize("arch,build", HF_MIXERS)
+def test_hf_mixer_jvp_matches_hf(arch, build) -> None:
+    torch.manual_seed(0)
+    hf_module = build().eval()
+    reference = copy.deepcopy(hf_module)
+    bridge = _wire(arch, hf_module)
+
+    x = torch.randn(2, 7, 32)
+    tangent = torch.randn_like(x)
+    out, out_tangent = torch.func.jvp(bridge, (x,), (tangent,))
+    expected, expected_tangent = torch.func.jvp(reference, (x,), (tangent,))
+    torch.testing.assert_close(out, expected, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(out_tangent, expected_tangent)
 
 
 @pytest.mark.parametrize("arch,build", HF_MIXERS)

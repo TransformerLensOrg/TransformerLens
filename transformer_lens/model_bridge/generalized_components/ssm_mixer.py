@@ -10,6 +10,7 @@ from transformer_lens.ActivationCache import ActivationCache
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
+    _ScaledHookGradient,
 )
 from transformer_lens.model_bridge.generalized_components.depthwise_conv1d import (
     hf_forward_globals,
@@ -88,10 +89,9 @@ class _DtProjMatmulMode(TorchFunctionMode):
             routed = routed - bias.to(routed.dtype)[:, None]
         if not _unchanged(hooked_out, before):
             return routed
-        # Values unchanged: keep transformers' product (bit-exact), with gradients through routed.
-        if not routed.requires_grad:
-            return product.detach()
-        return product.detach() + (routed - routed.detach())
+        # Values unchanged: transformers' product (bit-exact), differentiated as routed in
+        # reverse and forward mode (a jvp tangent does not set requires_grad).
+        return _ScaledHookGradient.apply(routed, product.detach(), 1.0)
 
 
 class _DtRoute:
@@ -101,6 +101,13 @@ class _DtRoute:
         self.namespace = namespace
         self.mode = mode
         self.active = False
+
+    def dt_proj_called(self, *_: Any) -> None:
+        """Forward hook on ``dt_proj``: transformers' quantized branch calls the module itself."""
+        routes = _thread_dt_routes()
+        if routes and routes[-1] is self:
+            # Its hooks have run, so the scan can end this route as after the inline product.
+            self.mode.fired = True
 
     def enter(self) -> None:
         self.mode.__enter__()
@@ -194,11 +201,13 @@ def route_dt_proj_matmul(hf_module: Any, dt_proj_attr: str = "dt_proj") -> Itera
     route = _DtRoute(namespace, _DtProjMatmulMode(dt_proj, linear))
     routes = _thread_dt_routes()
     routes.append(route)
+    module_call = dt_proj.register_forward_hook(route.dt_proj_called)
     try:
         route.enter()
         yield
     finally:
         route.leave()
+        module_call.remove()
         routes.remove(route)
         _release_scan_dispatch(namespace, installed)
 
