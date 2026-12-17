@@ -169,16 +169,18 @@ def get_unsupported_architectures(
     min_models: int = 0,
     top_n: Optional[int] = None,
 ) -> list[ArchitectureGap]:
-    """Get a list of unsupported architectures sorted by model count.
+    """Get a list of unsupported architectures sorted by relevance.
 
     Args:
         min_models: Minimum number of models for an architecture to be included.
             Useful for filtering out rare architectures.
-        top_n: Return only the top N architectures by model count.
+        top_n: Return only the top N architectures by relevance.
             If None, returns all matching architectures.
 
     Returns:
-        List of ArchitectureGap objects sorted by total_models (descending)
+        List of ArchitectureGap objects in relevance order (most relevant first), as stored
+        in the gaps report. This is not total model count order: an architecture with fewer
+        models can rank higher on relevance.
 
     Raises:
         DataNotLoadedError: If the architecture gaps data is not available
@@ -194,7 +196,7 @@ def get_unsupported_architectures(
     if min_models > 0:
         gaps = [g for g in gaps if g.total_models >= min_models]
 
-    # Already sorted by total_models descending in the report
+    # Already sorted by relevance in the report
     if top_n is not None:
         gaps = gaps[:top_n]
 
