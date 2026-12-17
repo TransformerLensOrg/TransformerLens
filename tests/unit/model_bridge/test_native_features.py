@@ -142,7 +142,7 @@ def test_attn_scale_one_is_rejected_when_d_head_gt_one():
     cfg = _cfg(d_head=16)
     cfg.use_attn_scale = True
     cfg.attn_scale = 1.0
-    with pytest.raises(ValueError, match="attn_scale=1.0"):
+    with pytest.raises(ValueError, match=r"attn_scale=1\.0.*use_attn_scale=False"):
         TransformerBridge.boot_native(cfg)
 
 
