@@ -138,12 +138,30 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
             "unembed": UnembeddingBridge(name="backbone.output_layer.linear"),
         }
 
-    def prepare_loading(self, model_name: str, model_kwargs: dict) -> None:
-        """Patch BD3LM dynamic class before from_pretrained runs.
+    def _requires_cpu_safe_attention_backend(self) -> bool:
+        """Return whether this load must avoid BD3LM's CUDA-only flex mask path."""
+        selected_device = getattr(self.cfg, "device", None)
+        return not torch.cuda.is_available() or (
+            selected_device is not None and str(selected_device).lower().startswith("cpu")
+        )
 
-        Modeling code has a custom __getattr__ that fails to delegate back
+    def prepare_loading(self, model_name: str, model_kwargs: dict) -> None:
+        """Prepare BD3LM's config and dynamic class before from_pretrained runs.
+
+        The remote DITBackbone constructs its attention mask inside __init__.
+        On CPU, attn_backend must therefore be set to sdpa on the HF config
+        before construction; changing block attributes in prepare_model happens
+        too late to prevent the initial flex mask from touching CUDA.
+
+        Modeling code also has a custom __getattr__ that fails to delegate back
         to PreTrainedModel, raising AttributeError on all_tied_weights_keys.
         """
+        if self._requires_cpu_safe_attention_backend():
+            hf_config = model_kwargs.get("config")
+            if hf_config is not None:
+                setattr(hf_config, "attn_backend", "sdpa")
+            setattr(self.cfg, "attn_backend", "sdpa")
+
         # Best-effort: never block loading if the dynamic module is missing/modified.
         model_class = force_import_remote_class(
             model_name,
@@ -174,7 +192,7 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
 
         # Fix attention backend for CPU and ensure mask is on a real device
         if hasattr(hf_model, "backbone"):
-            if not torch.cuda.is_available():
+            if self._requires_cpu_safe_attention_backend():
                 backend = "sdpa"
                 setattr(self.cfg, "attn_backend", "sdpa")
                 for b in hf_model.backbone.blocks:
