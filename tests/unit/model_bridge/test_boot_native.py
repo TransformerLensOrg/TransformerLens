@@ -1206,6 +1206,20 @@ class TestAttnScoresHook:
         uniform = torch.tril(torch.ones(seq, seq)) / torch.arange(1, seq + 1).unsqueeze(-1)
         torch.testing.assert_close(pattern, uniform.expand_as(pattern))
 
+    def test_pattern_is_softmax_of_hook_scores_with_finite_masked_entries(self):
+        bridge = self._bridge()
+        tokens = torch.tensor([[1, 2, 3, 4]])
+
+        def zero(scores, hook=None):
+            return torch.zeros_like(scores)
+
+        with bridge.hooks(fwd_hooks=[("blocks.0.attn.hook_attn_scores", zero)]):
+            _, cache = bridge.run_with_cache(tokens)
+        pattern = cache["blocks.0.attn.hook_pattern"]
+        seq = tokens.shape[1]
+        torch.testing.assert_close(pattern, torch.full_like(pattern, 1.0 / seq))
+        torch.testing.assert_close(pattern.sum(dim=-1), torch.ones(pattern.shape[:-1]))
+
     def test_observe_only_stays_bit_exact_and_fires_once(self):
         bridge = self._bridge()
         tokens = torch.tensor([[1, 2, 3, 4]])

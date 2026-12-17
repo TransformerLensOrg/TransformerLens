@@ -349,7 +349,7 @@ class NativeAttention(nn.Module):
         pattern = F.softmax(scores, dim=-1)
         # Fully masked padding queries softmax to NaN; overwrite masked entries
         # so those rows contribute a zero attention update instead of poisoning later layers.
-        pattern = pattern.masked_fill(block_mask, 0.0)
+        pattern = pattern.masked_fill(torch.isneginf(scores).all(dim=-1, keepdim=True), 0.0)
         if pattern_fn is not None:
             pattern = pattern_fn(pattern)
 
