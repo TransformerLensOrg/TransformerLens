@@ -1335,6 +1335,7 @@ class JacobianLens:
         *,
         alpha: float = 4.0,
         positions: Optional[Sequence[int]] = None,
+        attention_mask: Optional[torch.Tensor] = None,
     ) -> List[Tuple[str, Any]]:
         """Hooks that steer the residual stream along a token's J-lens vector.
 
@@ -1349,10 +1350,10 @@ class JacobianLens:
         magnitude above typical positions — do not inflate the scale.
 
         The median is taken over the steered positions of each sequence, so a
-        sequence's scale does not depend on the other rows in the batch. With
-        ``positions=None`` it covers every position the hook sees, padding
-        included, so a padded row's scale can differ from the same prompt run
-        unpadded; pass ``positions`` to restrict it.
+        sequence's scale does not depend on the other rows in the batch. Pass
+        the batch's ``attention_mask`` to keep padding out of it; without one,
+        pad positions enter a padded row's median and its scale can differ from
+        the same prompt run unpadded.
 
         Args:
             model: The model the hooks will run on.
@@ -1363,12 +1364,24 @@ class JacobianLens:
                 stream by roughly its own magnitude.
             positions: Chunk-local positions to steer (negative indices allowed
                 and normalized on every hook invocation). Defaults to all.
+            attention_mask: ``[batch, pos]`` mask of the input tokens, ``1`` for
+                real tokens and ``0`` for padding, e.g. from
+                :func:`~transformer_lens.utilities.tokenize_utils.get_attention_mask`.
+                Pad positions are left out of each row's median (they are still
+                steered). During generation, positions past the mask are the
+                generated tokens and count as real, and a chunk shorter than the
+                mask is a KV-cached step that holds only generated tokens.
 
         Returns:
             ``[(hook_name, fn), ...]`` for ``model.hooks(fwd_hooks=...)`` or
             ``model.run_with_hooks(fwd_hooks=...)``.
         """
         self.validate_model(model)
+        if attention_mask is not None and attention_mask.dim() != 2:
+            raise ValueError(
+                f"attention_mask must be [batch, pos], got shape {tuple(attention_mask.shape)}"
+            )
+        prompt_mask = None if attention_mask is None else attention_mask.bool()
         hooks = []
         for layer in [_normalize_layer(layer, model.cfg.n_layers) for layer in layers]:
             direction = self.lens_vectors(model, token, layer)[0]
@@ -1378,14 +1391,20 @@ class JacobianLens:
             def transform(
                 selected: Float[torch.Tensor, "batch pos d_model"],
                 positions: List[int],
+                chunk_len: int,
                 unit: torch.Tensor = unit,
                 device_units: Dict[torch.device, torch.Tensor] = device_units,
             ) -> Float[torch.Tensor, "batch pos d_model"]:
                 local_unit = _cached_on_device(unit, device_units, selected.device)
                 # Per sequence: one scale pooled over the batch would make a prompt's steering
                 # depend on its batch companions.
-                scale = alpha * selected.float().norm(dim=-1).median(dim=1).values[:, None, None]
-                return selected.float() + scale * local_unit
+                norms = selected.float().norm(dim=-1)
+                if prompt_mask is not None:
+                    real = _real_token_mask(prompt_mask, norms.shape[0], chunk_len, positions)
+                    norms = norms.masked_fill(~real.to(norms.device), float("nan"))
+                # A row whose steered positions are all padding gets no steering.
+                median = norms.nanmedian(dim=1).values.nan_to_num(0.0)
+                return selected.float() + alpha * median[:, None, None] * local_unit
 
             hooks.append(
                 (
@@ -1432,6 +1451,7 @@ class JacobianLens:
             def transform(
                 selected: Float[torch.Tensor, "batch pos d_model"],
                 positions: List[int],
+                chunk_len: int,
                 basis: torch.Tensor = basis,
                 device_bases: Dict[torch.device, torch.Tensor] = device_bases,
             ) -> Float[torch.Tensor, "batch pos d_model"]:
@@ -1534,6 +1554,7 @@ class JacobianLens:
             def transform(
                 selected: Float[torch.Tensor, "batch pos d_model"],
                 positions: List[int],
+                chunk_len: int,
                 basis: torch.Tensor = basis,
                 pinv: torch.Tensor = pinv,
                 clamped: Optional[torch.Tensor] = clamped,
@@ -1669,6 +1690,7 @@ class JacobianLens:
             def transform(
                 selected: Float[torch.Tensor, "batch pos d_model"],
                 positions: List[int],
+                chunk_len: int,
                 layer: int = layer,
                 dictionary: torch.Tensor = dictionary,
             ) -> Float[torch.Tensor, "batch pos d_model"]:
@@ -2042,11 +2064,11 @@ def _unit_rows(vectors: torch.Tensor, *, layer: int) -> torch.Tensor:
 
 
 def _make_intervention_hook(
-    transform: Callable[[torch.Tensor, List[int]], torch.Tensor],
+    transform: Callable[[torch.Tensor, List[int], int], torch.Tensor],
     positions: Optional[Sequence[int]],
     d_model: int,
 ) -> Callable[..., torch.Tensor]:
-    """Apply ``transform(selected, positions)`` with shared position/dtype/device hardening."""
+    """Apply ``transform(selected, positions, chunk_len)`` with shared position/dtype/device hardening."""
     requested = None if positions is None else tuple(positions)
     if requested == ():
         raise ValueError("positions must contain at least one index")
@@ -2058,7 +2080,7 @@ def _make_intervention_hook(
         _validate_residual_activation(activation, d_model=d_model, hook_name=hook_name)
         normalized = _normalize_positions(requested, activation.shape[1])
         selected = activation if requested is None else activation[:, normalized, :]
-        transformed = transform(selected, normalized)
+        transformed = transform(selected, normalized, activation.shape[1])
         if transformed.shape != selected.shape:
             raise ValueError(
                 f"intervention returned shape {tuple(transformed.shape)}, "
@@ -2072,6 +2094,24 @@ def _make_intervention_hook(
         return output
 
     return hook_fn
+
+
+def _real_token_mask(
+    prompt_mask: torch.Tensor, batch: int, chunk_len: int, positions: List[int]
+) -> torch.Tensor:
+    """Which of a chunk's ``positions`` hold real tokens, given the prompt's attention mask."""
+    if prompt_mask.shape[0] != batch:
+        raise ValueError(
+            f"attention_mask has {prompt_mask.shape[0]} rows but the activation has {batch}"
+        )
+    prompt_len = prompt_mask.shape[1]
+    if chunk_len < prompt_len:
+        # A KV-cached generation step: the chunk holds only generated tokens.
+        return torch.ones(batch, len(positions), dtype=torch.bool, device=prompt_mask.device)
+    # Positions past the prompt are generated tokens, which are real.
+    full = torch.ones(batch, chunk_len, dtype=torch.bool, device=prompt_mask.device)
+    full[:, :prompt_len] = prompt_mask
+    return full[:, positions]
 
 
 def _distinct_ids(
