@@ -286,14 +286,18 @@ class NativeAttention(nn.Module):
         mask = torch.triu(torch.ones(cfg.n_ctx, cfg.n_ctx, dtype=torch.bool), diagonal=1)
         self.register_buffer("causal_mask", mask, persistent=False)
 
-        # attn_scale=1.0 reads like "standard scaling" but is "divide by 1" —
-        # i.e. unscaled scores, which saturate softmax for d_head>1.
-        if cfg.use_attn_scale and cfg.attn_scale > 0:
+        # use_attn_scale=False is the way to opt out of scaling. attn_scale=1.0 reads
+        # like "standard scaling" but also means unscaled scores, so it is rejected
+        # for d_head>1 to catch that misreading.
+        if not cfg.use_attn_scale:
+            scale = 1.0
+        elif cfg.attn_scale > 0:
             if self.d_head > 1 and math.isclose(cfg.attn_scale, 1.0, abs_tol=1e-9):
                 raise ValueError(
                     f"attn_scale=1.0 with d_head={self.d_head} (>1) is unscaled "
-                    f"attention; softmax will saturate. For standard scaling "
-                    f"leave attn_scale at -1 (sentinel for sqrt(d_head))."
+                    f"attention. To use unscaled attention, set use_attn_scale=False. "
+                    f"For standard scaling, leave attn_scale at -1 (sentinel for "
+                    f"sqrt(d_head))."
                 )
             scale = cfg.attn_scale
         else:
