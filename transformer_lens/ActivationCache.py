@@ -460,6 +460,13 @@ class ActivationCache:
         mlp = block._modules.get("mlp") if isinstance(block._modules, dict) else None
         return cls._mlp_contribution_scale(block) * getattr(mlp, "_neuron_contribution_scale", 1.0)
 
+    @staticmethod
+    def _apply_layer_scale(weight: torch.Tensor, block: Any, name: str) -> torch.Tensor:
+        """``weight`` times ``block.<name>``, the per-channel scale (LayerScale, as in DINOv2)
+        HF applies to a sublayer's output before the residual add; unchanged without one."""
+        scale = getattr(block, name, None)
+        return weight if scale is None else weight * scale
+
     def _has_mlp(self, layer: int) -> bool:
         """Whether block ``layer`` writes an MLP output separate from its mixer."""
         from transformer_lens.model_bridge.generalized_components.block import (
@@ -1188,7 +1195,8 @@ class ActivationCache:
                 continue
 
             z = self[("z", layer, "attn")]
-            weights = self.model.blocks[layer].attn.W_O
+            block = self.model.blocks[layer]
+            weights = self._apply_layer_scale(block.attn.W_O, block, "attn_layer_scale")
             if z.dtype != weights.dtype:
                 # Preserve broadcast promotion for caches collected under autocast.
                 dtype = torch.promote_types(z.dtype, weights.dtype)
@@ -1670,7 +1678,7 @@ class ActivationCache:
         self._check_neurons_expandable(layer, f"Read blocks.{layer}.hook_mlp_out instead.")
         neuron_acts = self[("post", layer, "mlp")]
         block = self.model.blocks[layer]
-        W_out = block.mlp.W_out
+        W_out = self._apply_layer_scale(block.mlp.W_out, block, "mlp_layer_scale")
         contribution_scale = self._neuron_contribution_scale(block)
         if pos_slice is not None:
             # Note - order is important, as Slice.apply *may* collapse a dimension, so this ensures
@@ -1785,7 +1793,8 @@ class ActivationCache:
             if not self._has_mlp(l):
                 continue
             block = self.model.blocks[l]
-            W_out_l = block.mlp.W_out  # [d_mlp, d_model]
+            # [d_mlp, d_model]
+            W_out_l = self._apply_layer_scale(block.mlp.W_out, block, "mlp_layer_scale")
             contribution_scale = self._neuron_contribution_scale(block)
             post = self._post_norm_map(l, "ln2_post", pos_slice)
             if post is not None:

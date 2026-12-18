@@ -1,5 +1,5 @@
 {
-  "last_updated": "2026-11-28T05:51:18.906866",
+  "last_updated": "2026-12-07T03:57:15.720223",
   "records": [
     {
       "model_id": "Macropodus/macbert4mdcspell_v1",
@@ -42273,6 +42273,66 @@
       "transformerlens_version": "0.0.0",
       "prompt_profile": "chat",
       "p4_scoring_version": 2,
+      "notes": "Full verification completed",
+      "invalidated": false,
+      "invalidation_reason": null
+    },
+    {
+      "model_id": "facebook/dinov2-small",
+      "architecture_id": "Dinov2Model",
+      "verified_date": "2026-12-07",
+      "verified_by": "verify_models",
+      "transformerlens_version": "0.0.0",
+      "prompt_profile": null,
+      "p4_scoring_version": null,
+      "notes": "Full verification completed",
+      "invalidated": false,
+      "invalidation_reason": null
+    },
+    {
+      "model_id": "facebook/dinov2-base",
+      "architecture_id": "Dinov2Model",
+      "verified_date": "2026-12-07",
+      "verified_by": "verify_models",
+      "transformerlens_version": "0.0.0",
+      "prompt_profile": null,
+      "p4_scoring_version": null,
+      "notes": "Full verification completed",
+      "invalidated": false,
+      "invalidation_reason": null
+    },
+    {
+      "model_id": "facebook/dinov2-with-registers-small",
+      "architecture_id": "Dinov2WithRegistersModel",
+      "verified_date": "2026-12-07",
+      "verified_by": "verify_models",
+      "transformerlens_version": "0.0.0",
+      "prompt_profile": null,
+      "p4_scoring_version": null,
+      "notes": "Full verification completed",
+      "invalidated": false,
+      "invalidation_reason": null
+    },
+    {
+      "model_id": "facebook/dinov2-with-registers-base",
+      "architecture_id": "Dinov2WithRegistersModel",
+      "verified_date": "2026-12-07",
+      "verified_by": "verify_models",
+      "transformerlens_version": "0.0.0",
+      "prompt_profile": null,
+      "p4_scoring_version": null,
+      "notes": "Full verification completed",
+      "invalidated": false,
+      "invalidation_reason": null
+    },
+    {
+      "model_id": "facebook/webssl-dino300m-full2b-224",
+      "architecture_id": "Dinov2Model",
+      "verified_date": "2026-12-07",
+      "verified_by": "verify_models",
+      "transformerlens_version": "0.0.0",
+      "prompt_profile": null,
+      "p4_scoring_version": null,
       "notes": "Full verification completed",
       "invalidated": false,
       "invalidation_reason": null
