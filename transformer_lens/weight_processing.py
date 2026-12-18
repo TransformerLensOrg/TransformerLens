@@ -2023,6 +2023,13 @@ class ProcessWeights:
             b_Q = ProcessWeights._per_head_bias(b_Q, W_Q)
             b_K = ProcessWeights._per_head_bias(b_K, W_K)
 
+            # Adapters without a bias conversion (e.g. OPT, Bloom) keep HF's flat
+            # [n_heads * d_head] layout; the refactor works per head.
+            if b_Q.ndim == 1:
+                b_Q = b_Q.reshape(W_Q.shape[0], W_Q.shape[2])
+            if b_K.ndim == 1:
+                b_K = b_K.reshape(W_K.shape[0], W_K.shape[2])
+
             W_Q_eff = torch.cat([W_Q, b_Q[:, None, :]], dim=1)
             W_K_eff = torch.cat([W_K, b_K[:, None, :]], dim=1)
 
@@ -2065,8 +2072,9 @@ class ProcessWeights:
             if b_O is None:
                 b_O = torch.zeros(W_O.shape[-1], dtype=W_O.dtype, device=W_O.device)
 
+            b_V_heads = b_V.reshape(W_V.shape[0], W_V.shape[2]) if b_V.ndim == 1 else b_V
             # Add singleton dimension for broadcasting
-            b_V_expanded = einops.rearrange(b_V, "head_index d_head -> head_index d_head 1")
+            b_V_expanded = einops.rearrange(b_V_heads, "head_index d_head -> head_index d_head 1")
 
             b_V_times_W_O = b_V_expanded * W_O
 
