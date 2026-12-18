@@ -19,6 +19,7 @@ VISION_ARCHS = [
     "ViTForImageClassification",
     "ViTModel",
     "DeiTForImageClassification",
+    "DeiTForImageClassificationWithTeacher",
 ]
 
 
