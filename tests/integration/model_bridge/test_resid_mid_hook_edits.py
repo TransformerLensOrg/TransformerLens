@@ -164,3 +164,41 @@ def test_resid_mid_edit_keeps_tensor_saved_by_mlp_in_hook(bridge) -> None:
     finally:
         bridge.set_use_hook_mlp_in(use_hook_mlp_in)
     torch.testing.assert_close(seen[0], base[mid] + 0.01, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("mlp_in_hook", ["replace", "backward"])
+def test_resid_mid_edit_does_not_depend_on_mlp_in_hooks(bridge, mlp_in_hook: str) -> None:
+    tokens = bridge.to_tokens(CLEAN)
+    mid, mlp_in = f"blocks.{LAYER}.hook_resid_mid", f"blocks.{LAYER}.hook_mlp_in"
+    steer = (mid, lambda act, hook: act + 1.0)
+    use_hook_mlp_in = bridge.cfg.use_hook_mlp_in
+
+    bridge.set_use_hook_mlp_in(True)
+    try:
+        expected = bridge.run_with_hooks(tokens, fwd_hooks=[steer])
+        if mlp_in_hook == "replace":
+            hooks = dict(fwd_hooks=[(mlp_in, lambda act, hook: act.clone()), steer])
+        else:
+            hooks = dict(fwd_hooks=[steer], bwd_hooks=[(mlp_in, lambda grad, hook: None)])
+        actual = bridge.run_with_hooks(tokens, **hooks)
+    finally:
+        bridge.set_use_hook_mlp_in(use_hook_mlp_in)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("how", ["forward", "forward_pre"])
+def test_torch_hook_edit_reaches_resid_post(bridge, how: str) -> None:
+    tokens = bridge.to_tokens(CLEAN)
+    mid = f"blocks.{LAYER}.hook_resid_mid"
+    expected = bridge.run_with_hooks(tokens, fwd_hooks=[(mid, lambda act, hook: act + 1.0)])
+
+    point = bridge.blocks[LAYER].ln2.hook_in
+    if how == "forward":
+        handle = point.register_forward_hook(lambda module, args, output: output + 1.0)
+    else:
+        handle = point.register_forward_pre_hook(lambda module, args: (args[0] + 1.0,))
+    try:
+        actual = bridge(tokens)
+    finally:
+        handle.remove()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)

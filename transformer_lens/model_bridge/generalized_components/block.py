@@ -195,12 +195,7 @@ class BlockBridge(GeneralizedComponent):
             handle = ln1.register_forward_pre_hook(self._capture_pre_ln1)
             self._capture_hook_handles.append(handle)
 
-        # Registered before the hook_mlp_in capture: hook_resid_mid edits the residual
-        # before any hook_mlp_in hook sees (and possibly saves) the tensor.
-        resid_mid_norm = self._resid_mid_norm()
-        if resid_mid_norm is not None:
-            handle = resid_mid_norm.register_forward_pre_hook(self._hook_resid_mid)
-            self._capture_hook_handles.append(handle)
+        self._wire_resid_mid_hook()
 
         # hook_mlp_in must capture the MLP-branch entry point: ln2's input on
         # pre-norm blocks, the MLP's own input on post-norm blocks (where ln2
@@ -211,6 +206,17 @@ class BlockBridge(GeneralizedComponent):
             self._capture_hook_handles.append(handle)
 
         self._capture_hooks_wired = True
+
+    def _wire_resid_mid_hook(self) -> None:
+        """Run ``hook_resid_mid`` from a pre-hook on the norm it aliases.
+
+        Call before registering the ``hook_mlp_in`` capture: ``hook_resid_mid`` must edit
+        the residual before any ``hook_mlp_in`` hook sees (and possibly saves) the tensor.
+        """
+        resid_mid_norm = self._resid_mid_norm()
+        if resid_mid_norm is not None:
+            handle = resid_mid_norm.register_forward_pre_hook(self._hook_resid_mid)
+            self._capture_hook_handles.append(handle)
 
     def _mlp_in_capture_target(self) -> Optional[torch.nn.Module]:
         """The submodule whose input feeds ``hook_mlp_in``; None when the block has none."""
@@ -274,6 +280,19 @@ class BlockBridge(GeneralizedComponent):
         if isinstance(attn, AttentionBridge):
             attn._captured_pre_ln_residual = None
 
+    def _run_original_block(self, *args: Any, **kwargs: Any) -> Any:
+        """Call the HF block with ``hook_resid_mid`` edits on, then drop per-call state."""
+        assert self.original_component is not None
+        object.__setattr__(self, "_in_block_forward", True)
+        try:
+            return self.original_component(*args, **kwargs)
+        finally:
+            object.__setattr__(self, "_in_block_forward", False)
+            resid_mid_norm = self._resid_mid_norm()
+            if resid_mid_norm is not None:
+                resid_mid_norm._resid_mid_hooked = False
+            self._clear_attention_capture()
+
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         """Forward pass through the block bridge.
 
@@ -302,15 +321,7 @@ class BlockBridge(GeneralizedComponent):
         # This prevents errors when passing encoder-specific params to decoder-only models
         filtered_kwargs = self._filter_kwargs_for_forward(kwargs, len(args))
 
-        object.__setattr__(self, "_in_block_forward", True)
-        try:
-            output = self.original_component(*args, **filtered_kwargs)
-        finally:
-            object.__setattr__(self, "_in_block_forward", False)
-            resid_mid_norm = self._resid_mid_norm()
-            if resid_mid_norm is not None:
-                resid_mid_norm._resid_mid_hooked = False
-            self._clear_attention_capture()
+        output = self._run_original_block(*args, **filtered_kwargs)
         force_tuple_for_bare_tensor = self._is_standalone_hidden_state_call(args, filtered_kwargs)
         return self._apply_output_hook(
             output, force_tuple_for_bare_tensor=force_tuple_for_bare_tensor

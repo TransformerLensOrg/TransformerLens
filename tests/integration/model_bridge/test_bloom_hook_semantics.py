@@ -133,3 +133,19 @@ def test_compatibility_mode_preserves_residual_semantics() -> None:
             cache[f"blocks.{layer}.hook_resid_post"],
             cache[f"blocks.{layer}.hook_resid_mid"] + cache[f"blocks.{layer}.hook_mlp_out"],
         )
+
+
+def test_resid_mid_replacement_reaches_resid_post(bloom_bridge: TransformerBridge) -> None:
+    """An edit returned from hook_resid_mid must move the stream, not only the MLP input."""
+    tokens = bloom_bridge.to_tokens("The capital of France is Paris.")
+    mid = "blocks.0.hook_resid_mid"
+
+    with torch.no_grad():
+        _, base = bloom_bridge.run_with_cache(tokens)
+        with bloom_bridge.hooks(fwd_hooks=[(mid, lambda tensor, hook: tensor + 1.0)]):
+            _, steered = bloom_bridge.run_with_cache(tokens)
+
+    torch.testing.assert_close(steered[mid], base[mid] + 1.0)
+    torch.testing.assert_close(
+        steered["blocks.0.hook_resid_post"], steered[mid] + steered["blocks.0.hook_mlp_out"]
+    )

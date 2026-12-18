@@ -127,7 +127,15 @@ class NormalizationBridge(GeneralizedComponent):
         as well as the MLP's.
         """
         hook_in = self.hook_in
-        if not (hook_in.fwd_hooks or hook_in.bwd_hooks):
+        # torch's own registries, so hooks attached without HookPoint.add_hook count too.
+        if not (
+            hook_in._forward_hooks
+            or hook_in._forward_pre_hooks
+            or hook_in._backward_hooks
+            or hook_in._backward_pre_hooks
+            or module_hooks._global_forward_hooks
+            or module_hooks._global_forward_pre_hooks
+        ):
             return
         residual.copy_(hook_in(residual.clone()))
         self._resid_mid_hooked = True
