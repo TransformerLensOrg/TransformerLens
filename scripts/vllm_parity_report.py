@@ -15,8 +15,9 @@ the fireable capture points the vLLM driver OFFERS (``driver.supported_hook_poin
 Non-fireable points (fused attention pattern/scores/rope, unembed) are withheld and
 reported, not compared. A final-position argmax agreement check sanity-checks logits.
 
-GPU-ONLY: requires a CUDA device and a working ``vllm`` install (pinned build). This is
-NOT a CPU/per-PR CI job — it SKIPs cleanly when vLLM or a GPU is unavailable.
+Runs on a CUDA device with the pinned ``vllm`` build. Without one it runs on vLLM's CPU
+build if that is the installed ``vllm`` (as ``.github/workflows/vllm-cpu.yml`` does; that
+checks capture, not CUDA graphs or GPU kernel numerics), and otherwise SKIPs cleanly.
 
 Run:  uv run python scripts/vllm_parity_report.py
 Env:  TL_PARITY_MODELS="id1,id2,..."  overrides the model list.
@@ -25,6 +26,8 @@ Env:  TL_PARITY_MODELS="id1,id2,..."  overrides the model list.
                                       same PASS bar as TP=1 (needs >= TP GPUs).
       TL_PARITY_PP=2                  boot vLLM with pipeline_parallel_size=2
                                       (needs >= TP*PP GPUs).
+      TL_PARITY_STRICT=1              exit non-zero on any SKIP too (CI: a model that
+                                      did not run is not a pass).
 """
 from __future__ import annotations
 
@@ -33,6 +36,7 @@ import json
 import os
 import sys
 import warnings
+from typing import Any
 
 warnings.filterwarnings("ignore")
 
@@ -63,6 +67,12 @@ RTOL = float(os.environ.get("TL_VLLM_RTOL", "2e-2"))
 REL_BAND = float(os.environ.get("TL_VLLM_REL", "2e-3"))
 TP = int(os.environ.get("TL_PARITY_TP", "1"))
 PP = int(os.environ.get("TL_PARITY_PP", "1"))
+STRICT = os.environ.get("TL_PARITY_STRICT") == "1"
+# The preflight admits a CUDA-less run only on vLLM's CPU build.
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+# vLLM's CPU build reads gpu_memory_utilization as a share of host RAM per worker; 1 GiB of KV
+# cache holds max_model_len=2048 for every default model and fits a small CI runner.
+CPU_BOOT_KWARGS: dict[str, Any] = {"kv_cache_memory_bytes": 1 << 30} if DEVICE == "cpu" else {}
 
 # vLLM capture kind -> TransformerBridge-native hook name (per-layer uses {i}).
 DIRECT_KINDS = {
@@ -111,8 +121,8 @@ def verify(model_id: str) -> dict:
     hf = vllm = None
     try:
         # Matched fp32 both sides so the comparison isolates the boundary mapping, not
-        # dtype. HF ref on the same CUDA device as vLLM; tensors are moved to CPU to diff.
-        hf = TransformerBridge.boot_transformers(model_id, device="cuda", dtype=torch.float32)
+        # dtype. HF ref on vLLM's device; tensors are moved to CPU to diff.
+        hf = TransformerBridge.boot_transformers(model_id, device=DEVICE, dtype=torch.float32)
         arch = getattr(hf.cfg, "architecture", "?")
         result["arch"] = arch
         is_gemma = "gemma" in arch.lower() or "gemma" in model_id.lower()
@@ -125,6 +135,7 @@ def verify(model_id: str) -> dict:
             max_model_len=2048,
             tensor_parallel_size=TP,
             pipeline_parallel_size=PP,
+            **CPU_BOOT_KWARGS,
         )
         offered = vllm._driver.supported_hook_points
 
@@ -218,9 +229,16 @@ def verify(model_id: str) -> dict:
 
 
 def _preflight() -> str | None:
-    """Return a human reason to abort (no GPU / no vllm), or None if runnable."""
+    """Return a human reason to abort (no GPU or CPU build / no vllm), or None if runnable."""
     if not torch.cuda.is_available():
-        return "no CUDA device — vLLM capture only materializes in a real GPU forward"
+        try:
+            from vllm.platforms import current_platform
+        except Exception as e:
+            return f"no CUDA device and vllm not importable ({type(e).__name__}: {e})"
+        # Without a GPU only vLLM's CPU build can serve the forward.
+        if not current_platform.is_cpu():
+            return "no CUDA device and the installed vllm is not its CPU build"
+        return None
     if TP * PP > torch.cuda.device_count():
         return (
             f"TL_PARITY_TP={TP} x TL_PARITY_PP={PP} needs {TP * PP} GPUs but only "
@@ -279,8 +297,11 @@ def main() -> None:
     reason = _preflight()
     if reason is not None:
         print(f"SKIP ALL: {reason}", flush=True)
-        print("This harness is GPU-only and requires a working vllm install.", flush=True)
-        sys.exit(0)
+        print(
+            "This harness needs a working vllm install: a CUDA build with a GPU, or the CPU build.",
+            flush=True,
+        )
+        sys.exit(1 if STRICT else 0)
 
     ids = os.environ.get("TL_PARITY_MODELS")
     models = [m.strip() for m in ids.split(",")] if ids else DEFAULT_MODELS
@@ -300,7 +321,8 @@ def main() -> None:
     print("\nvLLM-CAPTURE-VERIFIED ARCHITECTURES (measured PASS):")
     print("  " + (", ".join(passed) if passed else "(none)"))
     # Non-zero exit if anything actually ran and failed — lets a manual GPU run gate.
-    sys.exit(1 if any(r["status"] == "FAIL" for r in rows) else 0)
+    bad = ("FAIL", "SKIP") if STRICT else ("FAIL",)
+    sys.exit(1 if any(r["status"] in bad for r in rows) else 0)
 
 
 if __name__ == "__main__":
