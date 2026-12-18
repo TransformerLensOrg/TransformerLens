@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import warnings
-from typing import Any, Callable, List, Optional, Tuple, Union
+from typing import Any, Callable, List, Mapping, Optional, Tuple, Union
+
+import torch
 
 from transformer_lens.hook_points import HookIntrospectionMixin, HookPoint
 from transformer_lens.model_bridge.bridge_core import (
@@ -135,6 +137,104 @@ class RemoteBridge(BridgeCore, HookIntrospectionMixin):
             is_visual_model=getattr(self.cfg, "is_visual_model", False),
             loss_per_token=loss_per_token,
         )
+
+    def generate(
+        self,
+        input: Any = "",
+        max_new_tokens: int = 10,
+        stop_at_eos: bool = True,
+        eos_token_id: Optional[Union[int, List[int]]] = None,
+        do_sample: bool = True,
+        top_k: Optional[int] = None,
+        top_p: Optional[float] = None,
+        temperature: float = 1.0,
+        prepend_bos: Optional[bool] = None,
+        return_type: Optional[str] = "input",
+        verbose: bool = True,
+        return_cache: bool = False,
+        names_filter: Optional[Union[str, List[str], Callable[[str], bool]]] = None,
+        intervene: Optional[Mapping[str, Any]] = None,
+    ) -> Any:
+        """Generate in one driver call, with ``intervene`` specs applied at every step.
+
+        Mirrors ``TransformerBridge.generate`` for one sequence: the same stop set
+        (``eos_token_id``, else ``cfg.eos_token_id``, else the tokenizer's), return types and
+        ``return_cache``. The driver serves ``max_new_tokens`` and returns the sampled ids in
+        ``ForwardResult.new_tokens``. Registered Python hooks raise: remote hooks replay on
+        captures, and generation captures nothing.
+
+        Args:
+            intervene: Intervention specs as for ``forward``, applied to the prompt and to
+                every generated token. The vLLM driver rejects ``pos``-scoped specs when
+                ``max_new_tokens > 1``.
+            return_cache: Also return the ``ActivationCache`` of one forward over the output
+                with the same ``intervene`` specs (``TransformerBridge.generate`` also runs one
+                extra forward over its output).
+            verbose: Not used (kept for API compatibility).
+
+        The other arguments are as in ``TransformerBridge.generate``. ``do_sample=True`` uses
+        the engine's sampler, so sampled tokens are not comparable token by token with
+        ``TransformerBridge``'s.
+        """
+        hooked = sorted(name for name, hp in self._hook_registry.items() if hp.fwd_hooks)
+        if hooked:
+            raise NotImplementedError(
+                f"RemoteBridge.generate cannot fire hooks on {hooked}; pass intervene= specs "
+                "to steer, or return_cache=True to read the activations."
+            )
+        if isinstance(input, list) and len(input) == 1:
+            input = input[0]
+        if isinstance(input, str):
+            tokens = self.to_tokens(input, prepend_bos=prepend_bos, truncate=False)
+        elif isinstance(input, TensorLike):
+            tokens = to_torch(input).long()
+            tokens = tokens.unsqueeze(0) if tokens.ndim == 1 else tokens
+        else:
+            raise TypeError(f"generate takes a str or token ids; got {type(input).__name__}.")
+        if tokens.ndim != 2 or tokens.shape[0] != 1:
+            raise NotImplementedError("RemoteBridge.generate supports a single sequence.")
+        stop_tokens: Optional[List[int]] = None
+        if stop_at_eos:
+            # The same stop set TransformerBridge.generate resolves.
+            eos = (
+                eos_token_id
+                if eos_token_id is not None
+                else getattr(self.cfg, "eos_token_id", None)
+            )
+            if eos is None and self.tokenizer is not None:
+                eos = self.tokenizer.eos_token_id
+            if eos is None:
+                raise ValueError(
+                    "Pass eos_token_id when stop_at_eos=True and the tokenizer has none."
+                )
+            stop_tokens = [eos] if isinstance(eos, int) else list(eos)
+        result: ForwardResult = self._driver.forward(
+            tokens,
+            intervene=intervene,
+            max_new_tokens=max_new_tokens,
+            return_logits=False,
+            do_sample=do_sample,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            stop_token_ids=stop_tokens,
+        )
+        if result.new_tokens is None:
+            raise RuntimeError(f"{type(self._driver).__name__} returned no new_tokens.")
+        output_tokens = torch.cat([tokens, to_torch(result.new_tokens).to(tokens.dtype)], dim=1)
+        if return_type == "input":
+            return_type = "str" if isinstance(input, str) else "tokens"
+        output: Any = output_tokens
+        if return_type == "str":
+            assert self.tokenizer is not None, "return_type='str' needs a tokenizer."
+            output = self.tokenizer.decode(output_tokens[0], skip_special_tokens=True)
+        if not return_cache:
+            return output
+        # As TransformerBridge.generate: one forward over the output, here with the same specs.
+        _, cache = self.run_with_cache(
+            output_tokens, names_filter=names_filter, intervene=intervene
+        )
+        return output, cache
 
     def run_with_hooks(
         self,

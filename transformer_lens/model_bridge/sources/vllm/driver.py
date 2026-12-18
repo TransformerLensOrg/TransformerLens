@@ -117,12 +117,14 @@ class VLLMDriver(DriverBase):
     ) -> ForwardResult:
         if input_ids is None:
             raise ValueError("VLLMDriver requires input_ids")
-        if int(max_new_tokens) != 1:
-            raise NotImplementedError(
-                "VLLMDriver supports max_new_tokens=1 only — decode-step writes "
-                "overwrite the prefill buffer; multi-step capture is multi-buffer work."
-            )
+        max_new_tokens = int(max_new_tokens)
+        if max_new_tokens < 1:
+            raise ValueError(f"`max_new_tokens` must be greater than 0, but is {max_new_tokens}.")
         intervene_specs = self._validate_interventions(intervene or {})
+        if max_new_tokens > 1:
+            return self._generate(
+                input_ids, intervene_specs, max_new_tokens, capture, return_logits, kwargs
+            )
         # vLLM treats pad IDs as content, so send only the mask's real-token span.
         attention_mask = kwargs.pop("attention_mask", None)
 
@@ -134,7 +136,7 @@ class VLLMDriver(DriverBase):
 
         if self._enable_batching:
             return self._forward_batched(
-                input_ids, intervene_specs, return_logits, names, attention_mask
+                input_ids, intervene_specs, return_logits, names, attention_mask, kwargs
             )
 
         ids_list = self._normalize_input_ids(input_ids)
@@ -159,7 +161,6 @@ class VLLMDriver(DriverBase):
         # rows [0, len(ids_list)); a pos past the prompt length would be a silent no-op.
         self._reject_pos_beyond_seq(intervene_specs, len(ids_list))
 
-        from vllm import SamplingParams
         from vllm.inputs import TokensPrompt
 
         # Push intervention state (possibly empty) before generate — this also
@@ -171,11 +172,7 @@ class VLLMDriver(DriverBase):
         self._llm.collective_rpc("tl_reset_capture_flags")
         outputs = self._llm.generate(
             prompts=[TokensPrompt(prompt_token_ids=ids_list)],
-            sampling_params=SamplingParams(
-                max_tokens=int(max_new_tokens),
-                temperature=0.0,
-                logprobs=self._sampler_logprobs(return_logits),
-            ),
+            sampling_params=self._sampling_params(1, self._sampler_logprobs(return_logits), kwargs),
         )
 
         n_tokens = len(ids_list)
@@ -220,7 +217,82 @@ class VLLMDriver(DriverBase):
                 name: self._restore_masked_positions(t, [start], [original_length], [n_tokens], 0.0)
                 for name, t in captured.items()
             }
-        return ForwardResult(logits=logits, captured=captured, raw_output=outputs[0])
+        return ForwardResult(
+            logits=logits,
+            captured=captured,
+            new_tokens=self._new_tokens(outputs),
+            raw_output=outputs[0],
+        )
+
+    def _generate(
+        self,
+        input_ids: Union[TensorLike, Sequence[Any]],
+        intervene_specs: dict,
+        max_new_tokens: int,
+        capture: tuple[str, ...],
+        return_logits: bool,
+        options: Mapping[str, Any],
+    ) -> ForwardResult:
+        """Generate in one ``llm.generate``; whole-sequence specs act on every decode step."""
+        if capture or return_logits:
+            # Decode steps leave the capture buffers holding the prompt (first write wins).
+            raise NotImplementedError(
+                "VLLMDriver with max_new_tokens > 1 returns new_tokens only: pass capture=() "
+                "and return_logits=False, then capture a forward over the generated sequence."
+            )
+        if any(spec.get("pos") is not None for spec in intervene_specs.values()):
+            # A decode forward holds only the new token, so per-position buffers would
+            # apply row 0's edit to every generated token.
+            raise NotImplementedError(
+                "Per-position 'pos' interventions address prompt rows and are not supported "
+                "with max_new_tokens > 1; drop 'pos' for an edit at every step."
+            )
+        ids_list = self._normalize_input_ids(input_ids)
+        attention_mask = options.get("attention_mask")
+        if attention_mask is not None:
+            mask = torch.as_tensor(attention_mask)
+            if mask.ndim == 2 and mask.shape[0] == 1:
+                mask = mask[0]
+            ids_list, _start = self._trim_masked_prompt(ids_list, mask)
+
+        from vllm.inputs import TokensPrompt
+
+        if self._enable_batching:
+            self._llm.collective_rpc("tl_reset_accumulators")
+            self._llm.collective_rpc("tl_set_batched_interventions", args=(intervene_specs,))
+        else:
+            self._llm.collective_rpc("tl_set_interventions", args=(intervene_specs,))
+        outputs = self._llm.generate(
+            prompts=[TokensPrompt(prompt_token_ids=ids_list)],
+            sampling_params=self._sampling_params(max_new_tokens, None, options),
+        )
+        if self._enable_batching:
+            # The eager hook copies every step's rows to CPU; nothing reads them here.
+            self._llm.collective_rpc("tl_reset_accumulators")
+        return ForwardResult(new_tokens=self._new_tokens(outputs), raw_output=outputs[0])
+
+    @staticmethod
+    def _sampling_params(max_tokens: int, logprobs: int | None, options: Mapping[str, Any]) -> Any:
+        """Greedy unless ``options['do_sample']``; ``stop_token_ids`` replaces vLLM's EOS set."""
+        from vllm import SamplingParams
+
+        do_sample = bool(options.get("do_sample", False))
+        stop = options.get("stop_token_ids")
+        return SamplingParams(
+            max_tokens=max_tokens,
+            temperature=float(options.get("temperature", 1.0)) if do_sample else 0.0,
+            top_k=int(options.get("top_k") or 0) if do_sample else 0,
+            top_p=float(options.get("top_p") or 1.0) if do_sample else 1.0,
+            logprobs=logprobs,
+            # A caller's stop set is complete; vLLM would add the generation config's EOS ids.
+            ignore_eos="stop_token_ids" in options,
+            stop_token_ids=list(stop) if stop else None,
+        )
+
+    @staticmethod
+    def _new_tokens(outputs: list) -> torch.Tensor:
+        """``(batch, n)`` token ids the sampler produced, one row per request."""
+        return torch.tensor([list(o.outputs[0].token_ids) for o in outputs], dtype=torch.long)
 
     def _sampler_logprobs(self, return_logits: bool) -> int | None:
         # Sampler logprobs are the reconstruction fallback only; skipping them avoids
@@ -252,6 +324,7 @@ class VLLMDriver(DriverBase):
         return_logits: bool,
         names: list[str],
         attention_mask: Any = None,
+        options: Mapping[str, Any] | None = None,
     ) -> ForwardResult:
         """Eager batched path: per-request capture, right-padded to (B, S, W).
 
@@ -278,7 +351,6 @@ class VLLMDriver(DriverBase):
             starts = [start for _ids, start in trimmed]
         prompt_lens = [len(ids) for ids in prompts_ids]
 
-        from vllm import SamplingParams
         from vllm.inputs import TokensPrompt
 
         # Reset accumulators so prior-forward chunks don't leak into the cat.
@@ -288,10 +360,8 @@ class VLLMDriver(DriverBase):
         d_vocab = self.bridge_config.d_vocab
         outputs = self._llm.generate(
             prompts=[TokensPrompt(prompt_token_ids=ids) for ids in prompts_ids],
-            sampling_params=SamplingParams(
-                max_tokens=1,
-                temperature=0.0,
-                logprobs=self._sampler_logprobs(return_logits),
+            sampling_params=self._sampling_params(
+                1, self._sampler_logprobs(return_logits), options or {}
             ),
         )
 
@@ -340,7 +410,12 @@ class VLLMDriver(DriverBase):
                 for name, t in captured.items()
             }
 
-        return ForwardResult(logits=logits, captured=captured, raw_output=outputs)
+        return ForwardResult(
+            logits=logits,
+            captured=captured,
+            new_tokens=self._new_tokens(outputs),
+            raw_output=outputs,
+        )
 
     @staticmethod
     def _assemble_padded(
