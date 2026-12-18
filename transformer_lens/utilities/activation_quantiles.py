@@ -19,6 +19,7 @@ from transformer_lens.hook_points import HookPoint
 Threshold = Union[float, torch.Tensor]
 
 _MAX_QUANTILE_INPUT = 2**24
+_SUM_CHUNK_ELEMENTS = 2**20
 
 
 class ActivationQuantiles:
@@ -27,7 +28,8 @@ class ActivationQuantiles:
     Keeps a uniform random sample (without replacement) of at most ``max_samples`` rows, where a
     row is one unit vector such as one token's ``d_mlp`` neuron activations. While no more than
     ``max_samples`` rows have been seen the sample is every row, so :meth:`quantiles` is exact;
-    beyond that it is computed on the sample. :attr:`mean` is always exact over every row seen.
+    beyond that it is computed on the sample. :attr:`mean` uses every row seen, with float64
+    accumulation of the float32 rows, and returns float32.
     The sample is ``max_samples × d`` float32 values on the device of the first batch; at peak,
     :meth:`update` holds about three times that in total and :meth:`quantiles` about four times.
     A NaN activation makes its unit's mean NaN from then on, and its unit's quantiles NaN while
@@ -117,7 +119,13 @@ class ActivationQuantiles:
         rows = rows.to(torch.float32, copy=True)
 
         keys = torch.rand(rows.shape[0], generator=self.generator, dtype=torch.float64)
-        batch_sum = rows.sum(0).cpu().double()
+        # Bound the temporary widened input; MPS widens one chunk at a time on CPU.
+        sum_device = torch.device("cpu") if rows.device.type == "mps" else rows.device
+        chunk_rows = max(1, _SUM_CHUNK_ELEMENTS // rows.shape[-1])
+        batch_sum = torch.zeros(rows.shape[-1], dtype=torch.float64, device=sum_device)
+        for chunk in rows.split(chunk_rows):
+            batch_sum += chunk.to(sum_device).sum(dim=0, dtype=torch.float64)
+        batch_sum = batch_sum.cpu()
         if self._sample is None or self._keys is None or self._sum is None:
             sample, all_keys = rows, keys
             self._sum = batch_sum
@@ -138,7 +146,7 @@ class ActivationQuantiles:
 
     @property
     def mean(self) -> Float[torch.Tensor, "d"]:
-        """Exact per-unit mean over every row seen, e.g. a value for mean-ablation."""
+        """Per-unit mean over every row seen, e.g. a value for mean-ablation."""
         if self._sum is None or self._sample is None:
             raise ValueError("no activations have been added yet")
         return (self._sum / self.n_seen).to(self._sample.device, torch.float32)
