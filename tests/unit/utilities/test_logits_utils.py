@@ -62,6 +62,12 @@ class TestLogitsToDf:
         df = logits_to_df(logits, tokenizer=tok, top_k=2)
         assert df["token_string"].tolist() == ["b", "c"]
 
+    @pytest.mark.parametrize("top_k", [0, -1, -5])
+    def test_top_k_rejects_non_positive(self, logits: torch.Tensor, top_k: int):
+        # A negative cap would slice off the lowest rows instead of truncating.
+        with pytest.raises(ValueError, match="top_k must be greater than 0"):
+            logits_to_df(logits, top_k=top_k)
+
     def test_log_prob_and_probability_consistent(self, logits: torch.Tensor):
         df = logits_to_df(logits)
         assert torch.allclose(
