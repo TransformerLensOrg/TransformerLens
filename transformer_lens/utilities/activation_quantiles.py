@@ -19,6 +19,7 @@ from transformer_lens.hook_points import HookPoint
 Threshold = Union[float, torch.Tensor]
 
 _MAX_QUANTILE_INPUT = 2**24
+_SUM_CHUNK_ELEMENTS = 2**20
 
 
 class ActivationQuantiles:
@@ -118,9 +119,13 @@ class ActivationQuantiles:
         rows = rows.to(torch.float32, copy=True)
 
         keys = torch.rand(rows.shape[0], generator=self.generator, dtype=torch.float64)
-        # Widen before reducing; casting a float32 sum cannot recover lost terms or overflow.
-        sum_rows = rows.cpu() if rows.device.type == "mps" else rows
-        batch_sum = sum_rows.sum(dim=0, dtype=torch.float64).cpu()
+        # Bound the temporary widened input; MPS widens one chunk at a time on CPU.
+        sum_device = torch.device("cpu") if rows.device.type == "mps" else rows.device
+        chunk_rows = max(1, _SUM_CHUNK_ELEMENTS // rows.shape[-1])
+        batch_sum = torch.zeros(rows.shape[-1], dtype=torch.float64, device=sum_device)
+        for chunk in rows.split(chunk_rows):
+            batch_sum += chunk.to(sum_device).sum(dim=0, dtype=torch.float64)
+        batch_sum = batch_sum.cpu()
         if self._sample is None or self._keys is None or self._sum is None:
             sample, all_keys = rows, keys
             self._sum = batch_sum

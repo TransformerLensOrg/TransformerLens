@@ -6,7 +6,11 @@ from torch import nn
 
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.HookedRootModule import HookedRootModule
-from transformer_lens.utilities import ActivationQuantiles, band_ablation_hook
+from transformer_lens.utilities import (
+    ActivationQuantiles,
+    activation_quantiles,
+    band_ablation_hook,
+)
 from transformer_lens.utilities.activation_quantiles import _comparison_dtype
 
 
@@ -67,6 +71,26 @@ def test_mean_stays_finite_when_the_batch_sum_exceeds_float32():
     rows = torch.full((2, 1), 2e38, dtype=torch.float32)
     stats.update(rows)
     torch.testing.assert_close(stats.mean, rows[0])
+
+
+def test_mean_bounds_float64_reductions(monkeypatch):
+    rows = torch.tensor([[16777216.0, 2e38], [1.0, 2e38], [-16777216.0, 2e38]])
+    expected = rows.mean(dim=0, dtype=torch.float64).float()
+    monkeypatch.setattr(activation_quantiles, "_SUM_CHUNK_ELEMENTS", 4)
+    sizes = []
+    original_sum = torch.Tensor.sum
+
+    def record_sum(tensor, *args, **kwargs):
+        if kwargs.get("dtype") == torch.float64:
+            sizes.append(tensor.numel())
+        return original_sum(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "sum", record_sum)
+    stats = ActivationQuantiles(max_samples=1)
+    stats.update(rows)
+
+    assert sizes == [4, 2]
+    torch.testing.assert_close(stats.mean, expected)
 
 
 def test_sample_is_uniform_over_the_stream():
