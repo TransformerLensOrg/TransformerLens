@@ -3,7 +3,7 @@
 Supports HF `Dinov2Model` and `Dinov2WithRegistersModel` (bare encoders).
 """
 
-from typing import Any
+from typing import Any, Optional
 
 import torch
 import transformers
@@ -37,21 +37,38 @@ class _Dinov2BlockBridge(BlockBridge):
 
 
 class _Dinov2AttentionBridge(AttentionBridge):
-    """Before transformers 5.18 Dinov2Attention drops the weights its inner self-attention
-    returns, so the two halves run here to fire hook_pattern on them."""
+    """Runs DINOv2's unmasked dot-product attention itself (HF's eager steps), so
+    hook_attn_scores holds the pre-softmax scores and edits to it or hook_pattern
+    reach the output."""
 
-    def forward(self, hidden_states: torch.Tensor, **kwargs: Any) -> Any:
+    computes_attention_itself: bool = True
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> Any:
         attention: Any = self.original_component
+        # Before transformers 5.18 the projections sit on attention.attention / .output.
+        self_attention = attention if _FLAT_LAYOUT else attention.attention
         hidden_states = self.hook_in(hidden_states)
-        if _FLAT_LAYOUT:
-            output, pattern = attention(hidden_states, **kwargs)
-        else:
-            context, pattern = attention.attention(hidden_states, **kwargs)
-            output = attention.output(context, hidden_states)
-        # Only eager attention returns the weights, and only post-softmax ones, so
-        # hook_attn_scores stays silent.
-        if pattern is not None:
-            self._fire_post_hoc_hook(self.hook_pattern, pattern, "hook_pattern")
+        heads = (*hidden_states.shape[:-1], self._get_n_heads(), -1)
+        q = self.q(hidden_states).reshape(heads).transpose(1, 2)
+        k = self.k(hidden_states).reshape(heads).transpose(1, 2)
+        v = self.v(hidden_states).reshape(heads).transpose(1, 2)
+        scores = torch.matmul(q, k.transpose(2, 3)) * self_attention.scaling
+        if attention_mask is not None:
+            scores = scores + attention_mask
+        scores = self.hook_attn_scores(scores)
+        pattern = torch.nn.functional.softmax(scores, dim=-1)
+        dropout = self_attention.attention_dropout if _FLAT_LAYOUT else self_attention.dropout_prob
+        pattern = torch.nn.functional.dropout(pattern, p=dropout, training=self_attention.training)
+        pattern = self.hook_pattern(pattern)
+        z = torch.matmul(pattern, v).transpose(1, 2).contiguous()
+        output = self.o(z.reshape(*hidden_states.shape[:-1], -1))
+        if not _FLAT_LAYOUT:
+            output = attention.output.dropout(output)
         output = self.hook_out(output)
         # From 5.18 Dinov2Layer unpacks (output, weights).
         return (output, pattern) if _FLAT_LAYOUT else output

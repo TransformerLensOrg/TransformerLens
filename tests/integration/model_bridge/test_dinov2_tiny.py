@@ -1,6 +1,7 @@
 """Tiny from_config DINOv2 tests: CI stand-in for the slow real-weights parity file."""
 
 import copy
+import warnings
 
 import pytest
 import torch
@@ -135,6 +136,20 @@ class TestDinov2TinyLayerScale:
             torch.testing.assert_close(bridge(pixel_values), expected, rtol=0, atol=ATOL)
 
 
+def _uniform_pattern(pattern, hook):
+    return torch.full_like(pattern, 1.0 / pattern.shape[-1])
+
+
+def _attend_to_cls(pattern, hook):
+    edited = torch.zeros_like(pattern)
+    edited[..., 0] = 1.0
+    return edited
+
+
+def _discarded_edit_warnings(caught) -> list[str]:
+    return [str(w.message) for w in caught if "edit is discarded" in str(w.message)]
+
+
 class TestDinov2TinyAttentionPattern:
     def test_hook_pattern_matches_hf_attentions(self, reference, pixel_values, run):
         _, cache = run
@@ -142,3 +157,57 @@ class TestDinov2TinyAttentionPattern:
             attentions = reference(pixel_values=pixel_values, output_attentions=True).attentions
         for i in range(N_LAYERS):
             torch.testing.assert_close(cache[f"blocks.{i}.attn.hook_pattern"], attentions[i])
+
+    def test_hook_attn_scores_hold_the_pre_softmax_scores(self, bridge, run):
+        _, cache = run
+        d_head = bridge.cfg.d_head
+        for i in range(N_LAYERS):
+            q, k = cache[f"blocks.{i}.attn.hook_q"], cache[f"blocks.{i}.attn.hook_k"]
+            scores = torch.einsum("bqhd,bkhd->bhqk", q, k) * d_head**-0.5
+            torch.testing.assert_close(cache[f"blocks.{i}.attn.hook_attn_scores"], scores)
+            torch.testing.assert_close(
+                cache[f"blocks.{i}.attn.hook_attn_scores"].softmax(-1),
+                cache[f"blocks.{i}.attn.hook_pattern"],
+            )
+
+    def test_pattern_edit_reaches_the_output(self, bridge, pixel_values):
+        # Attending only to CLS makes every position's z the CLS token's value.
+        with torch.no_grad(), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            clean = bridge(pixel_values)
+            with bridge.hooks(fwd_hooks=[("blocks.0.attn.hook_pattern", _attend_to_cls)]):
+                edited, cache = bridge.run_with_cache(pixel_values)
+        assert _discarded_edit_warnings(caught) == []
+        v = cache["blocks.0.attn.hook_v"]
+        torch.testing.assert_close(cache["blocks.0.attn.hook_z"], v[:, :1].expand_as(v))
+        assert not torch.allclose(edited, clean)
+
+    def test_scores_edit_reaches_the_output(self, bridge, pixel_values):
+        # Zero scores softmax to the same uniform pattern.
+        with torch.no_grad(), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            zeroed = bridge.run_with_hooks(
+                pixel_values,
+                fwd_hooks=[("blocks.0.attn.hook_attn_scores", lambda t, hook: torch.zeros_like(t))],
+            )
+            uniform = bridge.run_with_hooks(
+                pixel_values, fwd_hooks=[("blocks.0.attn.hook_pattern", _uniform_pattern)]
+            )
+        assert _discarded_edit_warnings(caught) == []
+        torch.testing.assert_close(zeroed, uniform, rtol=0, atol=0)
+
+    def test_backward_hooks_fire_on_scores_and_pattern(self, bridge, pixel_values):
+        grads = {}
+
+        def record(grad, hook):
+            grads[hook.name] = grad
+
+        out = bridge.run_with_hooks(
+            pixel_values.clone().requires_grad_(True),
+            bwd_hooks=[
+                ("blocks.0.attn.hook_attn_scores", record),
+                ("blocks.0.attn.hook_pattern", record),
+            ],
+        )
+        out.sum().backward()
+        assert sorted(grads) == ["blocks.0.attn.hook_attn_scores", "blocks.0.attn.hook_pattern"]
