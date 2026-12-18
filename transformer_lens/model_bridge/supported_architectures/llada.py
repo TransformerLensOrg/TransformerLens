@@ -199,6 +199,7 @@ class _LLaDABlockBridge(BlockBridge):
         """Use deepcopy-safe bound hooks for LLaDA's pre-MLP residual hook."""
         if self._capture_hooks_wired:
             return
+        self._wire_resid_mid_hook()
         if self.ln2.original_component is not None:
             self._capture_hook_handles.append(
                 self.ln2.register_forward_pre_hook(self._route_pre_mlp_norm)

@@ -136,8 +136,5 @@ class BloomBlockBridge(BlockBridge):
             kwargs["alibi"] = alibi
         # else: alibi is already present from HF, don't overwrite it!
 
-        try:
-            output = self.original_component(*args, **kwargs)
-        finally:
-            self._clear_attention_capture()
+        output = self._run_original_block(*args, **kwargs)
         return self._apply_output_hook(output, wrap_single_element=False)
