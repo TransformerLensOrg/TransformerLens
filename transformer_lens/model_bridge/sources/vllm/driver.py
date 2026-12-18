@@ -76,11 +76,14 @@ class VLLMDriver(DriverBase):
         self._unembed_probed = False
         # fp32 reciprocal of the guarded final-norm weight; None after a failed probe.
         self._lnf_inv_denom: torch.Tensor | None = None
+        # fp32 final-norm bias (LayerNorm); None for RMSNorm, which has none.
+        self._lnf_bias: torch.Tensor | None = None
         self._lnf_probed = False
 
         capture_specs = overlay.capture_specs(hf_config)
         self._hook_widths = {name: width for name, (_path, width) in capture_specs.items()}
         self._capture_paths = {name: path for name, (path, _width) in capture_specs.items()}
+        self._unembed_paths = tuple(overlay.unembed_paths())
         self.supported_hook_points = frozenset(capture_specs.keys())
 
         global _LIVE_DRIVERS
@@ -546,9 +549,11 @@ class VLLMDriver(DriverBase):
         if self._unembed_probed:
             return self._unembed is not None
         # Gathered reads: under TP the unembedding is vocab-sharded per rank.
-        weight = self._gather_param("lm_head.weight")
-        if weight is None:  # tied embeddings expose no separate lm_head
-            weight = self._gather_param("model.embed_tokens.weight")
+        weight = None
+        for path in self._unembed_paths:
+            weight = self._gather_param(f"{path}.weight")
+            if weight is not None:
+                break
         if weight is None:
             self._unembed_probed = True
             self.provides_sequence_logits = False
@@ -569,7 +574,7 @@ class VLLMDriver(DriverBase):
         if any(p != processors[0] for p in processors[1:]):
             raise RuntimeError("vLLM logits processor metadata disagrees across ranks.")
         scale, cap = processors[0]["scale"], processors[0]["soft_cap"]
-        bias = self._gather_param("lm_head.bias")
+        bias = self._gather_param(f"{self._unembed_paths[0]}.bias")
         d_vocab = int(self.bridge_config.d_vocab)
         # Slice vLLM's vocab-pad rows at cache time; fp32 residency (~2× checkpoint
         # dtype on CPU) trades memory for skipping a full-matrix upcast per forward.
@@ -618,10 +623,10 @@ class VLLMDriver(DriverBase):
         return logits.cpu()
 
     def _unfold_ln_final(self, t: torch.Tensor) -> torch.Tensor:
-        """Convert vLLM's post-weight RMSNorm capture to the pre-weight value the
-        canonical hook name promises (÷ weight; Gemma folds ``1 + weight``). Warns
-        once and serves the raw value when the norm weight is unreachable — loud
-        beats silent cross-backend mismatch."""
+        """Convert vLLM's post-weight final-norm capture to the pre-weight value the
+        canonical hook name promises (minus a LayerNorm's bias, then ÷ weight; Gemma
+        folds ``1 + weight``). Warns once and serves the raw value when the norm
+        weight is unreachable — loud beats silent cross-backend mismatch."""
         if not self._lnf_probed:
             self._lnf_probed = True
             # The overlay's capture spec owns the module path; derive the weight from
@@ -642,10 +647,16 @@ class VLLMDriver(DriverBase):
                 # Near-zero weight entries would blow up the division; identity beats inf.
                 denom = torch.where(denom.abs() < 1e-6, torch.ones_like(denom), denom)
                 self._lnf_inv_denom = denom.reciprocal()
+                # LayerNorm (GPT-2, GPT-NeoX) adds a bias after the weight.
+                bias = self._gather_param(f"{path}.bias")
+                if bias is not None:
+                    self._lnf_bias = bias.detach().to(torch.float32)
         if self._lnf_inv_denom is None:
             return t
-        inv = self._lnf_inv_denom.to(device=t.device)
-        return (t.to(torch.float32) * inv).to(t.dtype)
+        t32 = t.to(torch.float32)
+        if self._lnf_bias is not None:
+            t32 = t32 - self._lnf_bias.to(device=t.device)
+        return (t32 * self._lnf_inv_denom.to(device=t.device)).to(t.dtype)
 
     def close(self) -> None:
         if self._llm is None:  # already closed — keep the refcount single-shot
@@ -662,6 +673,7 @@ class VLLMDriver(DriverBase):
         self._llm = None
         self._unembed = None
         self._lnf_inv_denom = None
+        self._lnf_bias = None
 
         global _LIVE_DRIVERS
         with _LIVE_DRIVERS_LOCK:

@@ -44,9 +44,10 @@ def _hf_config(num_hidden_layers: int = 2, hidden_size: int = 4, vocab_size: int
     )
 
 
-def _overlay(specs=None, nonfiring=None):
-    """Minimal overlay stand-in — capture_specs + nonfiring_hooks."""
+def _overlay(specs=None, nonfiring=None, unembed_paths=("lm_head", "model.embed_tokens")):
+    """Minimal overlay stand-in — capture_specs + nonfiring_hooks + unembed_paths."""
     return SimpleNamespace(
+        unembed_paths=lambda: unembed_paths,
         capture_specs=lambda hf_config: specs
         or {
             "embed.hook_out": ("model.embed_tokens", hf_config.hidden_size),
@@ -103,6 +104,7 @@ def _driver(
     generated_token=None,
     top_logprobs=None,
     enable_position_interventions=False,
+    overlay=None,
 ) -> VLLMDriver:
     """Build a VLLMDriver. ``captures`` populates llm.collective_rpc; ``generated_token``
     and ``top_logprobs`` populate llm.generate's RequestOutput so _synthesize_logits
@@ -115,7 +117,7 @@ def _driver(
         llm=llm,
         adapter=_adapter(),
         tokenizer=None,
-        overlay=_overlay(),
+        overlay=overlay or _overlay(),
         hf_config=hf_config or _hf_config(),
         max_num_batched_tokens=max_num_batched_tokens,
         enable_position_interventions=enable_position_interventions,
@@ -921,20 +923,48 @@ class TestVLLMDriverLogitReconstruction:
         driver._unembed_probed = True  # probed, nothing found
         assert driver._reconstruct_logits(torch.ones(3, 4)) is None
 
+    def test_probe_reads_the_overlays_unembed_path(self):
+        """vLLM's GPT-NeoX names its unembedding embed_out, not lm_head."""
+        driver = _driver(captures={}, overlay=_overlay(unembed_paths=("embed_out",)))
+        weight = torch.arange(64, dtype=torch.float32).reshape(16, 4)
+        driver._llm.collective_rpc = MagicMock(
+            side_effect=lambda method, args=(): [{"scale": 1.0, "soft_cap": None}]
+            if method == "tl_get_logits_processor"
+            else [{"embed_out.weight": weight}.get(args[0])]
+        )
+        assert driver.probe_logit_reconstruction() is True
+        torch.testing.assert_close(
+            driver._reconstruct_logits(torch.ones(1, 4)), weight.sum(1)[None]
+        )
+
+
+def _param_rpc(params: dict) -> MagicMock:
+    """collective_rpc stand-in answering tl_get_param by name; absent names read None."""
+    return MagicMock(side_effect=lambda method, args=(): [params.get(args[0])])
+
 
 class TestVLLMDriverLnFinalUnfold:
     """The exposed ln_final capture honors the hook name's pre-weight convention."""
 
     def test_unfold_divides_by_weight(self):
         driver = _driver(captures={})
-        driver._llm.collective_rpc = MagicMock(return_value=[torch.full((4,), 2.0)])
+        driver._llm.collective_rpc = _param_rpc({"model.norm.weight": torch.full((4,), 2.0)})
         out = driver._unfold_ln_final(torch.ones(1, 3, 4))
         assert torch.allclose(out, torch.full((1, 3, 4), 0.5))
+
+    def test_unfold_subtracts_layernorm_bias(self):
+        """GPT-2's and GPT-NeoX's final norm is a LayerNorm: x_hat * w + b."""
+        driver = _driver(captures={})
+        driver._llm.collective_rpc = _param_rpc(
+            {"model.norm.weight": torch.full((4,), 2.0), "model.norm.bias": torch.full((4,), 0.5)}
+        )
+        out = driver._unfold_ln_final(torch.ones(1, 3, 4))
+        assert torch.allclose(out, torch.full((1, 3, 4), 0.25))
 
     def test_unfold_gemma_uses_one_plus_weight(self):
         driver = _driver(captures={})
         driver.architecture = "Gemma2ForCausalLM"
-        driver._llm.collective_rpc = MagicMock(return_value=[torch.full((4,), 1.0)])
+        driver._llm.collective_rpc = _param_rpc({"model.norm.weight": torch.full((4,), 1.0)})
         out = driver._unfold_ln_final(torch.ones(1, 3, 4))
         assert torch.allclose(out, torch.full((1, 3, 4), 0.5))
 
@@ -958,11 +988,11 @@ class TestVLLMDriverLnFinalUnfold:
 
     def test_unfold_caches_fetched_weight(self):
         driver = _driver(captures={})
-        driver._llm.collective_rpc = MagicMock(return_value=[torch.full((4,), 2.0)])
+        driver._llm.collective_rpc = _param_rpc({"model.norm.weight": torch.full((4,), 2.0)})
         driver._unfold_ln_final(torch.ones(1, 3, 4))
-        assert driver._llm.collective_rpc.call_count == 1
+        calls = driver._llm.collective_rpc.call_count
         driver._unfold_ln_final(torch.ones(1, 3, 4))
-        assert driver._llm.collective_rpc.call_count == 1  # cached, no second RPC
+        assert driver._llm.collective_rpc.call_count == calls  # cached, no second RPC
 
 
 class TestVLLMDriverCloseRefcount:

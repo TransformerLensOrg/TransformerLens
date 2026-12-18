@@ -5,12 +5,14 @@ activations are numerically unverified. For each model this boots both backends 
 fp32 (isolating the boundary mapping from dtype/kernel-precision differences) and diffs
 the fireable capture points the vLLM driver OFFERS (``driver.supported_hook_points``):
 
-- ``embed.hook_out`` and per-layer ``blocks.{i}.hook_out`` / ``attn.hook_out`` /
-  ``mlp.hook_out`` are semantically identical to boot_transformers and compared directly.
+- ``embed.hook_out`` (and GPT-2's ``pos_embed.hook_out``) and per-layer
+  ``blocks.{i}.hook_out`` / ``attn.hook_out`` / ``mlp.hook_out`` are semantically
+  identical to boot_transformers and compared directly.
 - ``ln_final.hook_normalized`` is un-folded to the pre-weight convention by the driver
-  itself (÷ weight, or ÷ (1+weight) for Gemma), so it is compared directly too; a
-  driver-side un-fold regression shows up as an O(1) mismatch on this hook. The
-  re-folded diff is also reported so a wrong un-fold direction is distinguishable.
+  itself (minus a LayerNorm's bias, then ÷ weight, or ÷ (1+weight) for Gemma), so it is
+  compared directly too; a driver-side un-fold regression shows up as an O(1) mismatch
+  on this hook. The re-folded diff is also reported so a wrong un-fold direction is
+  distinguishable.
 
 Non-fireable points (fused attention pattern/scores/rope, unembed) are withheld and
 reported, not compared. A final-position argmax agreement check sanity-checks logits.
@@ -47,6 +49,8 @@ DEFAULT_MODELS = [
     "Qwen/Qwen3-0.6B",  # Qwen3
     "meta-llama/Llama-3.2-1B",  # Llama (gated)
     "google/gemma-2-2b",  # Gemma2 (gated) — exercises the (1 + weight) ln_final un-fold
+    "openai-community/gpt2",  # GPT-2 overlay: learned positions, LayerNorm bias in the un-fold
+    "EleutherAI/pythia-70m",  # GPT-NeoX overlay: parallel attention/MLP, embed_out unembedding
 ]
 
 PROMPT = "The quick brown fox"
@@ -71,6 +75,7 @@ DIRECT_KINDS = {
     "mlp_out": "blocks.{i}.mlp.hook_out",
 }
 EMBED_HOOK = "embed.hook_out"
+POS_EMBED_HOOK = "pos_embed.hook_out"
 LNF_HOOK = "ln_final.hook_normalized"
 
 
@@ -122,7 +127,8 @@ def verify(model_id: str) -> dict:
         vllm = boot_vllm(
             model_id,
             dtype=torch.float32,
-            max_model_len=2048,
+            # The model's own limit when shorter (GPT-2: 1024 positions).
+            max_model_len=min(2048, hf.cfg.n_ctx),
             tensor_parallel_size=TP,
             pipeline_parallel_size=PP,
         )
@@ -140,7 +146,7 @@ def verify(model_id: str) -> dict:
         # gradual growth = kernel-noise accumulation, a cliff at one layer = capture bug.
         all_layers = bool(os.environ.get("TL_PARITY_ALL_LAYERS"))
         layer_ids = range(n_layers) if all_layers else sorted({0, n_layers - 1})
-        checks = [(EMBED_HOOK, EMBED_HOOK)]
+        checks = [(EMBED_HOOK, EMBED_HOOK), (POS_EMBED_HOOK, POS_EMBED_HOOK)]
         for i in layer_ids:
             for name in DIRECT_KINDS.values():
                 hk = name.format(i=i)
