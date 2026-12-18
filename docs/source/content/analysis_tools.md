@@ -19,6 +19,7 @@ the [4.0 migration guide](migrating_to_v4.md) for existing `HookedTransformer` c
 | Does a particular head-to-head route affect my metric? | **Direct Path Patching** | Clean/corrupt caches, a source head, and a metric → destination-head patch scores. | The measured effect of patching that one path, with every other reader of the source head left on its corrupted output. |
 | What does each layer "predict", and where does a token's rank change? | **Logit Lens** | A prompt or activation cache, optional target tokens, top-k or a vocabulary subset → per-layer logits, log-probabilities, ranks and entropy. | What the residual stream reads as through the real final norm and unembedding; the final entry reproduces the model's own logits. |
 | How can I read or edit residuals through a fitted transport map? | **Jacobian Lens** | A matching lens artifact and model, plus prompts or activations → vocabulary readouts, decompositions, or interventions. | Readouts under the fitted map; causal effects require running and measuring an intervention. |
+| Which input tokens most influence this prediction? | **[Jacobian Scopes](#jacobian-scopes)** | A prompt, prediction position and optional target token → one score per input token for each requested scope. | Local sensitivity to small changes in each input embedding. |
 | Does a subspace at one hook point carry a variable the output depends on? | **Interchange Interventions** | A hook point, base and source inputs, a basis (fixed, a set of MLP neurons, or learned by DAS from pairs labelled by a high-level model), and a task readout → task logits with the base's subspace coordinates set to the source's. | The effect of that intervention on the chosen pairs; compare a learned subspace with its trained controls (arbitrary labels, an untrained model), a norm-matched placebo and random bases before reading it as use. |
 | How much do two subspaces overlap? | **Projection Kernel** | Two subspace bases, or Bridge attention-head weight spaces → overlap scores and principal-angle information. | Shared geometric support, independent of the choice of basis within each subspace. |
 
@@ -40,6 +41,7 @@ available hooks, and the meaning of the selected tensor axes.
 | Direct Path Patching | Requires a TransformerBridge whose attention layers have the pre-Q/K/V residual fork that `use_split_qkv_input` enables (the joint-QKV and position-embedding attention bridges, e.g. GPT-2, Pythia, Llama, Mistral, Qwen2); attention without it, such as GPT-J, GPT-Neo, OPT, BERT or a bridge built with `TransformerBridge.boot_native`, raises `NotImplementedError`. The supplied caches must hold the source layer's `hook_z`. The function turns the fork flag on for the sweep and restores the caller's `use_split_qkv_input` and `use_attn_in`; LayerNorm need not be folded. Q destinations use query heads; K/V destinations use native KV heads, shared by groups of query heads on GQA/MQA. K/V sweeps require a uniform KV count across destination layers (`per_layer_num_key_value_heads` where set, else `n_key_value_heads` or `n_heads`), and raise `ValueError` before any forward if those counts differ. Every block from the source layer on must have an `attn` component; SSM, mixer, linear-attention and AltUp blocks raise `ValueError` before any forward. Source blocks must add the head outputs to the residual unchanged: post-norm blocks (such as Gemma 2/3, OLMo 2/3 and GLM-4), scaled-residual blocks (such as Granite) and parallel attention/SSM blocks (such as Falcon-H1) raise `ValueError` before any forward, since a head's residual write there is not `hook_z @ W_O`. Run the model and all submodules in evaluation mode; both entry points raise `ValueError` before any forward otherwise. | Clean/corrupt caching, then one forward of the corrupted batch per later destination query head or KV group. While the fork is on, every attention layer normalizes `n_heads` Q copies and `n_kv_heads` copies each for K and V, about `n_heads + 2 × n_kv_heads` times the usual attention-input activation memory. Sweeping all source heads adds another sweep dimension. |
 | Logit Lens | Targets TransformerBridge, raw or compatibility mode. Needs a decoder with an `ln_final` component (or no final norm) and `W_U`; encoder-decoder and encoder-only bridges are rejected, as are quantized unembeddings and bridges whose readout is not `ln_final -> unembed` on the last block (multi-stream AltUp blocks, a head transform such as BERT's `mlm_head`; a prompt run with `apply_ln=True` is also checked against the model's own output, a supplied cache only structurally). `incl_mid=True` needs a `resid_mid` hook on every sequential block, so it raises `ValueError` on mixer-only blocks (Mamba, NemotronH, Zamba2) and works on hybrids whose blocks all have one (Qwen3.5, Jamba, RecurrentGemma). Run the model in evaluation mode. | One cached forward pass over the residual hooks, or reuse of a cache. Logits are produced in chunks of `chunk_size` rows; full-vocabulary output is materialized only when no `targets`, `top_k` or `vocab` selector is given. |
 | Jacobian Lens | Requires a fresh, causal decoder-only Bridge with raw HF weights, without compatibility mode or weight processing; bridges whose readout is not `ln_final -> unembed` on the last block (multi-stream blocks, a head transform such as ModernBERT-decoder's `prediction_head`) are rejected. Validate the lens against the model. Run the model and all submodules in evaluation mode; fitting and every call that runs the model raise `ValueError` otherwise. | Loading an existing artifact avoids fitting. The ordinary fitting estimator uses one forward and `ceil(d_model / dim_batch)` backwards per prompt; larger batches increase memory. |
+| Jacobian Scopes | Use a raw causal decoder-only Bridge in evaluation mode with differentiable token embeddings and a direct final norm and unembedding. Frozen parameters work. Semantic and Fisher require linear logits without a soft cap. | One shared forward pass and one backward pass per requested scope. Fisher also builds and diagonalizes a `d_model × d_model` matrix per prediction. |
 | Interchange Interventions | Any model with the hook API (TransformerBridge or `HookedRootModule`). Activations at the hook must be `[batch, d_model]`, or `[batch, pos, d_model]` with one position index per example; base and source rows are paired. | One forward pass per `batch_size` sources to collect activations, then one per `batch_size` bases per intervention with `intervened_logits`; both run without gradients, so memory is bounded by `batch_size`. `run_with_intervention` is a single differentiable pass over all the bases it is given. DAS adds a forward and backward pass per batch per epoch; `micro_batch_size` bounds its memory. |
 | Projection Kernel | The numerical API accepts finite, real floating-point matrices via orthonormal bases. The attention-head wrapper requires Bridge weights with compatible dimensions and ranks. | Basis extraction uses SVD. All-head comparisons allocate basis stacks and a pairwise score grid; they can be large despite requiring no forward pass. |
 
@@ -350,6 +352,55 @@ single-layer edits.
 
 See [fitting and provenance](jacobian_lens_fitting.md) and the
 [decomposition demo](../generated/demos/Jacobian_Lens_Decomposition_Demo.ipynb).
+
+### Jacobian Scopes
+
+Use [Jacobian Scopes](https://arxiv.org/abs/2601.16407v5) to ask how sensitive
+one next-token prediction is to each input embedding. No fitted lens or reference
+prompt is needed. Choose a scope according to what you want to explain.
+
+| Scope | Quantity measured | Direction at the prediction |
+|---|---|---|
+| Semantic | Logit of a particular token, such as `" Paris"` | The target's unembedding vector (equation 4) |
+| Temperature | Effective inverse temperature, the length of the final hidden state | The unit vector along that state (equation 10) |
+| Fisher | Sensitivity along the direction of greatest local change in the predictive distribution | The leading unit eigenvector of the hidden-space Fisher matrix (equations 5–6) |
+
+```python
+from transformer_lens import TransformerBridge
+from transformer_lens.tools.analysis import jacobian_scopes
+
+model = TransformerBridge.boot_transformers("gpt2", device="cpu")
+model.eval()
+prompt = "The capital of France is"
+result = jacobian_scopes(model, prompt, target=" Paris")
+
+print("Token              Semantic  Temperature  Fisher")
+for i, token in enumerate(model.to_str_tokens(result.tokens[0])):
+    print(f"{token!r:18} {result.semantic[0, i]:8.3f} "
+          f"{result.temperature[0, i]:11.3f} {result.fisher[0, i]:7.3f}")
+```
+
+The default `position=-1` attributes the prediction *after* the last real
+input token. With `" Paris"` already in the prompt as its last token, use
+`position=-2` and `target=" Paris"` to explain that same prediction.
+Positions count unmasked tokens, including BOS when present. The returned
+`positions` are column indices in `result.tokens`. Padded token tensors need
+an explicit `attention_mask`. A list of prompts uses the tokenizer's mask.
+
+Each score is the L2 norm of the gradient with respect to one occurrence
+of an input embedding. A large value indicates high local sensitivity.
+It gives neither the sign of the effect nor the outcome of deleting the token.
+Compare tokens within a scope because the three directions have different scales.
+
+Pass `scopes="semantic"` for just the target logit. With no `target`, the
+model's top prediction in each row is recorded in `result.target_ids`.
+Temperature and Fisher require no target. Fisher uses the full vocabulary
+in chunks of `fisher_chunk_size` rows. Its score follows equation 6.
+To recover the rank-one contribution to the information trace in equation 8,
+use `result.fisher_eigenvalue[:, None] * result.fisher.square()`.
+
+See {func}`~transformer_lens.tools.analysis.jacobian_scopes.jacobian_scopes`
+for the full API.
 
 ### Weight-space tools: use geometry to form hypotheses
 

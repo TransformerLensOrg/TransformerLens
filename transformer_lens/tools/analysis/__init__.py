@@ -29,6 +29,8 @@ Tools:
       the output vocabulary basis, with loading of published lens artifacts,
       native fitting, readouts, interventions, J-space sparse decomposition, and
       anchored coordinate patching (offline and dynamic/hooked).
+    - jacobian_scopes: Attribute a target logit, the final hidden-state norm,
+      or the projection onto the principal Fisher direction to input tokens.
     - logit_lens: One-call logit lens over the accumulated residual stream and
       the ``logit_readout`` kernel that reads any ``d_model`` vector through the
       real final norm, unembedding and adapter output transform, chunked over
@@ -82,6 +84,7 @@ from transformer_lens.tools.analysis.jacobian_lens_decomposition import (
     JSpaceDecomposition,
     get_sparse_decomposition,
 )
+from transformer_lens.tools.analysis.jacobian_scopes import jacobian_scopes
 from transformer_lens.tools.analysis.logit_lens import logit_lens, logit_readout
 from transformer_lens.tools.analysis.projection_kernel import (
     SubspaceBasis,
@@ -120,6 +123,7 @@ __all__ = [
     "get_act_patch_direct_path_all_sources",
     "get_sparse_decomposition",
     "intervened_logits",
+    "jacobian_scopes",
     "logit_lens",
     "logit_readout",
     "mean_difference_basis",
