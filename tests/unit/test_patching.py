@@ -4,6 +4,7 @@ Runs on a tiny random native bridge: the assertions are structural
 (shape/finiteness/variation), so learned weights are unnecessary.
 """
 
+import numpy as np
 import pytest
 import torch
 
@@ -244,6 +245,24 @@ def test_patching_preserves_float64_effect_with_metric_offset(batched):
         assert selected.values.dtype == torch.float64
         recovery = selected.normalized(metric(clean_logits))[0, -1]
         torch.testing.assert_close(recovery, torch.ones_like(expected))
+        python_recovery = selected.normalized(metric(clean_logits).tolist())[0, -1]
+        torch.testing.assert_close(python_recovery, recovery, rtol=0, atol=0)
+
+
+def test_normalized_preserves_python_float_for_scalar_result(batched):
+    from transformer_lens.patching import get_act_patch_resid_pre
+
+    model, _, corrupt, cache = batched
+    calls = 0
+    clean = 1.0 + 1e-9
+
+    def metric(logits):
+        nonlocal calls
+        calls += 1
+        return logits.new_tensor(1.0 if calls == 1 else clean, dtype=torch.float64)
+
+    result = get_act_patch_resid_pre(model, corrupt, cache, metric, baseline=True)
+    torch.testing.assert_close(result.normalized(clean), torch.ones_like(result.values))
 
 
 def test_normalized_keeps_a_wider_clean_baseline(batched):
@@ -274,7 +293,7 @@ def test_patching_promotes_storage_when_a_later_metric_is_wider(batched):
         calls += 1
         if calls == 1:
             return logits.new_tensor(0.5, dtype=torch.float32)
-        return logits.new_tensor(1 + 1e-12, dtype=torch.float64)
+        return np.float64(1 + 1e-12)
 
     values = get_act_patch_resid_pre(model, corrupt, cache, metric).flatten()
     expected = torch.full_like(values, 1 + 1e-12, dtype=torch.float64)
