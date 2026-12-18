@@ -126,6 +126,31 @@ class TestDinov2TinyLayerScale:
             resid_post = resid_mid + cache[f"blocks.{i}.hook_mlp_out"]
             torch.testing.assert_close(cache[f"blocks.{i}.hook_resid_post"], resid_post)
 
+    @pytest.mark.parametrize("expand_neurons", [True, False])
+    @pytest.mark.parametrize("mlp_input", [False, True])
+    @pytest.mark.parametrize("layer", range(N_LAYERS))
+    def test_decomposition_sums_to_the_residual_it_decomposes(
+        self, run, layer, mlp_input, expand_neurons
+    ):
+        _, cache = run
+        stack = cache.get_full_resid_decomposition(
+            layer, mlp_input=mlp_input, expand_neurons=expand_neurons
+        )
+        target = "hook_resid_mid" if mlp_input else "hook_resid_pre"
+        torch.testing.assert_close(stack.sum(0), cache[f"blocks.{layer}.{target}"])
+
+    def test_full_decomposition_sums_to_the_final_residual(self, run):
+        _, cache = run
+        final = cache[f"blocks.{N_LAYERS - 1}.hook_resid_post"]
+        torch.testing.assert_close(cache.get_full_resid_decomposition().sum(0), final)
+        # The projected path folds W_out into the direction before expanding neurons.
+        directions = torch.randn(final.shape[-1], 3, generator=torch.Generator().manual_seed(2))
+        projected = cache.get_full_resid_decomposition(
+            apply_ln=True, project_output_onto=directions
+        )
+        expected = cache.apply_ln_to_stack(final[None], N_LAYERS)[0] @ directions
+        torch.testing.assert_close(projected.sum(0), expected)
+
     def test_weight_processing_leaves_layer_scaled_writes_uncentered(self, reference, pixel_values):
         bridge = _bridge(reference)
         # fold_ln and center_unembed need an unembedding, which a bare encoder lacks.

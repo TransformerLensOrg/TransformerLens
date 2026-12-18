@@ -35,6 +35,16 @@ class _Dinov2BlockBridge(BlockBridge):
     def _is_standalone_hidden_state_call(args: tuple, kwargs: dict) -> bool:
         return False
 
+    # Read by the cache: the per-channel scales HF applies to the attention and MLP
+    # outputs before the residual add, which W_O and W_out leave out.
+    @property
+    def attn_layer_scale(self) -> torch.Tensor:
+        return self.ls1.original_component.lambda1
+
+    @property
+    def mlp_layer_scale(self) -> torch.Tensor:
+        return self.ls2.original_component.lambda1
+
 
 class _Dinov2AttentionBridge(AttentionBridge):
     """Runs DINOv2's unmasked dot-product attention itself (HF's eager steps), so
@@ -79,8 +89,9 @@ class Dinov2ArchitectureAdapter(ArchitectureAdapter):
 
     Pre-LN ViT blocks whose sublayer outputs are scaled per channel (`layer_scale1`,
     `layer_scale2`) before the residual add, so hook_attn_out / hook_mlp_out read the
-    scaled outputs. Register tokens, the mask token and position-embedding
-    interpolation all live inside the wrapped embeddings module.
+    scaled outputs and the cache applies the scales to head and neuron results.
+    Register tokens, the mask token and position-embedding interpolation all live
+    inside the wrapped embeddings module.
     """
 
     supports_generation: bool = False
