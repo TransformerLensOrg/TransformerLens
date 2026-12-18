@@ -133,10 +133,68 @@ class NormalizationBridge(GeneralizedComponent):
             result = self._hf_autograd_forward_with_hooks(hidden_states)
         elif hasattr(self.config, "layer_norm_folding") and self.config.layer_norm_folding:
             result = self._hf_autograd_forward_with_hooks(hidden_states)
+        elif self._intermediates_observe_only():
+            result = self._fused_norm_forward(hidden_states)
         else:
             result = self._python_norm_forward(hidden_states)
         output = self.hook_out(result)
         return output
+
+    def _intermediates_observe_only(self) -> bool:
+        """True when hook_scale / hook_normalized can't affect this call's output.
+
+        That is: both are plain HookPoints (nothing spliced in) with no hooks at all, or only
+        library caching hooks (``run_with_cache`` /
+        ``add_caching_hooks``), which record the value without editing it. Backward,
+        pre-forward and global module hooks, and any user hook, need the python path.
+        """
+        if module_hooks._global_forward_hooks or module_hooks._global_forward_pre_hooks:
+            return False
+        if module_hooks._global_backward_hooks or module_hooks._global_backward_pre_hooks:
+            return False
+        if isinstance(self._eps(), torch.Tensor):
+            return False
+        for point in (self.hook_scale, self.hook_normalized):
+            # A module spliced in at the hook point (e.g. an SAE) computes something: run it.
+            if type(point).forward is not HookPoint.forward:
+                return False
+            if point._forward_pre_hooks or point._backward_hooks or point._backward_pre_hooks:
+                return False
+            for hook in point._forward_hooks.values():
+                if not getattr(hook, "_is_caching_hook", False):
+                    return False
+        return True
+
+    def _fused_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """The python-norm computation as one fused kernel, for when its intermediates are only observed.
+
+        Same math as ``_python_norm_forward`` (float32 upcast, eps inside the sqrt, then the
+        weight/bias step); the fused kernel's rounding differs at float-epsilon scale. If
+        caching hooks are attached, the intermediates are computed exactly as the python path
+        computes them and handed to the hooks, but the output stays the fused one, so caching
+        never changes a run's numerics.
+        """
+        input_dtype = hidden_states.dtype
+        if input_dtype not in (torch.float32, torch.float64):
+            hidden_states = hidden_states.float()
+        if self.hook_scale._forward_hooks or self.hook_normalized._forward_hooks:
+            with torch.no_grad():
+                centered = (
+                    hidden_states
+                    if self.uses_rms_norm
+                    else hidden_states - hidden_states.mean(-1, keepdim=True)
+                )
+                scale = (centered.pow(2).mean(-1, keepdim=True) + self._eps()).sqrt()
+                self.hook_scale(scale)
+                if self.hook_normalized._forward_hooks:
+                    self.hook_normalized(centered / scale)
+        shape = (hidden_states.shape[-1],)
+        eps = float(self._eps())
+        if self.uses_rms_norm:
+            normalized = torch.nn.functional.rms_norm(hidden_states, shape, eps=eps)
+        else:
+            normalized = torch.nn.functional.layer_norm(hidden_states, shape, eps=eps)
+        return self._apply_weight_and_bias(normalized, input_dtype)
 
     def _python_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """From-scratch normalization with live hooks: edits propagate, gradients flow."""
