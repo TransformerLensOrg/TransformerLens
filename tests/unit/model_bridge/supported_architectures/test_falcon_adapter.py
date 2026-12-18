@@ -352,7 +352,9 @@ class TestFalconALiBiCachedGeneration:
 
         from transformer_lens.model_bridge.sources import build_bridge_from_module
 
-        torch.manual_seed(4)
+        # With this seed HF's greedy continuations are non-degenerate on both sides of
+        # huggingface/transformers#51359, which changed Falcon's eager ALiBi logits.
+        torch.manual_seed(16)
         # falcon-rw layout: ALiBi + sequential block; eager to match the
         # bridge's reimplemented attention path.
         hf_config = FalconConfig(

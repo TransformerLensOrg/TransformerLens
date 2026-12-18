@@ -12,8 +12,15 @@ def bridge():
     config = GPT2Config(vocab_size=32, n_positions=32, n_embd=16, n_layer=2, n_head=2)
     config._attn_implementation = "eager"
     with torch.random.fork_rng():
-        torch.manual_seed(1)
         model = GPT2LMHeadModel(config).eval()
+        # Re-draw the weights so the fixture does not depend on the library's init
+        # scheme (GPT-2's changed in huggingface/transformers#47459). With this seed,
+        # positions 7, 8, 9 change every greedy token after [1, 2, 3].
+        torch.manual_seed(8)
+        with torch.no_grad():
+            for param in model.parameters():
+                if param.dim() > 1:
+                    param.normal_(mean=0.0, std=0.02)
     return build_bridge_from_module(
         model, "GPT2LMHeadModel", hf_config=config, dtype=torch.float32, device="cpu"
     ).eval()
@@ -22,6 +29,15 @@ def bridge():
 def _positions(prompt_positions, extra):
     offsets = torch.arange(1, extra + 1, device=prompt_positions.device)
     return torch.cat([prompt_positions, prompt_positions[:, -1:] + offsets], dim=-1)
+
+
+def _greedy_with_positions(bridge, tokens, positions, steps):
+    """Reference: greedy decoding by repeated forward passes with explicit positions."""
+    with torch.no_grad():
+        for step in range(steps):
+            logits = bridge(tokens, position_ids=_positions(positions, step))[:, -1]
+            tokens = torch.cat([tokens, logits.argmax(-1, keepdim=True)], dim=-1)
+    return tokens
 
 
 def _check_explicit_positions(bridge, cached, mask_kind, broadcast):
@@ -90,16 +106,18 @@ def test_rotary_positions_match_manual_loop(cached, mask_kind):
 
 @pytest.mark.parametrize("cached", [False, True])
 def test_issue_reproduction_changes_generated_token(bridge, cached):
-    result = bridge.generate(
-        torch.tensor([[1, 2, 3]]),
-        position_ids=torch.tensor([[7, 8, 9]]),
+    tokens = torch.tensor([[1, 2, 3]])
+    positions = torch.tensor([[7, 8, 9]])
+    opts = dict(
         max_new_tokens=3,
         do_sample=False,
         stop_at_eos=False,
         verbose=False,
         use_past_kv_cache=cached,
     )
-    assert result.tolist() == [[1, 2, 3, 3, 3, 15]]
+    result = bridge.generate(tokens, position_ids=positions, **opts)
+    assert torch.equal(result, _greedy_with_positions(bridge, tokens, positions, 3))
+    assert not torch.equal(result, bridge.generate(tokens, **opts))
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -155,9 +173,11 @@ def test_default_positions_match_explicit_default(bridge, cached, masked):
 
 @pytest.mark.parametrize("cached", [False, True])
 def test_explicit_positions_do_not_depend_on_derivation_gate(bridge, monkeypatch, cached):
+    tokens = torch.tensor([[1, 2, 3]])
+    expected = _greedy_with_positions(bridge, tokens, torch.tensor([[7, 8, 9]]), 3)
     monkeypatch.setattr(bridge, "_accepts_derived_position_ids", lambda: False)
     result = bridge.generate(
-        torch.tensor([[1, 2, 3]]),
+        tokens,
         position_ids=torch.tensor([[7, 8, 9]], dtype=torch.int32),
         max_new_tokens=3,
         do_sample=False,
@@ -166,7 +186,7 @@ def test_explicit_positions_do_not_depend_on_derivation_gate(bridge, monkeypatch
         use_past_kv_cache=cached,
         output_attentions=False,
     )
-    assert result.tolist() == [[1, 2, 3, 3, 3, 15]]
+    assert torch.equal(result, expected)
 
 
 @pytest.mark.parametrize(
