@@ -959,6 +959,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         if fold_ln:
             self._fold_layer_norms_into_batched_experts()
         if adapter is not None:
+            # For writes the state dict cannot carry, such as ViT's embeddings.
+            adapter._center_writing_weights_requested = center_writing_weights
             adapter.postprocess_weights(self)
 
     def _block_submodule_key_to_bridge(self, key: str) -> str:

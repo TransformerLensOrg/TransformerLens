@@ -34,8 +34,9 @@ def _model_id(param):
 
 
 def _compat_pair(config_class, model_class):
-    """Fresh tiny model with non-trivial LayerNorm affine and q/v biases (so folding has
-    something to move), an unwrapped copy, and a bridge over the original."""
+    """Fresh tiny model with non-trivial LayerNorm affine, q/v biases and embeddings (so
+    folding and centering have something to move), an unwrapped copy, and a bridge over
+    the original."""
     torch.manual_seed(0)
     cfg = config_class(
         hidden_size=D_MODEL,
@@ -51,7 +52,11 @@ def _compat_pair(config_class, model_class):
     model = model_class(cfg).eval()
     with torch.no_grad():
         for name, param in model.named_parameters():
-            if "layernorm" in name or name.endswith(("q_proj.bias", "v_proj.bias")):
+            if (
+                "layernorm" in name
+                or "embeddings" in name
+                or name.endswith(("q_proj.bias", "v_proj.bias"))
+            ):
                 param.add_(0.3 * torch.randn_like(param))
     reference = copy.deepcopy(model)
     bridge = build_bridge_from_module(
@@ -90,6 +95,15 @@ def _centered(logits):
     return logits - logits.mean(dim=-1, keepdim=True)
 
 
+def _assert_residual_stream_mean_zero(bridge, pixel_values):
+    """Every write to the residual stream is centered, the embeddings' included."""
+    _, cache = bridge.run_with_cache(pixel_values)
+    for i in range(bridge.cfg.n_layers):
+        for site in ("pre", "mid", "post"):
+            name = f"blocks.{i}.hook_resid_{site}"
+            assert cache[name].mean(dim=-1).abs().max() < 1e-5, name
+
+
 def _assert_block_norms_folded(encoder):
     for layer in encoder.layers:
         for norm in (layer.layernorm_before, layer.layernorm_after):
@@ -112,6 +126,9 @@ class TestViTTinyBareEncoderCompatibilityMode:
         _assert_block_norms_folded(hf)
         assert torch.equal(hf.layernorm.weight, reference.layernorm.weight)
         assert torch.equal(hf.layernorm.bias, reference.layernorm.bias)
+
+    def test_residual_stream_is_mean_zero(self, bare, pixel_values):
+        _assert_residual_stream_mean_zero(bare[0], pixel_values)
 
 
 class TestViTTinyClassifierCompatibilityMode:
@@ -137,6 +154,29 @@ class TestViTTinyClassifierCompatibilityMode:
             assert layer.attention.o_proj.weight.mean(dim=0).abs().max() < 1e-6
             assert layer.mlp.fc2.weight.mean(dim=0).abs().max() < 1e-6
         assert bridge.original_model.classifier.weight.mean(dim=0).abs().max() < 1e-6
+
+    def test_residual_stream_is_mean_zero(self, classifier, pixel_values):
+        _assert_residual_stream_mean_zero(classifier[0], pixel_values)
+
+
+class TestViTTinyRefactorFactoredAttnMatrices:
+    @pytest.mark.parametrize("center_writing_weights", [True, False])
+    @pytest.mark.parametrize("models", BARE + CLASSIFIERS, ids=_model_id)
+    def test_refactor_applies_and_keeps_output(self, models, center_writing_weights, pixel_values):
+        """Each head's W_O becomes orthonormal; the output stays that of the processed model."""
+        flags = dict(center_writing_weights=center_writing_weights, disable_warnings=True)
+        processed, _ = _compat_pair(*models)
+        processed.enable_compatibility_mode(**flags)
+        refactored, _ = _compat_pair(*models)
+        refactored.enable_compatibility_mode(refactor_factored_attn_matrices=True, **flags)
+        with torch.no_grad():
+            expected = processed(pixel_values)
+            output = refactored(pixel_values)
+        assert (output - expected).abs().max().item() < 1e-5
+        d_head = refactored.cfg.d_head
+        for layer in refactored.original_model.base_model.layers:
+            for W_O in layer.attention.o_proj.weight.T.split(d_head):
+                assert torch.allclose(W_O @ W_O.T, torch.eye(d_head), atol=1e-5)
 
 
 class TestViTTinyNoProcessing:
