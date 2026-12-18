@@ -1,5 +1,6 @@
 """OPT architecture adapter."""
 
+import weakref
 from typing import Any, Iterator
 
 import torch
@@ -41,8 +42,11 @@ class _UnflattenTokens(BaseTensorConversion):
     def __init__(self) -> None:
         super().__init__()
         self.batch_seq: tuple[int, int] | None = None
+        # The view given to the hook and its flat source, held weakly so no activation outlives it.
+        self._unflattened: tuple[weakref.ref, weakref.ref] | None = None
 
     def handle_conversion(self, input_value, *full_context):
+        self._unflattened = None
         bs = self.batch_seq
         if (
             bs is not None
@@ -50,10 +54,19 @@ class _UnflattenTokens(BaseTensorConversion):
             and input_value.dim() == 2
             and input_value.shape[0] == bs[0] * bs[1]
         ):
-            return input_value.view(bs[0], bs[1], input_value.shape[-1])
+            view = input_value.view(bs[0], bs[1], input_value.shape[-1])
+            self._unflattened = (weakref.ref(view), weakref.ref(input_value))
+            return view
         return input_value
 
     def revert(self, input_value, *full_context):
+        unflattened, self._unflattened = self._unflattened, None
+        if unflattened is not None and unflattened[0]() is input_value:
+            # Unchanged return: give back the original tensor, since NormalizationBridge
+            # counts any other object (even a reshape of the same values) as an edit.
+            original = unflattened[1]()
+            if original is not None:
+                return original
         bs = self.batch_seq
         if (
             bs is not None

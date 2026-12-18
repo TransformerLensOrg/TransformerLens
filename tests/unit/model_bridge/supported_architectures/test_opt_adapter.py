@@ -8,6 +8,8 @@ Tests cover:
 - OPT-350m projection mapping
 """
 
+import warnings
+
 import pytest
 import torch
 
@@ -342,6 +344,35 @@ class TestOptMLPHookShapes:
 
         assert seen["scale"] == (self.BATCH, self.SEQ, 1), seen
         assert seen["normalized"] == (self.BATCH, self.SEQ, self.D_MODEL), seen
+
+    def test_ln2_hooks_returning_input_keep_exact_output_and_gradients(self) -> None:
+        """run_with_cache's hooks return their input; ln2 must not count that as an edit."""
+        block = self._wired_block()
+        ln2 = block.submodules["ln2"]
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            x = torch.randn(self.BATCH, self.SEQ, self.D_MODEL, requires_grad=True)
+        parameters = (x, *ln2.original_component.parameters())
+        expected = block(x)[0]
+        ln2.hook_scale.add_hook(lambda t, hook: t)
+        ln2.hook_normalized.add_hook(lambda t, hook: t)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            actual = block(x)[0]
+
+        assert torch.equal(actual, expected)
+        actual_grads = torch.autograd.grad(actual.sum(), parameters)
+        expected_grads = torch.autograd.grad(expected.sum(), parameters)
+        for actual_grad, expected_grad in zip(actual_grads, expected_grads):
+            assert torch.equal(actual_grad, expected_grad)
+
+    @pytest.mark.parametrize("hook_name", ["hook_scale", "hook_normalized"])
+    def test_ln2_detach_hook_counts_as_edit(self, hook_name: str) -> None:
+        """Same values but cut from autograd, so the norm must use the hooked tensor."""
+        block = self._wired_block()
+        getattr(block.submodules["ln2"], hook_name).add_hook(lambda t, hook: t.detach())
+        with pytest.warns(UserWarning, match="edited hook_scale/hook_normalized"):
+            block(torch.randn(self.BATCH, self.SEQ, self.D_MODEL))
 
     def test_editing_hook_write_lands_positionally(self) -> None:
         """The revert half: a 3D write from a hook must reach HF's 2D math at
