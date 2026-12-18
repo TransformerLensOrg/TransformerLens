@@ -366,3 +366,41 @@ class TestViTPrepareModel:
     ) -> None:
         with pytest.raises(NotImplementedError, match="distillation_classifier"):
             adapter.prepare_model(self._deit_with_teacher())
+
+
+# ---------------------------------------------------------------------------
+# residual_layout() — where compatibility-mode weight processing folds and centers
+# ---------------------------------------------------------------------------
+
+
+class TestViTResidualLayout:
+    """For the default 12-layer cfg."""
+
+    def test_block_norms_feed_their_own_sublayers(self, adapter: ViTArchitectureAdapter) -> None:
+        layout = adapter.residual_layout()
+        assert layout.norm_readers["blocks.11.ln1"] == [
+            "blocks.11.attn.q",
+            "blocks.11.attn.k",
+            "blocks.11.attn.v",
+        ]
+        assert layout.norm_readers["blocks.11.ln2"] == ["blocks.11.mlp.in"]
+
+    def test_bare_encoder_leaves_ln_final_unfolded(self, adapter: ViTArchitectureAdapter) -> None:
+        adapter.prepare_model(SimpleNamespace(pooler=SimpleNamespace(dense=SimpleNamespace())))
+        layout = adapter.residual_layout()
+        assert "ln_final" not in layout.norm_readers
+        assert len(layout.norm_readers) == 2 * 12
+
+    def test_classifier_reads_ln_final(self, adapter: ViTArchitectureAdapter) -> None:
+        adapter.prepare_model(SimpleNamespace(deit=SimpleNamespace(), classifier=SimpleNamespace()))
+        layout = adapter.residual_layout()
+        assert layout.norm_readers["ln_final"] == ["unembed"]
+        assert len(layout.norm_readers) == 2 * 12 + 1
+
+    def test_writers_and_value_output_pairs(self, adapter: ViTArchitectureAdapter) -> None:
+        layout = adapter.residual_layout()
+        assert len(layout.residual_writers) == 2 * 12
+        assert {"blocks.0.attn.o", "blocks.0.mlp.out"} <= set(layout.residual_writers)
+        assert layout.embedding_writers == []
+        assert len(layout.value_output_pairs) == 12
+        assert layout.value_output_pairs[0] == ("blocks.0.attn.v", "blocks.0.attn.o")

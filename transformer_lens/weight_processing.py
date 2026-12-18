@@ -1879,7 +1879,7 @@ class ProcessWeights:
                         state_dict[b_O_key] = ProcessWeights.convert_tensor_to_hf_format(
                             b_O_key, b_O, cfg, adapter, layer_idx
                         )
-        if refactor_factored_attn_matrices and layout is not None:
+        if refactor_factored_attn_matrices and layout is not None and not layout.refactor_attention:
             import warnings
 
             warnings.warn(
