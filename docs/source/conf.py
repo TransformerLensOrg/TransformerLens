@@ -138,6 +138,7 @@ def run_apidoc(_app: Optional[Any] = None):
         "transformer_lens.rst": "ActivationCache, FactoredMatrix, SVDInterpreter, EasyTransformerConfig",
         "transformer_lens.config.rst": "TransformerBridgeConfig, TransformerLensConfig",
         "transformer_lens.conversion_utils.rst": "HookConversionSet",
+        "transformer_lens.tools.analysis.rst": "jacobian_scopes",
     }
 
     for filename, excluded_members in package_excludes.items():
