@@ -1967,11 +1967,14 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             else (first_param.device if first_param is not None else self.cfg.device)
         )
         accumulated = torch.zeros(self.cfg.d_model, device=device, dtype=dtype)
+        # Per-channel layer scales (DINOv2) multiply each sublayer's output, bias included.
+        apply_layer_scale = ActivationCache._apply_layer_scale
         for i in range(layer):
             block = self.blocks[i]
             scale = getattr(block, "residual_contribution_scale", 1.0)
             b_O = self._get_block_variant_bias(block)
             if b_O is not None:
+                b_O = apply_layer_scale(b_O, block, "attn_layer_scale")
                 accumulated = accumulated + b_O.to(accumulated.device) * scale
             if include_mlp_biases and "mlp" in block._modules:
                 b_out = getattr(block.mlp, "b_out", None)
@@ -1979,6 +1982,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                     mlp_scale = getattr(block, "mlp_contribution_scale", scale) * getattr(
                         block.mlp, "_neuron_contribution_scale", 1.0
                     )
+                    b_out = apply_layer_scale(b_out, block, "mlp_layer_scale")
                     accumulated = accumulated + b_out.to(accumulated.device) * mlp_scale
         if mlp_input:
             assert layer < self.cfg.n_layers, "Cannot include attn_bias from beyond the final layer"
@@ -1987,6 +1991,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 scale = getattr(block, "residual_contribution_scale", 1.0)
                 b_O = self._get_block_variant_bias(block)
                 if b_O is not None:
+                    b_O = apply_layer_scale(b_O, block, "attn_layer_scale")
                     accumulated = accumulated + b_O.to(accumulated.device) * scale
         return accumulated
 
