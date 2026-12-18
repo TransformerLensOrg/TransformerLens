@@ -374,7 +374,7 @@ CANONICAL_AUTHORS_BY_ARCH: dict[str, list[str]] = {
     "DeiTModel": ["facebook"],
     "DeiTForImageClassification": ["facebook"],
     "SiglipVisionModel": ["google"],
-    "SiglipForImageClassification": ["google"],
+    "SiglipForImageClassification": ["prithivMLmods"],
     "Zamba2ForCausalLM": ["Zyphra"],
 }
 

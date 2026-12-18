@@ -3,6 +3,8 @@
 from types import SimpleNamespace
 from typing import Any
 
+from transformers import AutoModel, AutoModelForImageClassification
+
 from transformer_lens.config.transformer_bridge_config import TransformerBridgeConfig
 from transformer_lens.model_bridge.generalized_components import (
     BlockBridge,
@@ -16,6 +18,9 @@ from transformer_lens.model_bridge.generalized_components.vision_classifier_head
 )
 from transformer_lens.model_bridge.sources._hf_format import (
     determine_architecture_from_hf_config,
+)
+from transformer_lens.model_bridge.sources.transformers import (
+    get_hf_model_class_for_architecture,
 )
 from transformer_lens.model_bridge.supported_architectures.siglip import (
     SiglipArchitectureAdapter,
@@ -120,3 +125,16 @@ class TestSiglipTwoTowerCheckpoint:
     def test_tower_loaded_from_a_two_tower_checkpoint_routes_to_the_adapter(self) -> None:
         config = SimpleNamespace(model_type="siglip_vision_model", architectures=None)
         assert determine_architecture_from_hf_config(config) == "SiglipVisionModel"
+
+
+class TestSiglipLoaderClass:
+    """boot_transformers picks the HF auto class from the vision sets in utilities/architectures.py."""
+
+    def test_classifier_loads_via_image_classification_auto_class(self) -> None:
+        assert (
+            get_hf_model_class_for_architecture("SiglipForImageClassification")
+            is AutoModelForImageClassification
+        )
+
+    def test_bare_tower_loads_via_auto_model(self) -> None:
+        assert get_hf_model_class_for_architecture("SiglipVisionModel") is AutoModel
