@@ -104,6 +104,7 @@ VISION_MODEL_ARCHITECTURES: set[str] = {
     "DeiTModel",
 }
 VISION_CLASSIFICATION_ARCHITECTURES: set[str] = {
+    "BeitForImageClassification",
     "ViTForImageClassification",
     "DeiTForImageClassification",
 }

@@ -84,6 +84,7 @@ Big-model adapter tests use `@pytest.mark.slow`, CI tier filters `-m "not slow"`
 |---|---|
 | [`integration/model_bridge/test_exaone4_adapter.py`:17](integration/model_bridge/test_exaone4_adapter.py) | EXAONE-4.0 1.2B |
 | [`integration/model_bridge/test_bd3lm_adapter.py`:20](integration/model_bridge/test_bd3lm_adapter.py) | BD3LM-OWT (remote code; slow to avoid HF fetch on standard runs) |
+| [`integration/model_bridge/test_beit_adapter.py`:12](integration/model_bridge/test_beit_adapter.py) | beit-base-patch16-224 and dit-base-finetuned-rvlcdip, 86M each; not in the CI cache allowlist (test_beit_tiny.py keeps the same surfaces in CI on random weights) |
 | [`integration/model_bridge/test_bitnet_adapter.py`:15](integration/model_bridge/test_bitnet_adapter.py) | BitNet 2.4B |
 | [`integration/model_bridge/test_cohere2_adapter.py`:18](integration/model_bridge/test_cohere2_adapter.py) | tiny-Cohere2ForCausalLM (CPU-safe, but HF fetch) |
 | [`integration/model_bridge/test_falcon_h1_adapter.py`:37](integration/model_bridge/test_falcon_h1_adapter.py) | Falcon-H1 Tiny-90M + 0.5B parity suite |
