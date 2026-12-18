@@ -5,6 +5,7 @@ through the adapter, so there are no config-conversion tests here.
 """
 
 import pytest
+from transformers import Qwen3NextConfig, Qwen3NextForCausalLM
 
 from tests.unit.model_bridge.supported_architectures.helpers import (
     DENSE_KEYS,
@@ -224,14 +225,6 @@ class TestQwen3NextArchitectureGuards:
         return Qwen3NextArchitectureAdapter(_make_bridge_cfg())
 
 
-try:
-    from transformers import Qwen3NextConfig, Qwen3NextForCausalLM
-
-    _QWEN3NEXT_AVAILABLE = True
-except ImportError:
-    _QWEN3NEXT_AVAILABLE = False
-
-
 def _make_tiny_hf_model():
     """Tiny Qwen3Next model: 8 layers (full-attn at 3, 7), sparse MoE on every layer to exercise the MoE path."""
     cfg = Qwen3NextConfig(
@@ -295,10 +288,6 @@ def _make_tiny_bridge():
     return TransformerBridge(hf_model, adapter, tokenizer=MagicMock()), hf_model
 
 
-@pytest.mark.skipif(
-    not _QWEN3NEXT_AVAILABLE,
-    reason="Qwen3NextForCausalLM not available in installed transformers",
-)
 class TestQwen3NextIntegration:
     """End-to-end tests; linear-attn falls back to torch when flash-linear-attention is absent."""
 
@@ -373,10 +362,6 @@ class TestQwen3NextIntegration:
         ), f"Expected MLP output shape ({batch}, {seq}, {d_model}), got {output.shape}"
 
 
-@pytest.mark.skipif(
-    not _QWEN3NEXT_AVAILABLE,
-    reason="Qwen3NextForCausalLM not available in installed transformers",
-)
 class TestQwen3NextRMSNormOffset:
     """Norm paths the bridge computes itself must apply HF's (1 + weight) scale."""
 
