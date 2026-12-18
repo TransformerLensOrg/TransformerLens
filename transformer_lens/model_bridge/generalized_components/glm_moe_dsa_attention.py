@@ -6,6 +6,8 @@ from typing import Any, Dict, Optional
 
 import torch
 import torch.nn.functional as F
+import transformers
+from packaging import version
 
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge.generalized_components.base import (
@@ -14,6 +16,11 @@ from transformer_lens.model_bridge.generalized_components.base import (
 from transformer_lens.model_bridge.generalized_components.mla_attention import (
     MLAAttentionBridge,
 )
+
+# transformers 5.26 (huggingface/transformers#51202) passes the layer cumulative valid-token
+# counts for the indexer instead of an additive mask, drops the indexer's position_ids, and
+# masks the scores by the top-k selection alone (-1 marks an unavailable selection).
+_TOPK_ONLY_MASKING = version.parse(transformers.__version__).release >= (5, 26)
 
 
 def _apply_rotary_pos_emb_single(
@@ -165,7 +172,10 @@ class GlmMoeDsaAttentionBridge(MLAAttentionBridge):
             )
 
         if hf_attn.indexer is not None:
-            if attention_mask is not None and attention_mask.dim() == 4:
+            if _TOPK_ONLY_MASKING:
+                # Already the indexer's own mask (valid-token counts); pass it as given.
+                indexer_mask = attention_mask
+            elif attention_mask is not None and attention_mask.dim() == 4:
                 indexer_mask = attention_mask[:, 0, :, :]
             elif attention_mask is not None:
                 indexer_mask = attention_mask.unsqueeze(1)
@@ -177,12 +187,13 @@ class GlmMoeDsaAttentionBridge(MLAAttentionBridge):
             # A signature naming neither (e.g. a *args/**kwargs wrapper) keeps the old name.
             indexer_params = inspect.signature(hf_attn.indexer.forward).parameters
             cache_kwarg = "cache" if "cache" in indexer_params else "past_key_values"
+            legacy_position_ids = () if _TOPK_ONLY_MASKING else (position_ids,)
             topk_indices = hf_attn.indexer(
                 hidden_states,
                 q_resid,
                 position_embeddings,
                 indexer_mask,
-                position_ids,
+                *legacy_position_ids,
                 **{cache_kwarg: past_key_values},
             )
         else:
@@ -195,15 +206,21 @@ class GlmMoeDsaAttentionBridge(MLAAttentionBridge):
         topk_indices = self.hook_topk_indices(topk_indices)
 
         total_len = key_states.shape[2]
+        # A spare last column takes the -1 (unavailable) selections and is dropped.
         index_mask = torch.full(
-            (batch_size, seq_length, total_len),
+            (batch_size, seq_length, total_len + 1),
             float("-inf"),
             device=hidden_states.device,
             dtype=query_states.dtype,
         )
-        index_mask.scatter_(-1, topk_indices, 0.0)
-        index_mask = self.hook_dsa_mask(index_mask).unsqueeze(1)
-        if attention_mask is not None and attention_mask.dim() == 4:
+        index_mask.scatter_(-1, topk_indices.masked_fill(topk_indices < 0, total_len), 0.0)
+        index_mask = self.hook_dsa_mask(index_mask[..., :total_len].contiguous()).unsqueeze(1)
+        if _TOPK_ONLY_MASKING:
+            # HF masks unselected keys with finfo.min, so a query with no selection stays finite.
+            attn_scores_mask = self._normalize_compatibility_mask_sentinel(
+                index_mask.clamp_min(torch.finfo(index_mask.dtype).min)
+            )
+        elif attention_mask is not None and attention_mask.dim() == 4:
             # Only the score path needs the compat sentinel; the indexer mask above
             # feeds HF's own module and stays as HF built it.
             padding_mask = self._normalize_compatibility_mask_sentinel(

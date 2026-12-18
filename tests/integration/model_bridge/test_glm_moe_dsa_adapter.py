@@ -100,6 +100,26 @@ class TestGlmMoeDsaBridge:
         # regressions while accepting the white-box inaccuracy.
         assert max_diff < 2e-3, f"Bridge vs HF max diff = {max_diff}"
 
+    def test_cached_greedy_generation_matches_hf(self) -> None:
+        bridge, hf_reference = tiny_glm_moe_dsa_bridge()
+        prompt = torch.tensor([[5, 6, 7, 8, 9, 10, 11, 12]])
+
+        with torch.no_grad():
+            hf_tokens = hf_reference.generate(
+                prompt, max_new_tokens=8, min_new_tokens=8, do_sample=False, pad_token_id=0
+            )
+        bridge_tokens = bridge.generate(
+            prompt,
+            max_new_tokens=8,
+            do_sample=False,
+            stop_at_eos=False,
+            use_past_kv_cache=True,
+            verbose=False,
+            return_type="tokens",
+        )
+
+        assert torch.equal(bridge_tokens, hf_tokens)
+
     def test_run_with_cache_captures_mla_and_dsa_hooks(self) -> None:
         bridge, _ = tiny_glm_moe_dsa_bridge()
         tokens = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
@@ -171,6 +191,18 @@ class TestGlmMoeDsaLeftPaddingSentinel:
 
         assert torch.isneginf(dsa_mask).any()
         assert (dsa_mask == 0).any()
+
+    def test_left_padded_batch_matches_hf_on_real_tokens(self) -> None:
+        bridge, hf_reference = tiny_glm_moe_dsa_bridge()
+
+        with torch.no_grad():
+            bridge_out = bridge(LEFT_PADDED_TOKENS, attention_mask=LEFT_PADDED_MASK)
+            hf_out = hf_reference(LEFT_PADDED_TOKENS, attention_mask=LEFT_PADDED_MASK).logits
+
+        assert not torch.isnan(bridge_out).any()
+        real = LEFT_PADDED_MASK.bool()
+        max_diff = (bridge_out[real] - hf_out[real]).abs().max().item()
+        assert max_diff < 2e-3, f"Bridge vs HF max diff = {max_diff}"
 
     def test_native_mode_keeps_the_huggingface_sentinel(self) -> None:
         """Only compatibility mode rewrites the sentinel; native mode stays HF-shaped."""
