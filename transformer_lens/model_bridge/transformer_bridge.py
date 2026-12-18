@@ -911,6 +911,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
 
         if adapter and hasattr(adapter, "preprocess_weights"):
             adapter._fold_ln_requested = fold_ln  # type: ignore[union-attr]
+            adapter._center_unembed_requested = center_unembed
             state_dict = adapter.preprocess_weights(state_dict)
 
         # Use the unified ProcessWeights.process_weights() pipeline.

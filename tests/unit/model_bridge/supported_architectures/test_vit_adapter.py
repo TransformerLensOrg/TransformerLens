@@ -15,7 +15,8 @@ Tests cover:
 - prepare_model(): bare model / ViTForImageClassification / DeiTForImageClassification
   prefix rebinding + classifier injection, and DeiTForImageClassificationWithTeacher's
   two heads
-- preprocess_weights(): folds ln_final into the distillation head only when asked
+- preprocess_weights(): folds ln_final into the distillation head and centers it over the
+  classes, each only when asked
 
 NOTE (transformers ViT/DeiT flattening refactor): current transformers removed
 the separate `ViTEncoder`/`ViTSelfAttention`/`ViTSelfOutput`/`ViTIntermediate`/
@@ -374,7 +375,7 @@ class TestViTPrepareModel:
 
 
 class TestViTPreprocessWeights:
-    """Only the distillation head gets an ln_final fold here; process_weights does the rest."""
+    """Only the distillation head is folded and centered here; process_weights does the rest."""
 
     def _state_dict(self, d_model: int = 8, labels: int = 3) -> dict[str, torch.Tensor]:
         gen = torch.Generator().manual_seed(0)
@@ -390,6 +391,7 @@ class TestViTPreprocessWeights:
     def test_folds_ln_final_into_distillation_head(self, adapter: ViTArchitectureAdapter) -> None:
         state_dict = self._state_dict()
         original = {k: v.clone() for k, v in state_dict.items()}
+        adapter._center_unembed_requested = False
         out = adapter.preprocess_weights(state_dict)
         weight = original["distillation_unembed.weight"]
         folded = weight * original["ln_final.weight"]
@@ -403,10 +405,29 @@ class TestViTPreprocessWeights:
         for key in ("ln_final.weight", "ln_final.bias", "unembed.weight", "unembed.bias"):
             assert torch.equal(out[key], original[key]), key
 
-    def test_no_fold_when_fold_ln_is_off(self, adapter: ViTArchitectureAdapter) -> None:
+    def test_centers_distillation_head_over_classes(self, adapter: ViTArchitectureAdapter) -> None:
         state_dict = self._state_dict()
         original = {k: v.clone() for k, v in state_dict.items()}
         adapter._fold_ln_requested = False
+        out = adapter.preprocess_weights(state_dict)
+        weight, bias = (
+            original["distillation_unembed.weight"],
+            original["distillation_unembed.bias"],
+        )
+        torch.testing.assert_close(
+            out["distillation_unembed.weight"], weight - weight.mean(dim=0, keepdim=True)
+        )
+        torch.testing.assert_close(out["distillation_unembed.bias"], bias - bias.mean())
+        for key in ("ln_final.weight", "ln_final.bias", "unembed.weight", "unembed.bias"):
+            assert torch.equal(out[key], original[key]), key
+
+    def test_untouched_when_fold_ln_and_center_unembed_are_off(
+        self, adapter: ViTArchitectureAdapter
+    ) -> None:
+        state_dict = self._state_dict()
+        original = {k: v.clone() for k, v in state_dict.items()}
+        adapter._fold_ln_requested = False
+        adapter._center_unembed_requested = False
         out = adapter.preprocess_weights(state_dict)
         assert all(torch.equal(out[k], original[k]) for k in original)
 

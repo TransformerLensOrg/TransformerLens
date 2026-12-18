@@ -440,12 +440,25 @@ class TestDeiTWithTeacherTiny:
         def centered(t: torch.Tensor) -> torch.Tensor:
             return t - t.mean(dim=-1, keepdim=True)
 
-        # center_unembed shifts the CLS head, and so the averaged logits, by a per-row constant.
+        # center_unembed shifts each head's logits, and so their average, by a per-row constant.
         torch.testing.assert_close(centered(logits), centered(hf_out.logits))
         torch.testing.assert_close(centered(cache["unembed.hook_out"]), centered(hf_out.cls_logits))
         torch.testing.assert_close(
-            cache["distillation_unembed.hook_out"], hf_out.distillation_logits
+            centered(cache["distillation_unembed.hook_out"]), centered(hf_out.distillation_logits)
         )
+
+    def test_center_unembed_centers_both_heads(self):
+        model = _tiny_deit_with_teacher()
+        bridge = _tiny_bridge(model)
+        bridge.process_weights(center_writing_weights=False)
+        pixel_values = torch.randn(2, 3, 32, 32, generator=torch.Generator().manual_seed(1))
+        with torch.no_grad():
+            hf_logits = model(pixel_values).logits
+            logits, cache = bridge.run_with_cache(pixel_values)
+        for name in ("unembed.hook_out", "distillation_unembed.hook_out"):
+            assert cache[name].mean(dim=-1).abs().max() < 1e-6, name
+        assert logits.mean(dim=-1).abs().max() < 1e-6
+        torch.testing.assert_close(logits.softmax(dim=-1), hf_logits.softmax(dim=-1))
 
 
 # ---------------------------------------------------------------------------

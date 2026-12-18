@@ -207,20 +207,23 @@ class ViTArchitectureAdapter(ArchitectureAdapter):
             self.component_mapping["pooler"] = LinearBridge(name="pooler.dense")
 
     def preprocess_weights(self, state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Fold ln_final into distillation_unembed; fold_layer_norm folds it into unembed only."""
+        """Fold ln_final into distillation_unembed and center it over the classes, as
+        fold_layer_norm and center_unembed do for unembed, the only head they reach."""
         weight = state_dict.get("distillation_unembed.weight")
-        if not self._fold_ln_requested or weight is None:
+        if weight is None:
             return state_dict
+        bias = state_dict["distillation_unembed.bias"]
         # At least float32, as process_weights folds.
         dtype = torch.promote_types(weight.dtype, torch.float32)
-        gamma = state_dict["ln_final.weight"].to(dtype)
-        beta = state_dict["ln_final.bias"].to(dtype)
-        bias = state_dict["distillation_unembed.bias"]
-        state_dict["distillation_unembed.bias"] = (bias.to(dtype) + weight.to(dtype) @ beta).to(
-            bias.dtype
-        )
-        folded = weight.to(dtype) * gamma
-        # Centered over d_model like unembed: the normalized input has zero mean there.
-        folded = folded - folded.mean(dim=-1, keepdim=True)
-        state_dict["distillation_unembed.weight"] = folded.to(weight.dtype)
+        new_weight, new_bias = weight.to(dtype), bias.to(dtype)
+        if self._fold_ln_requested:
+            new_bias = new_bias + new_weight @ state_dict["ln_final.bias"].to(dtype)
+            new_weight = new_weight * state_dict["ln_final.weight"].to(dtype)
+            # Centered over d_model like unembed: the normalized input has zero mean there.
+            new_weight = new_weight - new_weight.mean(dim=-1, keepdim=True)
+        if self._center_unembed_requested:
+            new_weight = new_weight - new_weight.mean(dim=0, keepdim=True)
+            new_bias = new_bias - new_bias.mean()
+        state_dict["distillation_unembed.weight"] = new_weight.to(weight.dtype)
+        state_dict["distillation_unembed.bias"] = new_bias.to(bias.dtype)
         return state_dict
