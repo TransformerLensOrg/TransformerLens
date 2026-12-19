@@ -888,7 +888,8 @@ class AttentionBridge(GeneralizedComponent):
         summed = per_head.sum(dim=-2)
         if bias is not None:
             summed = summed + bias
-        return summed
+        # attn.o never runs on this path; fire its output hook so aliases of it still fire.
+        return self.o.hook_out(summed)
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         """Simplified forward pass - minimal wrapping around original component.
@@ -922,6 +923,9 @@ class AttentionBridge(GeneralizedComponent):
         pattern_hooked_inside = self._pattern_hooked_inside()
         if pattern_hooked_inside:
             kwargs["pattern_fn"] = self.hook_pattern
+        scores_hooked_inside = bool(getattr(self.original_component, "accepts_scores_fn", False))
+        if scores_hooked_inside:
+            kwargs["scores_fn"] = self.hook_attn_scores
         # Relative-position-bias modules (T5 family) return position_bias, not
         # attention weights, in output[1]: force the real weights into the
         # output and capture Q/K to rebuild the pre-softmax scores.
@@ -964,9 +968,10 @@ class AttentionBridge(GeneralizedComponent):
                         )
                     # Also store for potential hook_attn_scores (before softmax)
                     # Note: Most HF implementations return post-softmax weights
-                    self._fire_post_hoc_hook(
-                        self.hook_attn_scores, second_element, "hook_attn_scores"
-                    )
+                    if not scores_hooked_inside:
+                        self._fire_post_hoc_hook(
+                            self.hook_attn_scores, second_element, "hook_attn_scores"
+                        )
                 output = (attn_output, second_element) + output[2:]
         elif isinstance(output, tuple) and len(output) == 1:
             output = (self.hook_out(output[0]),)

@@ -1,5 +1,5 @@
 {
-  "last_updated": "2026-11-28T05:51:18.906866",
+  "last_updated": "2026-12-07T09:57:50.154675",
   "records": [
     {
       "model_id": "Macropodus/macbert4mdcspell_v1",
@@ -42273,6 +42273,54 @@
       "transformerlens_version": "0.0.0",
       "prompt_profile": "chat",
       "p4_scoring_version": 2,
+      "notes": "Full verification completed",
+      "invalidated": false,
+      "invalidation_reason": null
+    },
+    {
+      "model_id": "facebook/deit-tiny-distilled-patch16-224",
+      "architecture_id": "DeiTForImageClassificationWithTeacher",
+      "verified_date": "2026-12-07",
+      "verified_by": "verify_models",
+      "transformerlens_version": "0.0.0",
+      "prompt_profile": null,
+      "p4_scoring_version": null,
+      "notes": "Full verification completed",
+      "invalidated": false,
+      "invalidation_reason": null
+    },
+    {
+      "model_id": "facebook/deit-small-distilled-patch16-224",
+      "architecture_id": "DeiTForImageClassificationWithTeacher",
+      "verified_date": "2026-12-07",
+      "verified_by": "verify_models",
+      "transformerlens_version": "0.0.0",
+      "prompt_profile": null,
+      "p4_scoring_version": null,
+      "notes": "Full verification completed",
+      "invalidated": false,
+      "invalidation_reason": null
+    },
+    {
+      "model_id": "facebook/deit-base-distilled-patch16-224",
+      "architecture_id": "DeiTForImageClassificationWithTeacher",
+      "verified_date": "2026-12-07",
+      "verified_by": "verify_models",
+      "transformerlens_version": "0.0.0",
+      "prompt_profile": null,
+      "p4_scoring_version": null,
+      "notes": "Full verification completed",
+      "invalidated": false,
+      "invalidation_reason": null
+    },
+    {
+      "model_id": "facebook/deit-base-distilled-patch16-384",
+      "architecture_id": "DeiTForImageClassificationWithTeacher",
+      "verified_date": "2026-12-07",
+      "verified_by": "verify_models",
+      "transformerlens_version": "0.0.0",
+      "prompt_profile": null,
+      "p4_scoring_version": null,
       "notes": "Full verification completed",
       "invalidated": false,
       "invalidation_reason": null

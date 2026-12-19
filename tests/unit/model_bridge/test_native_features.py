@@ -142,7 +142,7 @@ def test_attn_scale_one_is_rejected_when_d_head_gt_one():
     cfg = _cfg(d_head=16)
     cfg.use_attn_scale = True
     cfg.attn_scale = 1.0
-    with pytest.raises(ValueError, match="attn_scale=1.0"):
+    with pytest.raises(ValueError, match=r"attn_scale=1\.0.*use_attn_scale=False"):
         TransformerBridge.boot_native(cfg)
 
 
@@ -167,6 +167,37 @@ def test_attn_scale_custom_nondefault_is_allowed():
     cfg.attn_scale = 2.5  # not 1.0, not sqrt(d_head); user knows what they want
     bridge = TransformerBridge.boot_native(cfg)
     assert bridge.original_model.layers[0].attn.scale == 2.5
+
+
+def _expected_pattern(cache, scale: float) -> torch.Tensor:
+    q = cache["blocks.0.attn.hook_q"]
+    k = cache["blocks.0.attn.hook_k"]
+    scores = torch.einsum("bqhd,bkhd->bhqk", q, k) / scale
+    seq = scores.shape[-1]
+    future = torch.triu(torch.ones(seq, seq, dtype=torch.bool), diagonal=1)
+    return scores.masked_fill(future, float("-inf")).softmax(dim=-1)
+
+
+def test_use_attn_scale_false_leaves_scores_unscaled():
+    cfg = _cfg(d_head=16, initializer_range=0.5)
+    cfg.use_attn_scale = False
+    bridge = TransformerBridge.boot_native(cfg)
+    assert bridge.original_model.layers[0].attn.scale == 1.0
+    inputs = torch.randint(0, cfg.d_vocab, (2, cfg.n_ctx))
+    _, cache = bridge.run_with_cache(inputs)
+    pattern = cache["blocks.0.attn.hook_pattern"]
+    torch.testing.assert_close(pattern, _expected_pattern(cache, 1.0), atol=1e-5, rtol=1e-4)
+    assert not torch.allclose(pattern, _expected_pattern(cache, 4.0), atol=1e-3)
+
+
+def test_use_attn_scale_true_keeps_sqrt_d_head_default():
+    cfg = _cfg(d_head=16, initializer_range=0.5)
+    bridge = TransformerBridge.boot_native(cfg)
+    assert bridge.original_model.layers[0].attn.scale == 4.0
+    inputs = torch.randint(0, cfg.d_vocab, (2, cfg.n_ctx))
+    _, cache = bridge.run_with_cache(inputs)
+    pattern = cache["blocks.0.attn.hook_pattern"]
+    torch.testing.assert_close(pattern, _expected_pattern(cache, 4.0), atol=1e-5, rtol=1e-4)
 
 
 def test_output_logits_soft_cap_bounds_logits():
@@ -911,6 +942,24 @@ def test_shortformer_input_to_embed_round_trip():
         torch.testing.assert_close(residual, cache["hook_embed"])
         actual = bridge(residual, start_at_layer=0, attention_mask=attention_mask)
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("attn_only", [True, False])
+def test_shortformer_residual_decompositions_leave_out_pos_embed(attn_only):
+    bridge = TransformerBridge.boot_native(_shortformer_cfg(attn_only=attn_only))
+    tokens = torch.tensor([[1, 5, 3, 5, 2, 7], [4, 4, 0, 9, 9, 1]])
+    with torch.no_grad():
+        _, cache = bridge.run_with_cache(tokens)
+    resid_post = cache[f"blocks.{bridge.cfg.n_layers - 1}.hook_resid_post"]
+
+    components, labels = cache.decompose_resid(return_labels=True)
+    assert "pos_embed" not in labels
+    assert "pos_embed" not in cache.decompose_resid_labels()
+    torch.testing.assert_close(components.sum(0), resid_post, atol=1e-5, rtol=1e-4)
+
+    full, full_labels = cache.get_full_resid_decomposition(return_labels=True)
+    assert "pos_embed" not in full_labels
+    torch.testing.assert_close(full.sum(0), resid_post, atol=1e-5, rtol=1e-4)
 
 
 @pytest.mark.parametrize("normalization_type", [None, "LN", "LNPre", "RMS", "RMSPre"])

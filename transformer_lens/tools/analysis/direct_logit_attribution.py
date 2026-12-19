@@ -242,11 +242,12 @@ def direct_logit_attribution(
 
     The model is run once with caching unless a precomputed ``cache`` is passed.
 
-    Note that DLA attributes only the part of a logit that comes from the
-    residual stream through the unembedding direction; the unembedding bias
-    ``b_U`` is a per-token constant that no component produces. So a complete
-    decomposition reconstructs ``logit[token] - b_U[token]`` rather than the raw
-    logit.
+    A complete additive decomposition reconstructs the logit after any linear
+    output scaling, minus the unembedding bias (with the same scaling). If the
+    model applies a nonlinear output-logit soft cap, DLA attributes the logits
+    **before** the soft cap. In that case, the sum of the contributions does not
+    reconstruct the returned model logits, even if the bias is zero. The same
+    convention applies to logit differences and to both prompt and cache input.
 
     On a ``TransformerBridge``, compatibility mode must be enabled and the final
     normalization's affine parameters must be folded into ``W_U`` and ``b_U``
