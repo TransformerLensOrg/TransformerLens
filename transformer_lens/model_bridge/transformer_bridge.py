@@ -2191,7 +2191,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         residual to ``forward(..., start_at_layer=0)`` to resume the pass.
         ``attention_mask`` is the caller's mask, else the tokenizer's for a padded
         string batch on either padding side, else one read off the pad token for a
-        token tensor when the tokenizer pads left, else ``None``.
+        token tensor when ``padding_side`` (default: the tokenizer's) is left, else ``None``.
 
         ``shortformer_pos_embed`` is always ``None``: no model returns a separate
         positional stream. Shortformer blocks re-derive positions themselves, so a
@@ -2208,13 +2208,23 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             tokens = input
             if isinstance(tokens, torch.Tensor) and tokens.ndim == 1:
                 tokens = tokens.unsqueeze(0)
+            # An explicit padding_side says how the tensor was padded, as in forward().
+            if attention_mask is None and padding_side == "left":
+                if self.tokenizer is None or self.tokenizer.pad_token_id is None:
+                    raise ValueError(
+                        "padding_side=... on token input reads the padding off the pad "
+                        "token, which needs a tokenizer with a pad_token_id. Pass "
+                        "attention_mask=... to state the padding directly instead."
+                    )
             if (
                 attention_mask is None
                 and self.tokenizer is not None
-                and self.tokenizer.padding_side == "left"
+                and (padding_side or self.tokenizer.padding_side) == "left"
             ):
                 _prepend = self.cfg.default_prepend_bos if prepend_bos is None else prepend_bos
-                attention_mask = utils.get_attention_mask(self.tokenizer, tokens, _prepend)
+                attention_mask = utils.get_attention_mask(
+                    self.tokenizer, tokens, _prepend, padding_side=padding_side
+                )
         residual = self.forward(tokens, stop_at_layer=0, attention_mask=attention_mask)
         return residual, tokens, None, attention_mask
 
