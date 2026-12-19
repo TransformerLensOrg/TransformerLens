@@ -374,6 +374,26 @@ def test_success_rate_ci_accepts_confidence_inside_the_open_unit_interval(confid
     assert 0.0 <= result.ci_low <= result.point_estimate <= result.ci_high <= 1.0
 
 
+def test_success_rate_ci_intervals_nest_strictly_as_confidence_rises():
+    # If confidence were ignored, all three levels would return the same interval.
+    successes = [True, False, True, False]
+    narrow, middle, wide = (
+        success_rate_ci(successes, confidence=confidence) for confidence in (0.5, 0.9, 0.99)
+    )
+    assert wide.ci_low < middle.ci_low < narrow.ci_low
+    assert narrow.ci_high < middle.ci_high < wide.ci_high
+
+
+@pytest.mark.parametrize("confidence", [0.5, 0.9, 0.99])
+def test_success_rate_ci_all_failure_upper_bound_matches_closed_form(confidence: float):
+    # With zero successes, P(X <= 0) = (1 - p) ** n, so the upper bound solves
+    # (1 - p) ** n = (1 - confidence) / 2 exactly.
+    n = 10
+    result = success_rate_ci([False] * n, confidence=confidence)
+    assert result.ci_low == 0.0
+    assert result.ci_high == pytest.approx(1 - ((1 - confidence) / 2) ** (1 / n))
+
+
 def test_success_rate_ci_old_analysis_path_forwards_with_a_deprecation_warning():
     with pytest.warns(DeprecationWarning, match="import it from transformer_lens.utilities"):
         from transformer_lens.tools.analysis import success_rate_ci as forwarded
