@@ -31,9 +31,9 @@ _FLATTENED_HOOKS = ("hook_in", "hook_out", "hook_scale", "hook_normalized")
 class _UnflattenTokens(BaseTensorConversion):
     """Restore [batch, seq, d] on hooks inside OPT's flattened region.
 
-    OPTDecoderLayer reshapes hidden states to [batch*seq, d] before
-    final_layer_norm/fc1/fc2 and back only after the residual add, so the MLP
-    and ln2 hooks would otherwise fire 2D — silently wrong for
+    OPTDecoderLayer reshapes hidden states to [batch*seq, d] before fc1/fc2
+    (and final_layer_norm, if pre-norm) and back only after the residual add,
+    so the MLP and ln2 hooks would otherwise fire 2D — silently wrong for
     position-indexed patching, crashing for `b s d` einops. The block stamps
     the live (batch, seq) at each forward entry; runs only while user hooks
     are attached.
@@ -42,7 +42,8 @@ class _UnflattenTokens(BaseTensorConversion):
     def __init__(self) -> None:
         super().__init__()
         self.batch_seq: tuple[int, int] | None = None
-        # The view given to the hook and its flat source, held weakly so no activation outlives it.
+        # Set when handle_conversion unflattens: the view given to the hook and its flat source,
+        # held weakly so no activation outlives it.
         self._unflattened: tuple[weakref.ref, weakref.ref] | None = None
 
     def handle_conversion(self, input_value, *full_context):
@@ -61,7 +62,10 @@ class _UnflattenTokens(BaseTensorConversion):
 
     def revert(self, input_value, *full_context):
         unflattened, self._unflattened = self._unflattened, None
-        if unflattened is not None and unflattened[0]() is input_value:
+        if unflattened is None:
+            # Nothing was unflattened: post-norm OPT runs final_layer_norm on [batch, seq, d].
+            return input_value
+        if unflattened[0]() is input_value:
             # Unchanged return: give back the original tensor, since NormalizationBridge
             # counts any other object (even a reshape of the same values) as an edit.
             original = unflattened[1]()

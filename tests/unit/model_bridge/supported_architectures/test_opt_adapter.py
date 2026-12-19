@@ -8,10 +8,12 @@ Tests cover:
 - OPT-350m projection mapping
 """
 
+import copy
 import warnings
 
 import pytest
 import torch
+from transformers import AutoModelForCausalLM, OPTConfig
 
 from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.model_bridge.generalized_components import (
@@ -23,6 +25,7 @@ from transformer_lens.model_bridge.generalized_components import (
     PosEmbedBridge,
     UnembeddingBridge,
 )
+from transformer_lens.model_bridge.sources import build_bridge_from_module
 from transformer_lens.model_bridge.supported_architectures.opt import (
     OptArchitectureAdapter,
 )
@@ -474,3 +477,64 @@ class TestOptHookMlpInShape:
             edited = block(x)[0]
         torch.testing.assert_close(edited[:, :-1], reference[:, :-1])
         assert not torch.allclose(edited[:, -1], reference[:, -1])
+
+
+class TestOptLn2HooksPreAndPostNorm:
+    """Post-norm OPT (the opt-350m layout) calls final_layer_norm after restoring
+    [batch, seq, d], so ln2's hooks are already 3D there and must not be flattened."""
+
+    TOKENS = torch.tensor([[2, 17, 42, 9, 7, 33], [2, 5, 11, 60, 3, 8]])
+    LN2_HOOKS = ["hook_in", "hook_scale", "hook_normalized", "hook_out"]
+
+    @pytest.fixture(scope="class", params=[True, False], ids=["pre_norm", "post_norm"])
+    def bridge_and_hf_logits(self, request):
+        config = OPTConfig(
+            vocab_size=64,
+            hidden_size=32,
+            num_hidden_layers=2,
+            ffn_dim=64,
+            num_attention_heads=4,
+            max_position_embeddings=64,
+            do_layer_norm_before=request.param,
+            # Like opt-350m, the post-norm model projects embeddings in and out.
+            word_embed_proj_dim=32 if request.param else 16,
+        )
+        config._attn_implementation = "eager"
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            hf_model = AutoModelForCausalLM.from_config(config).eval()
+        bridge = build_bridge_from_module(
+            copy.deepcopy(hf_model), "OPTForCausalLM", hf_config=copy.deepcopy(config), device="cpu"
+        ).eval()
+        with torch.no_grad():
+            return bridge, hf_model(self.TOKENS).logits
+
+    @pytest.mark.parametrize("hook_name", LN2_HOOKS)
+    def test_caching_ln2_hook_by_name_keeps_hf_logits(
+        self, bridge_and_hf_logits, hook_name: str
+    ) -> None:
+        bridge, hf_logits = bridge_and_hf_logits
+        name = f"blocks.0.ln2.{hook_name}"
+        with torch.no_grad():
+            logits, cache = bridge.run_with_cache(self.TOKENS, names_filter=[name])
+
+        assert torch.equal(logits, hf_logits)
+        assert cache[name].shape[:2] == self.TOKENS.shape
+
+    @pytest.mark.filterwarnings("ignore:A forward hook edited")
+    @pytest.mark.parametrize("hook_name", LN2_HOOKS)
+    def test_ln2_hook_write_lands_positionally(self, bridge_and_hf_logits, hook_name: str) -> None:
+        bridge, hf_logits = bridge_and_hf_logits
+
+        def copy_first_position_to_last(t, hook):
+            t = t.clone()
+            t[:, -1] = t[:, 0]
+            return t
+
+        with torch.no_grad():
+            logits = bridge.run_with_hooks(
+                self.TOKENS, fwd_hooks=[(f"blocks.0.ln2.{hook_name}", copy_first_position_to_last)]
+            )
+        # Causal attention keeps a write at the last position out of earlier positions.
+        torch.testing.assert_close(logits[:, :-1], hf_logits[:, :-1])
+        assert not torch.allclose(logits[:, -1], hf_logits[:, -1])
