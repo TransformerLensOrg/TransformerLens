@@ -46,6 +46,4 @@ def composition_scores(
 
 
 def get_matrix_corner(matrix: FactoredMatrix, n=3):
-    result = get_corner(matrix[tuple(slice(n) for _ in range(matrix.ndim))])
-
-    return result.AB
+    return get_corner(matrix, n=n).AB
