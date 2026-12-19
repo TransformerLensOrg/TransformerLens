@@ -91,7 +91,7 @@ class AttentionBridge(GeneralizedComponent):
         requires_attention_mask: bool = False,
         attention_mask_4d: bool = False,
         requires_relative_position_bias: bool = False,
-        rebuilds_attn_scores: bool = False,
+        reconstructs_attn_scores: bool = False,
         is_cross_attention: bool = False,
         is_causal: bool = True,
         optional: bool = False,
@@ -117,7 +117,7 @@ class AttentionBridge(GeneralizedComponent):
                              instead of 2D [batch, seq_len]. Required for OPT. Defaults to False.
             requires_relative_position_bias: T5/mT5-style relative attention; supplies a
                 zero ``position_bias`` so HF's forward skips its ``cache_position[-1]`` fallback.
-            rebuilds_attn_scores: Fire hook_attn_scores on scores rebuilt from the Q and K
+            reconstructs_attn_scores: Fire hook_attn_scores on scores computed from the Q and K
                 projections. Set it only where HF's eager attention softmaxes
                 ``(q * scaling) @ k^T`` plus masks (OPT, XGLM, GPT-Neo). Elsewhere a bridge
                 that runs HF's attention fires the hook on the weights HF returns.
@@ -177,7 +177,7 @@ class AttentionBridge(GeneralizedComponent):
         self.requires_attention_mask = requires_attention_mask
         self.attention_mask_4d = attention_mask_4d
         self.requires_relative_position_bias = requires_relative_position_bias
-        self.rebuilds_attn_scores = rebuilds_attn_scores
+        self.reconstructs_attn_scores = reconstructs_attn_scores
         self.is_cross_attention = is_cross_attention
         self.is_causal = is_causal
         self._layer_idx: Optional[int] = None
@@ -934,16 +934,21 @@ class AttentionBridge(GeneralizedComponent):
             kwargs["scores_fn"] = self.hook_attn_scores
         # Relative-position-bias modules (T5 family) return position_bias, not
         # attention weights, in output[1]: force the real weights into the
-        # output and capture Q/K to rebuild the pre-softmax scores.
+        # output and capture Q/K to reconstruct the pre-softmax scores.
         reroute_position_bias = self.requires_relative_position_bias
         caller_output_attentions = bool(kwargs.get("output_attentions", False))
-        # Rebuilding costs a matmul per layer, so only do it for someone who is looking.
+        # This costs a matmul per layer, so only do it for someone who is looking. Reading
+        # fwd_hooks makes torch.compile recompile for a hook added later, see HookPoint.forward.
         scores_hook = self.hook_attn_scores
-        rebuild_scores = self.rebuilds_attn_scores and bool(
-            scores_hook._forward_hooks or scores_hook._forward_pre_hooks
+        reconstruct_scores = self.reconstructs_attn_scores and bool(
+            scores_hook.fwd_hooks
+            or scores_hook._forward_hooks
+            or scores_hook._forward_pre_hooks
+            or module_hooks._global_forward_hooks
+            or module_hooks._global_forward_pre_hooks
         )
         qk_capture: Dict[str, torch.Tensor] = {}
-        capture_qk = reroute_position_bias or rebuild_scores
+        capture_qk = reroute_position_bias or reconstruct_scores
         qk_projs = [self._modules.get(k) for k in ("q", "k")] if capture_qk else []
         if reroute_position_bias:
             kwargs["output_attentions"] = True
@@ -978,10 +983,10 @@ class AttentionBridge(GeneralizedComponent):
                         second_element = self._fire_post_hoc_hook(
                             self.hook_pattern, second_element, "hook_pattern"
                         )
-                    if self.rebuilds_attn_scores:
+                    if self.reconstructs_attn_scores:
                         scores = (
-                            self._rebuild_attn_scores(qk_capture, output[1].shape, kwargs)
-                            if rebuild_scores
+                            self._reconstruct_attn_scores(qk_capture, output[1].shape, kwargs)
+                            if reconstruct_scores
                             else None
                         )
                         if scores is not None:
@@ -996,30 +1001,32 @@ class AttentionBridge(GeneralizedComponent):
             output = self.hook_out(output)
         return output
 
-    def _rebuild_attn_scores(
+    def _reconstruct_attn_scores(
         self, qk_capture: Dict[str, torch.Tensor], weights_shape: torch.Size, kwargs: Dict[str, Any]
     ) -> Optional[torch.Tensor]:
-        """Rebuild the tensor HF softmaxed: ``(q * scaling) @ k^T`` plus masks.
+        """Reconstruct the tensor HF softmaxed: ``(q * scaling) @ k^T`` plus masks.
 
-        None when Q or K was not captured or does not match the returned weights,
-        since firing nothing beats firing a tensor that is not the scores.
+        None when the full K is out of reach (a quantized cache keeps no plain keys), since
+        firing nothing beats firing a tensor that is not the scores.
         """
         q, k = qk_capture.get("q"), qk_capture.get("k")
         if q is None or k is None:
             return None
         batch, n_heads, q_len, kv_len = weights_shape
         q = q.view(batch, q_len, n_heads, -1).transpose(1, 2)
-        cache = self._kv_cache_from_kwargs(kwargs)
-        if cache is None:
-            k = k.view(batch, -1, n_heads, q.shape[-1]).transpose(1, 2)
-        else:
-            # HF has just appended this step's keys to the cache.
+        k = k.view(batch, -1, n_heads, q.shape[-1]).transpose(1, 2)
+        if k.shape[-2] != kv_len:
+            # A decode step projects only the new tokens; HF has just added them to the cache.
+            cache = self._kv_cache_from_kwargs(kwargs)
+            if cache is None:
+                return None
             layer_idx = self._layer_idx
             if layer_idx is None:
                 layer_idx = getattr(self.original_component, "layer_id")  # GPT-Neo
             k = cache.layers[layer_idx].keys
-        if k.shape[-2] != kv_len:
-            return None
+            if k.dim() != 4 or k.shape[-2] != kv_len:
+                return None
+            k = k.to(q.device)  # an offloaded cache has moved it already
         # GPT-Neo masks with its own buffer, which holds each layer's local window, in float32.
         window = getattr(self.original_component, "bias", None)
         if window is not None:

@@ -80,7 +80,7 @@ class XGLMArchitectureAdapter(ArchitectureAdapter):
                         config=self.cfg,
                         requires_attention_mask=True,
                         attention_mask_4d=True,  # (batch, 1, tgt_len, src_len)
-                        rebuilds_attn_scores=True,
+                        reconstructs_attn_scores=True,
                         submodules={
                             "q": LinearBridge(name="q_proj"),
                             "k": LinearBridge(name="k_proj"),
