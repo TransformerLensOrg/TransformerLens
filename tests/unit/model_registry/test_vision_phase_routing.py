@@ -22,6 +22,8 @@ VISION_ARCHS = [
     "DeiTForImageClassificationWithTeacher",
     "Dinov2Model",
     "Dinov2WithRegistersModel",
+    "SiglipVisionModel",
+    "SiglipForImageClassification",
 ]
 
 
