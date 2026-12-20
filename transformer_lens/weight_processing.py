@@ -1223,6 +1223,22 @@ class ProcessWeights:
         return state_dict
 
     @staticmethod
+    def fold_final_layer_norm(
+        state_dict: Dict[str, torch.Tensor], cfg, adapter=None
+    ) -> Dict[str, torch.Tensor]:
+        """Fold ``ln_final`` into the unembedding and leave every block norm as it is.
+
+        For architectures whose block norms cannot be folded (post-norm blocks, joint
+        projections) but whose ``ln_final`` is read only by the unembedding.
+        """
+        is_layer_norm = getattr(cfg, "normalization_type", "LN") in ["LN", "LNPre"]
+        state_dict = dict(state_dict)
+        state_dict = ProcessWeights._fold_final_rms_bias(state_dict, cfg, is_layer_norm, adapter)
+        return ProcessWeights._fold_unembed_layer_norm(
+            state_dict, cfg, is_layer_norm, is_layer_norm, adapter
+        )
+
+    @staticmethod
     def fold_layer_norm_with_layout(
         state_dict: Dict[str, torch.Tensor], layout: ResidualLayout, center_weights: bool = True
     ) -> Dict[str, torch.Tensor]:
@@ -1786,11 +1802,19 @@ class ProcessWeights:
         if fold_ln and adapter and not getattr(adapter, "supports_fold_ln", True):
             import warnings
 
-            warnings.warn(
-                f"{type(adapter).__name__} does not support fold_ln; norm weights "
-                "stay unfolded and analyses assuming folded LN will be off.",
-                UserWarning,
-            )
+            if getattr(adapter, "supports_fold_final_ln", False):
+                warnings.warn(
+                    f"{type(adapter).__name__} folds only ln_final; block norm weights "
+                    "stay unfolded and analyses assuming folded block LN will be off.",
+                    UserWarning,
+                )
+                state_dict = ProcessWeights.fold_final_layer_norm(state_dict, cfg, adapter=adapter)
+            else:
+                warnings.warn(
+                    f"{type(adapter).__name__} does not support fold_ln; norm weights "
+                    "stay unfolded and analyses assuming folded LN will be off.",
+                    UserWarning,
+                )
             fold_ln = False
         unfolded_norms = getattr(adapter, "fold_ln_unfolded_norms", None) if adapter else None
         if fold_ln and unfolded_norms:

@@ -127,6 +127,11 @@ class ArchitectureAdapter:
     # name within a block -> reason. Weight processing warns about each one.
     fold_ln_unfolded_norms: Dict[str, str] = {}
 
+    # With supports_fold_ln = False, whether fold_ln still folds ln_final into the
+    # unembedding. Only safe if nothing but the unembedding reads ln_final's output
+    # (Ouro and Raven also feed it back into their recurrence).
+    supports_fold_final_ln: bool = False
+
     # Whether run_with_cache should request attention tensors from Hugging Face.
     # Set False when an adapter reconstructs those tensors but the HF wrapper
     # rejects output_attentions=True.
