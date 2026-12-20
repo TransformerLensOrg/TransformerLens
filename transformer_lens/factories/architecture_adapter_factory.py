@@ -29,6 +29,7 @@ from transformer_lens.model_bridge.supported_architectures import (
     DeepSeekV2ArchitectureAdapter,
     DeepSeekV3ArchitectureAdapter,
     DeepSeekV4ArchitectureAdapter,
+    Dinov2ArchitectureAdapter,
     DreamArchitectureAdapter,
     Emu3ArchitectureAdapter,
     Ernie4_5_MoeArchitectureAdapter,
@@ -332,6 +333,8 @@ SUPPORTED_ARCHITECTURES = {
     "DeiTModel": ViTArchitectureAdapter,
     "DeiTForImageClassification": ViTArchitectureAdapter,
     "DeiTForImageClassificationWithTeacher": ViTArchitectureAdapter,
+    "Dinov2Model": Dinov2ArchitectureAdapter,
+    "Dinov2WithRegistersModel": Dinov2ArchitectureAdapter,
 }
 
 

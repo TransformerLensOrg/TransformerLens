@@ -86,6 +86,9 @@ _HF_PASSTHROUGH_ATTRS = [
     "mlp_multipliers",
     # Multimodal
     "vision_config",
+    # DINOv2 (FFN width and SwiGLU variant)
+    "mlp_ratio",
+    "use_swiglu_ffn",
     # Cohere
     "logit_scale",
     "rope_parameters",
