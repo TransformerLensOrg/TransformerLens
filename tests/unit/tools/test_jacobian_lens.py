@@ -1069,6 +1069,79 @@ def test_intervention_hooks_use_bridge_names_and_run(
         assert not torch.allclose(intervened, baseline)
 
 
+def test_steering_scale_is_per_sequence_not_pooled_over_the_batch(
+    toy_model: _ToyBridge, fitted_lens: JacobianLens
+) -> None:
+    """A prompt's steering must not depend on which other prompts share its batch."""
+    layer = 1
+    [(_, hook)] = fitted_lens.steering_hooks(toy_model, 3, layers=[layer], alpha=1.0)
+    info = SimpleNamespace(name=f"blocks.{layer}.hook_out")
+    generator = torch.Generator().manual_seed(0)
+    small = torch.randn(1, SEQ_LEN, D_MODEL, generator=generator)
+    large = 100 * torch.randn(1, SEQ_LEN, D_MODEL, generator=generator)
+
+    alone = hook(small.clone(), info)
+    batched = hook(torch.cat([small, large]).clone(), info)[:1]
+
+    torch.testing.assert_close(batched, alone)
+
+
+def test_steering_scale_leaves_masked_padding_out_of_the_median(
+    toy_model: _ToyBridge, fitted_lens: JacobianLens
+) -> None:
+    """With the attention mask, a left-padded row is steered as if it ran alone."""
+    layer, n_pad = 1, 4
+    generator = torch.Generator().manual_seed(0)
+    prompt = torch.randn(1, SEQ_LEN, D_MODEL, generator=generator)
+    pads = 100 * torch.randn(1, n_pad, D_MODEL, generator=generator)
+    padded = torch.cat([pads, prompt], dim=1)
+    mask = torch.cat([torch.zeros(1, n_pad), torch.ones(1, SEQ_LEN)], dim=1).long()
+    info = SimpleNamespace(name=f"blocks.{layer}.hook_out")
+
+    [(_, alone_hook)] = fitted_lens.steering_hooks(toy_model, 3, layers=[layer])
+    [(_, hook)] = fitted_lens.steering_hooks(toy_model, 3, layers=[layer], attention_mask=mask)
+    alone = alone_hook(prompt.clone(), info)
+
+    torch.testing.assert_close(hook(padded.clone(), info)[:, n_pad:], alone)
+    assert not torch.allclose(alone_hook(padded.clone(), info)[:, n_pad:], alone)
+    # Without a KV cache, generation re-runs the prompt plus the generated tokens.
+    generated = torch.randn(1, 2, D_MODEL, generator=generator)
+    longer = torch.cat([prompt, generated], dim=1)
+    torch.testing.assert_close(
+        hook(torch.cat([padded, generated], dim=1), info)[:, n_pad:],
+        alone_hook(longer.clone(), info),
+    )
+    # A KV-cached step holds only generated tokens, none of them padding.
+    torch.testing.assert_close(hook(generated.clone(), info), alone_hook(generated.clone(), info))
+
+
+def test_steering_with_attention_mask_skips_rows_whose_steered_positions_are_padding(
+    toy_model: _ToyBridge, fitted_lens: JacobianLens
+) -> None:
+    layer = 1
+    mask = torch.ones(2, SEQ_LEN, dtype=torch.long)
+    mask[0, :2] = 0
+    [(_, hook)] = fitted_lens.steering_hooks(
+        toy_model, 3, layers=[layer], positions=[0, 1], attention_mask=mask
+    )
+    activation = torch.randn(2, SEQ_LEN, D_MODEL)
+
+    steered = hook(activation.clone(), SimpleNamespace(name=f"blocks.{layer}.hook_out"))
+
+    torch.testing.assert_close(steered[0], activation[0])
+    assert not torch.allclose(steered[1], activation[1])
+
+
+def test_steering_rejects_an_attention_mask_for_another_batch_size(
+    toy_model: _ToyBridge, fitted_lens: JacobianLens
+) -> None:
+    layer = 1
+    mask = torch.ones(3, SEQ_LEN, dtype=torch.long)
+    [(_, hook)] = fitted_lens.steering_hooks(toy_model, 3, layers=[layer], attention_mask=mask)
+    with pytest.raises(ValueError, match="3 rows"):
+        hook(torch.randn(2, SEQ_LEN, D_MODEL), SimpleNamespace(name=f"blocks.{layer}.hook_out"))
+
+
 # Repeated tokens make the vectors rank-deficient; the basis must not gain an unrelated direction.
 @pytest.mark.parametrize("tokens", [[3, 5, 7], [3, 3, 5], [3, 5, 7, 3]])
 def test_ablation_hooks_remove_every_direction_of_non_orthogonal_tokens(

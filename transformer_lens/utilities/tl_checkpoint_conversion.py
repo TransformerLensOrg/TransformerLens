@@ -49,8 +49,29 @@ def _kv_heads(cfg: TransformerBridgeConfig) -> int:
     return cfg.n_key_value_heads or cfg.n_heads
 
 
+def _rotary_order(cfg: TransformerBridgeConfig) -> Optional[torch.Tensor]:
+    if cfg.positional_embedding_type != "rotary" or cfg.rotary_adjacent_pairs:
+        return None
+    rotary_dim = cfg.rotary_dim if cfg.rotary_dim is not None else cfg.d_head
+    half = rotary_dim // 2
+    pairs = torch.stack((torch.arange(half), torch.arange(half) + half), dim=-1).flatten()
+    return torch.cat((pairs, torch.arange(rotary_dim, cfg.d_head)))
+
+
+def _to_adjacent_pairs(t: torch.Tensor, cfg: TransformerBridgeConfig) -> torch.Tensor:
+    order = _rotary_order(cfg)
+    return t if order is None else t[..., order]
+
+
 def _convert_w_q(t: torch.Tensor, cfg: TransformerBridgeConfig, key: str) -> torch.Tensor:
     _validate_shape(t, (cfg.n_heads, cfg.d_model, cfg.d_head), key)
+    t = _to_adjacent_pairs(t, cfg)
+    return einops.rearrange(t, "n_heads d_model d_head -> (n_heads d_head) d_model")
+
+
+def _convert_w_k(t: torch.Tensor, cfg: TransformerBridgeConfig, key: str) -> torch.Tensor:
+    _validate_shape(t, (_kv_heads(cfg), cfg.d_model, cfg.d_head), key)
+    t = _to_adjacent_pairs(t, cfg)
     return einops.rearrange(t, "n_heads d_model d_head -> (n_heads d_head) d_model")
 
 
@@ -66,6 +87,13 @@ def _convert_w_o(t: torch.Tensor, cfg: TransformerBridgeConfig, key: str) -> tor
 
 def _convert_b_q(t: torch.Tensor, cfg: TransformerBridgeConfig, key: str) -> torch.Tensor:
     _validate_shape(t, (cfg.n_heads, cfg.d_head), key)
+    t = _to_adjacent_pairs(t, cfg)
+    return einops.rearrange(t, "n_heads d_head -> (n_heads d_head)")
+
+
+def _convert_b_k(t: torch.Tensor, cfg: TransformerBridgeConfig, key: str) -> torch.Tensor:
+    _validate_shape(t, (_kv_heads(cfg), cfg.d_head), key)
+    t = _to_adjacent_pairs(t, cfg)
     return einops.rearrange(t, "n_heads d_head -> (n_heads d_head)")
 
 
@@ -89,15 +117,15 @@ _SUFFIX_CONVERSIONS: list[tuple[str, str, TensorConvert]] = [
     (".W_Q", ".q.weight", _convert_w_q),
     # GQA stores K/V under a leading-underscore name (the raw Parameter);
     # plain ".W_K"/".W_V" become expanding (non-Parameter) properties instead.
-    ("._W_K", ".k.weight", _convert_w_kv),
+    ("._W_K", ".k.weight", _convert_w_k),
     ("._W_V", ".v.weight", _convert_w_kv),
-    (".W_K", ".k.weight", _convert_w_kv),
+    (".W_K", ".k.weight", _convert_w_k),
     (".W_V", ".v.weight", _convert_w_kv),
     (".W_O", ".o.weight", _convert_w_o),
     (".b_Q", ".q.bias", _convert_b_q),
-    ("._b_K", ".k.bias", _convert_b_kv),
+    ("._b_K", ".k.bias", _convert_b_k),
     ("._b_V", ".v.bias", _convert_b_kv),
-    (".b_K", ".k.bias", _convert_b_kv),
+    (".b_K", ".k.bias", _convert_b_k),
     (".b_V", ".v.bias", _convert_b_kv),
     (".b_O", ".o.bias", _identity),
     (".W_in", ".in.weight", _transpose),

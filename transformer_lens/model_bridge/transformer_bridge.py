@@ -911,6 +911,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
 
         if adapter and hasattr(adapter, "preprocess_weights"):
             adapter._fold_ln_requested = fold_ln  # type: ignore[union-attr]
+            adapter._center_unembed_requested = center_unembed
             state_dict = adapter.preprocess_weights(state_dict)
 
         # Use the unified ProcessWeights.process_weights() pipeline.
@@ -1967,11 +1968,14 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             else (first_param.device if first_param is not None else self.cfg.device)
         )
         accumulated = torch.zeros(self.cfg.d_model, device=device, dtype=dtype)
+        # Per-channel layer scales (DINOv2) multiply each sublayer's output, bias included.
+        apply_layer_scale = ActivationCache._apply_layer_scale
         for i in range(layer):
             block = self.blocks[i]
             scale = getattr(block, "residual_contribution_scale", 1.0)
             b_O = self._get_block_variant_bias(block)
             if b_O is not None:
+                b_O = apply_layer_scale(b_O, block, "attn_layer_scale")
                 accumulated = accumulated + b_O.to(accumulated.device) * scale
             if include_mlp_biases and "mlp" in block._modules:
                 b_out = getattr(block.mlp, "b_out", None)
@@ -1979,6 +1983,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                     mlp_scale = getattr(block, "mlp_contribution_scale", scale) * getattr(
                         block.mlp, "_neuron_contribution_scale", 1.0
                     )
+                    b_out = apply_layer_scale(b_out, block, "mlp_layer_scale")
                     accumulated = accumulated + b_out.to(accumulated.device) * mlp_scale
         if mlp_input:
             assert layer < self.cfg.n_layers, "Cannot include attn_bias from beyond the final layer"
@@ -1987,6 +1992,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 scale = getattr(block, "residual_contribution_scale", 1.0)
                 b_O = self._get_block_variant_bias(block)
                 if b_O is not None:
+                    b_O = apply_layer_scale(b_O, block, "attn_layer_scale")
                     accumulated = accumulated + b_O.to(accumulated.device) * scale
         return accumulated
 
@@ -3950,6 +3956,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             chat templates.
         """
         self._ensure_generation_supported("generate")
+        # Match HF generate; with no steps the loop has nothing to concatenate.
+        if max_new_tokens < 1:
+            raise ValueError(f"`max_new_tokens` must be greater than 0, but is {max_new_tokens}.")
 
         # Stateful dispatch is decided after input parsing so we can fall back
         # to hf_generate() for input types the stateful loop doesn't handle.
@@ -4634,6 +4643,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             the uncached loop, as generate() does; custom stopping criteria are unsupported.
         """
         self._ensure_generation_supported("generate_stream")
+        if max_new_tokens < 1:
+            raise ValueError(f"`max_new_tokens` must be greater than 0, but is {max_new_tokens}.")
         if getattr(self.cfg, "is_audio_seq2seq", False):
             raise NotImplementedError(
                 "generate_stream() is not supported for audio seq2seq models yet; use "
@@ -5037,7 +5048,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         )
         # Without a tokenizer, HF takes the pad id from the model's generation_config.
         if self.tokenizer is not None:
-            generation_kwargs["pad_token_id"] = self.tokenizer.eos_token_id
+            generation_kwargs.setdefault("pad_token_id", self.tokenizer.eos_token_id)
         # Temperature only matters when sampling. Whisper's generate samples whenever a
         # temperature above 0 is passed, so a greedy call must not send one.
         if do_sample:
@@ -5056,8 +5067,19 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             generation_kwargs["eos_token_id"] = (
                 eos_token_id if isinstance(eos_token_id, int) else list(eos_token_id)
             )
-        elif self.tokenizer is not None and self.tokenizer.eos_token_id is not None:
-            generation_kwargs["eos_token_id"] = self.tokenizer.eos_token_id
+        else:
+            tokenizer_eos = self.tokenizer.eos_token_id if self.tokenizer is not None else None
+            cfg_eos = getattr(self.cfg, "eos_token_id", None)
+            if cfg_eos is None:
+                stop_ids = []
+            elif isinstance(cfg_eos, int):
+                stop_ids = [cfg_eos]
+            else:
+                stop_ids = list(cfg_eos)
+            if tokenizer_eos is not None and tokenizer_eos not in stop_ids:
+                stop_ids.append(tokenizer_eos)
+            if stop_ids:
+                generation_kwargs["eos_token_id"] = stop_ids[0] if len(stop_ids) == 1 else stop_ids
 
         if pixel_values is not None:
             generation_kwargs["pixel_values"] = pixel_values
