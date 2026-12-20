@@ -150,6 +150,8 @@ def detect_head(
             torch.Tensor,
             eval(f"get_{detection_pattern}_detection_pattern(tokens.cpu())"),
         ).to(cfg.device)
+    else:
+        detection_pattern = detection_pattern.to(cfg.device)
 
     # if we're using "mul", detection_pattern should consist of zeros and ones
     if error_measure == "mul" and not set(detection_pattern.unique().tolist()).issubset({0, 1}):
@@ -216,7 +218,7 @@ def get_duplicate_token_head_detection_pattern(
       tokens: Tokens being fed to the model.
     """
     # [pos x pos]
-    token_pattern = tokens.repeat(tokens.shape[-1], 1).numpy()
+    token_pattern = tokens.detach().cpu().repeat(tokens.shape[-1], 1).numpy()
 
     # If token_pattern[i][j] matches its transpose, then token j and token i are duplicates.
     eq_mask = np.equal(token_pattern, token_pattern.T).astype(int)
@@ -287,8 +289,11 @@ def compute_head_attention_similarity_score(
             attention_pattern[:, 0] = 0
         if exclude_current_token:
             attention_pattern.fill_diagonal_(0)
+        total_attention = attention_pattern.sum()
+        if total_attention == 0:
+            return 0.0
         score = attention_pattern * detection_pattern
-        return (score.sum() / attention_pattern.sum()).item()
+        return (score.sum() / total_attention).item()
 
     # abs
 
@@ -301,5 +306,4 @@ def compute_head_attention_similarity_score(
     if exclude_current_token:
         abs_diff.fill_diagonal_(0)
 
-    return 1 - round((abs_diff.mean() * size).item(), 3)
     return 1 - round((abs_diff.mean() * size).item(), 3)
