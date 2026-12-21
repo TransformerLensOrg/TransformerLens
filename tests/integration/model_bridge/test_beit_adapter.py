@@ -5,6 +5,7 @@ Not in the CI cache allowlist, so marked slow; test_beit_tiny.py covers the same
 
 import pytest
 import torch
+import torch.nn.functional as F
 from transformers import BeitForImageClassification
 
 from transformer_lens.model_bridge.bridge import TransformerBridge
@@ -12,19 +13,26 @@ from transformer_lens.model_bridge.bridge import TransformerBridge
 pytestmark = pytest.mark.slow
 
 ATOL = 1e-4
-# The fold changes float32 rounding in the 768- and 3072-term projection sums, whose
-# outputs reach about 1.8e3 on DiT: 3.4e-4 at most measured, about 1e-12 in float64.
-WRITE_ATOL = 1e-3
 CHECKPOINTS = ["microsoft/beit-base-patch16-224", "microsoft/dit-base-finetuned-rvlcdip"]
 
 
 @pytest.fixture(scope="module", params=CHECKPOINTS)
-def models(request):
+def checkpoint(request):
+    return request.param
+
+
+@pytest.fixture(scope="module")
+def models(checkpoint):
     hf_model = BeitForImageClassification.from_pretrained(
-        request.param, attn_implementation="eager", dtype=torch.float32
+        checkpoint, attn_implementation="eager", dtype=torch.float32
     ).eval()
-    bridge = TransformerBridge.boot_transformers(request.param, device="cpu", dtype=torch.float32)
+    bridge = TransformerBridge.boot_transformers(checkpoint, device="cpu", dtype=torch.float32)
     return hf_model, bridge
+
+
+@pytest.fixture(scope="module")
+def bridge64(checkpoint):
+    return TransformerBridge.boot_transformers(checkpoint, device="cpu", dtype=torch.float64)
 
 
 @pytest.fixture(scope="module")
@@ -41,20 +49,34 @@ class TestBeitForwardEquivalence:
 
 
 class TestBeitLayerScale:
-    def test_sublayer_writes_are_the_layer_scaled_outputs(self, models, pixel_values):
-        # Same inputs as the bridge's own projections, so only the fold's rounding remains.
-        hf_model, bridge = models
+    def test_sublayer_writes_are_the_layer_scaled_outputs(self, models, bridge64, pixel_values):
+        # In float32 the fold changes the rounding of the 768- and 3072-term projection sums,
+        # whose outputs reach about 1.8e3 on DiT, so the writes are compared in float64, where
+        # that rounding is far below the bound. The expected writes use the unfolded float32 HF
+        # weights, upcast one layer at a time, on the bridge's own projection inputs, so only
+        # the fold's rounding remains.
+        hf_model, _ = models
+        hooks = ("attn.hook_z", "hook_attn_out", "mlp.out.hook_in", "hook_mlp_out")
         with torch.no_grad():
-            _, cache = bridge.run_with_cache(pixel_values)
+            _, cache = bridge64.run_with_cache(
+                pixel_values.double(), names_filter=lambda name: name.endswith(hooks)
+            )
+            assert cache["blocks.0.hook_attn_out"].dtype == torch.float64
             for i, layer in enumerate(hf_model.beit.layers):
+                o_proj, fc2 = layer.attention.o_proj, layer.mlp.fc2
                 z = cache[f"blocks.{i}.attn.hook_z"].flatten(-2)
-                attn_write = layer.lambda_1 * layer.attention.o_proj(z)
-                torch.testing.assert_close(
-                    cache[f"blocks.{i}.hook_attn_out"], attn_write, rtol=0, atol=WRITE_ATOL
+                attn_write = layer.lambda_1.double() * F.linear(
+                    z, o_proj.weight.double(), o_proj.bias.double()
                 )
-                mlp_write = layer.lambda_2 * layer.mlp.fc2(cache[f"blocks.{i}.mlp.out.hook_in"])
                 torch.testing.assert_close(
-                    cache[f"blocks.{i}.hook_mlp_out"], mlp_write, rtol=0, atol=WRITE_ATOL
+                    cache[f"blocks.{i}.hook_attn_out"], attn_write, rtol=0, atol=1e-9
+                )
+                mlp_in = cache[f"blocks.{i}.mlp.out.hook_in"]
+                mlp_write = layer.lambda_2.double() * F.linear(
+                    mlp_in, fc2.weight.double(), fc2.bias.double()
+                )
+                torch.testing.assert_close(
+                    cache[f"blocks.{i}.hook_mlp_out"], mlp_write, rtol=0, atol=1e-9
                 )
 
     def test_residual_stream_is_the_sum_of_hooked_writes(self, models, pixel_values):
