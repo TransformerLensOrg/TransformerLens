@@ -2780,7 +2780,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 logits = to_torch(logits)
             # Stash only the cache object (not the full output) for generate().
             if getattr(self, "_capture_hf_cache", False):
-                # The KV replay feeds this back as past_key_values, which SSMs silently ignore.
+                # The KV replay feeds this back as past_key_values. SSMs reach it from transformers
+                # 5.24 (huggingface/transformers#50585 renamed cache_params to cache); before
+                # that they recompute each step.
                 self._last_hf_cache = _output_cache(output, ("cache", "past_key_values"))
             if return_type == "logits_and_cache":
                 return (logits, _output_cache(output))
@@ -3510,6 +3512,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                             self._set_decode_step_position_ids(
                                 forward_kwargs, running_attention_mask, current_tokens
                             )
+                            if not self.adapter.stateful_decode_takes_attention_mask:
+                                # As in the stateful branch: Mamba's one-token step takes no mask.
+                                forward_kwargs.pop("attention_mask", None)
                             logits = self(
                                 current_tokens[:, -1:],
                                 return_type="logits",
@@ -4293,11 +4298,15 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             fallback_result = self.hf_generate(input_tokens, return_type="tokens", **hf_kwargs)
             from transformers.utils import ModelOutput
 
-            if isinstance(fallback_result, ModelOutput) and "past_key_values" in fallback_result:
+            # transformers >= 5.24 names the returned cache `cache`.
+            cache_fields = ("cache", "past_key_values")
+            if isinstance(fallback_result, ModelOutput) and any(
+                f in fallback_result for f in cache_fields
+            ):
                 # Match the hooked loop's result and release the cache, which on hybrids
                 # holds a KV cache for as long as the caller keeps the result.
                 fallback_result = type(fallback_result)(
-                    **{k: v for k, v in fallback_result.items() if k != "past_key_values"}
+                    **{k: v for k, v in fallback_result.items() if k not in cache_fields}
                 )
             if not output_logits and return_type == "str":
                 assert isinstance(fallback_result, torch.Tensor)
