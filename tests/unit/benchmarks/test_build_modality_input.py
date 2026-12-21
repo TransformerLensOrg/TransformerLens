@@ -86,6 +86,17 @@ def test_vision_dimensions_are_not_hardcoded() -> None:
     assert got.shape == (1, 1, 384, 384)
 
 
+def test_vision_reads_a_nested_vision_config() -> None:
+    """SigLIP classifiers keep the image geometry in vision_config, not at the top level."""
+    bridge = _bridge(
+        hf_config=SimpleNamespace(vision_config=SimpleNamespace(image_size=256, num_channels=3)),
+        is_visual_model=True,
+    )
+    got = build_modality_input(bridge)
+    assert got is not None
+    assert got.shape == (1, 3, 256, 256)
+
+
 def test_text_model_returns_none() -> None:
     """Text models keep the token-id path — the caller falls back to to_tokens()."""
     bridge = _bridge(hf_config=SimpleNamespace(vocab_size=50257))

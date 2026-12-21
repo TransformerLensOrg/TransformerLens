@@ -401,6 +401,8 @@ def determine_architecture_from_hf_config(hf_config):
             # Same routing convention for the MoE variant.
             "qwen3_5_moe": "Qwen3_5MoeForCausalLM",
             "qwen3_5_moe_text": "Qwen3_5MoeForCausalLM",
+            # SiglipVisionModel loaded from a two-tower checkpoint keeps no architectures list.
+            "siglip_vision_model": "SiglipVisionModel",
             "smollm3": "SmolLM3ForCausalLM",
             "openelm": "OpenELMForCausalLM",
             "ouro": "OuroForCausalLM",

@@ -205,6 +205,8 @@ HF_SUPPORTED_ARCHITECTURES: set[str] = {
     "DeiTForImageClassificationWithTeacher",
     "Dinov2Model",
     "Dinov2WithRegistersModel",
+    "SiglipVisionModel",
+    "SiglipForImageClassification",
     "Zamba2ForCausalLM",
 }
 
@@ -377,6 +379,8 @@ CANONICAL_AUTHORS_BY_ARCH: dict[str, list[str]] = {
     "DeiTForImageClassificationWithTeacher": ["facebook"],
     "Dinov2Model": ["facebook"],
     "Dinov2WithRegistersModel": ["facebook"],
+    "SiglipVisionModel": ["google"],
+    "SiglipForImageClassification": ["prithivMLmods"],
     "Zamba2ForCausalLM": ["Zyphra"],
 }
 

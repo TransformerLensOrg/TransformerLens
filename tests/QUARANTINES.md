@@ -102,6 +102,7 @@ Big-model adapter tests use `@pytest.mark.slow`, CI tier filters `-m "not slow"`
 | [`integration/model_bridge/test_vit_adapter.py`:341](integration/model_bridge/test_vit_adapter.py) (`TestDeiTWithTeacherBridge` only) | deit-small-distilled-patch16-224 22M; not in the CI cache allowlist (`TestDeiTWithTeacherTiny` in the same file keeps the same surfaces in CI on random weights) |
 | [`integration/model_bridge/test_whisper_adapter.py`:18](integration/model_bridge/test_whisper_adapter.py) | whisper-tiny 39M; not in the CI cache allowlist (test_whisper_tiny.py keeps the same surfaces in CI on random weights) |
 | [`integration/model_bridge/test_dinov2_adapter.py`:13](integration/model_bridge/test_dinov2_adapter.py) | dinov2-small and dinov2-with-registers-small, 22M each; not in the CI cache allowlist (test_dinov2_tiny.py keeps the same surfaces in CI on random weights) |
+| [`integration/model_bridge/test_siglip_adapter.py`:9](integration/model_bridge/test_siglip_adapter.py) | Gender-Classifier-Mini and siglip-base-patch16-224 (as SiglipVisionModel), 93M each; not in the CI cache allowlist (test_siglip_tiny.py keeps the same surfaces in CI on random weights) |
 | [`integration/test_jacobian_lens_kurtosis.py`](integration/test_jacobian_lens_kurtosis.py) | Qwen3.5-0.8B (~1.6GB) + lens artifacts + wikitext validation split; CPU-feasible (#1539 Tier-1) |
 
 **Un-skip:** locally with `HF_TOKEN` sourced (slow-marked files: run the file directly or `-m slow`).

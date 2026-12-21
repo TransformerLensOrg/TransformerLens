@@ -42384,6 +42384,54 @@
       "notes": "Full verification completed",
       "invalidated": false,
       "invalidation_reason": null
+    },
+    {
+      "model_id": "prithivMLmods/Gender-Classifier-Mini",
+      "architecture_id": "SiglipForImageClassification",
+      "verified_date": "2026-12-07",
+      "verified_by": "verify_models",
+      "transformerlens_version": "0.0.0",
+      "prompt_profile": null,
+      "p4_scoring_version": null,
+      "notes": "Full verification completed",
+      "invalidated": false,
+      "invalidation_reason": null
+    },
+    {
+      "model_id": "prithivMLmods/Age-Classification-SigLIP2",
+      "architecture_id": "SiglipForImageClassification",
+      "verified_date": "2026-12-07",
+      "verified_by": "verify_models",
+      "transformerlens_version": "0.0.0",
+      "prompt_profile": null,
+      "p4_scoring_version": null,
+      "notes": "Full verification completed",
+      "invalidated": false,
+      "invalidation_reason": null
+    },
+    {
+      "model_id": "prithivMLmods/siglip2-x256-explicit-content",
+      "architecture_id": "SiglipForImageClassification",
+      "verified_date": "2026-12-07",
+      "verified_by": "verify_models",
+      "transformerlens_version": "0.0.0",
+      "prompt_profile": null,
+      "p4_scoring_version": null,
+      "notes": "Full verification completed",
+      "invalidated": false,
+      "invalidation_reason": null
+    },
+    {
+      "model_id": "jingyaogong/siglip2-base-p32-256-ve",
+      "architecture_id": "SiglipVisionModel",
+      "verified_date": "2026-12-07",
+      "verified_by": "verify_models",
+      "transformerlens_version": "0.0.0",
+      "prompt_profile": null,
+      "p4_scoring_version": null,
+      "notes": "Full verification completed",
+      "invalidated": false,
+      "invalidation_reason": null
     }
   ]
 }

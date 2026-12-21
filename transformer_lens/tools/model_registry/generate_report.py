@@ -140,6 +140,8 @@ ARCHITECTURE_DESCRIPTIONS: dict[str, str] = {
     "DeiTForImageClassificationWithTeacher": "Distilled DeiT: CLS-token and distillation-token heads, averaged",
     "Dinov2Model": "Meta's self-supervised DINOv2 vision Transformer (bare encoder)",
     "Dinov2WithRegistersModel": "DINOv2 with register tokens (bare encoder)",
+    "SiglipVisionModel": "Google's SigLIP vision tower (bare encoder, attention-pooling head)",
+    "SiglipForImageClassification": "SigLIP vision tower with a mean-pooled image classification head",
     "Wav2Vec2Model": "Facebook's Wav2Vec 2.0 for speech",
     "HubertModel": "Facebook's HuBERT for speech",
     "WhisperForConditionalGeneration": "OpenAI's Whisper speech recognition encoder-decoder (log-mel audio encoder, text decoder)",
