@@ -80,7 +80,7 @@ class NormalizationBridge(GeneralizedComponent):
         self._uses_rms_norm_override = uses_rms_norm
         self._uses_weight_offset_override = uses_weight_offset
         # True when BlockBridge already ran hook_in (aliased as hook_resid_mid) on this
-        # call's input, so forward must not run it again. See hook_resid_mid_in_place.
+        # call's input, so forward must not run it again. See run_hook_resid_mid.
         self._resid_mid_hooked: bool = False
 
     @property
@@ -116,15 +116,12 @@ class NormalizationBridge(GeneralizedComponent):
                 return value
         return getattr(self.config, "eps", 1e-05)
 
-    def hook_resid_mid_in_place(self, residual: torch.Tensor) -> None:
-        """Run ``hook_in`` (aliased as ``hook_resid_mid``) and write its result into ``residual``.
+    def run_hook_resid_mid(self, residual: torch.Tensor) -> Optional[torch.Tensor]:
+        """Run ``hook_in`` (aliased as ``hook_resid_mid``) on a copy of ``residual``.
 
-        HF blocks add the MLP output to their own reference to the mid residual, so an
-        edit must land in that tensor to reach the residual stream. BlockBridge calls
-        this from a forward pre-hook that fires before the ``hook_mlp_in`` capture: no
-        hook has seen ``residual`` yet, so the write cannot invalidate a tensor autograd
-        saved. Hooks get a copy, so a backward hook sees the residual path's gradient
-        as well as the MLP's.
+        Returns the hooked tensor, or None when nothing is hooked. The block calls this
+        before ``forward`` and routes the result into the residual stream; ``forward``
+        then skips ``hook_in``. The copy keeps in-place edits off ``residual``.
         """
         hook_in = self.hook_in
         # torch's own registries, so hooks attached without HookPoint.add_hook count too.
@@ -136,9 +133,9 @@ class NormalizationBridge(GeneralizedComponent):
             or module_hooks._global_forward_hooks
             or module_hooks._global_forward_pre_hooks
         ):
-            return
-        residual.copy_(hook_in(residual.clone()))
+            return None
         self._resid_mid_hooked = True
+        return hook_in(residual.clone())
 
     def forward(self, hidden_states: torch.Tensor, **kwargs: Any) -> torch.Tensor:
         """Forward pass through the normalization bridge.

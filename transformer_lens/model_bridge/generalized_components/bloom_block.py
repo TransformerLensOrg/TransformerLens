@@ -41,6 +41,45 @@ class BloomBlockBridge(BlockBridge):
         """
         super().__init__(name, config, submodules, hook_alias_overrides)
         self.config = config
+        # This call's hook_resid_mid result, held until the MLP reads its residual argument.
+        self._hooked_resid_mid: Optional[torch.Tensor] = None
+
+    def _maybe_wire_capture_hooks(self) -> None:
+        """Extend the base wiring with the pre-hook that hands the MLP its residual."""
+        already_wired = self._capture_hooks_wired
+        super()._maybe_wire_capture_hooks()
+        if already_wired:
+            return
+        mlp = self.submodules.get("mlp") if self.submodules else None
+        if mlp is not None and getattr(mlp, "original_component", None) is not None:
+            handle = mlp.register_forward_pre_hook(self._replace_mlp_residual)
+            self._capture_hook_handles.append(handle)
+
+    def _route_resid_mid(self, hooked: torch.Tensor, args: tuple) -> Any:
+        """Pass the ``hook_resid_mid`` result on without writing to the attention output.
+
+        BLOOM's attention adds the residual itself, so the mid residual is the tensor
+        ``attn.hook_out`` already returned. Writing into it would change that hook's
+        cached value and break its backward hooks. BLOOM's MLP takes the residual as an
+        argument, so replace it there instead.
+        """
+        # With this config flag HF's residual is ln2's output, which already has the edit.
+        if not getattr(self.original_component, "apply_residual_connection_post_layernorm", False):
+            self._hooked_resid_mid = hooked
+        return (hooked,) + args[1:]
+
+    def _replace_mlp_residual(self, _module: torch.nn.Module, args: tuple) -> Any:
+        hooked, self._hooked_resid_mid = self._hooked_resid_mid, None
+        if hooked is None or len(args) < 2:
+            return None
+        return (args[0], hooked) + args[2:]
+
+    def _run_original_block(self, *args: Any, **kwargs: Any) -> Any:
+        """Run the block, dropping the held residual even if the forward raises."""
+        try:
+            return super()._run_original_block(*args, **kwargs)
+        finally:
+            self._hooked_resid_mid = None
 
     @staticmethod
     def build_alibi_tensor(

@@ -241,11 +241,25 @@ class BlockBridge(GeneralizedComponent):
         return norm
 
     # Bound-method hooks (not closures): torch.compile traces them, and deepcopy rebinds them.
-    def _hook_resid_mid(self, _module: torch.nn.Module, args: tuple) -> None:
+    def _hook_resid_mid(self, _module: torch.nn.Module, args: tuple) -> Any:
         norm = self._resid_mid_norm()
         if norm is not None and self._in_block_forward and args:
             if isinstance(args[0], torch.Tensor):
-                norm.hook_resid_mid_in_place(args[0])
+                hooked = norm.run_hook_resid_mid(args[0])
+                if hooked is not None:
+                    return self._route_resid_mid(hooked, args)
+        return None
+
+    def _route_resid_mid(self, hooked: torch.Tensor, args: tuple) -> Any:
+        """Make the ``hook_resid_mid`` result the residual the HF block carries forward.
+
+        HF blocks add the MLP output to their own reference to the mid residual, so the
+        result is written into that tensor. It is the fresh sum of the residual and the
+        attention output, and this runs before the ``hook_mlp_in`` capture: no hook has
+        seen it yet, so the write cannot invalidate a tensor autograd saved.
+        """
+        args[0].copy_(hooked)
+        return None
 
     def _capture_pre_ln1(self, _module: torch.nn.Module, args: tuple) -> None:
         if args and isinstance(args[0], torch.Tensor):
