@@ -68,6 +68,7 @@ Optional overrides on the class:
 - `preprocess_weights()` — pre-load weight transforms (e.g. Gemma embedding scaling, Cohere `logit_scale` fold). See [When to override `preprocess_weights`](#when-to-override-preprocess_weights).
 - `applicable_phases` — subset of `[1, 2, 3, 4, 7, 8]` (default `[1, 2, 3, 4]`); see [tools/model_registry/AGENTS.md](../../tools/model_registry/AGENTS.md) for what each phase tests
 - `supports_generation` — set `False` for encoder-only models (BERT, HuBERT)
+- `supports_fold_final_ln` — with `supports_fold_ln = False`, set `True` if nothing but the unembedding reads `ln_final`'s output (OLMo 2, GLM, Nemotron). `fold_ln` then still folds `ln_final` into `W_U`, which `direct_logit_attribution` needs; without it, DLA refuses the model. Keep it `False` if the model reads `ln_final` anywhere else (Ouro and Raven feed it back into their recurrence).
 
 ---
 
