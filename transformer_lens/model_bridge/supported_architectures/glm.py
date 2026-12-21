@@ -41,6 +41,8 @@ class GlmArchitectureAdapter(ArchitectureAdapter):
 
         # Joint gate_up_proj cannot be folded by the standard LN machinery.
         self.supports_fold_ln = False
+        # ln_final has a plain reader, the unembedding, so it still folds.
+        self.supports_fold_final_ln = True
         # GLM has attention biases on q/k/v; the bias reshapes must use the
         # kv-head count or compat mode's value-bias fold crashes on GQA.
         self.weight_processing_conversions = {
