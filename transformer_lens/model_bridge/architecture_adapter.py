@@ -53,12 +53,15 @@ class ResidualLayout:
         residual_writers: Linears whose output is added to a residual stream.
         embedding_writers: Embedding tables whose rows are added to a residual stream.
         value_output_pairs: ``(value, output)`` linears of each attention.
+        refactor_attention: Whether ``refactor_factored_attn_matrices`` runs. It walks
+            ``blocks.{i}.attn.{q,k,v,o}``, so set it only when those are every attention.
     """
 
     norm_readers: Dict[str, list[str]]
     residual_writers: list[str] = field(default_factory=list)
     embedding_writers: list[str] = field(default_factory=list)
     value_output_pairs: list[tuple[str, str]] = field(default_factory=list)
+    refactor_attention: bool = False
 
 
 class ArchitectureAdapter:
@@ -162,6 +165,7 @@ class ArchitectureAdapter:
         self.uses_split_attention: bool = getattr(cfg, "uses_split_attention", False)
         self._center_unembed_requested: bool = True
         self._fold_ln_requested: bool = True
+        self._center_writing_weights_requested: bool = True
         # State-dict keys of weights stored [in, out] (Conv1D), set before weight processing.
         self._in_out_weight_keys: set[str] = set()
         self._merge_default_config()

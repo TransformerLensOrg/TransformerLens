@@ -104,12 +104,14 @@ VISION_MODEL_ARCHITECTURES: set[str] = {
     "DeiTModel",
     "Dinov2Model",
     "Dinov2WithRegistersModel",
+    "SiglipVisionModel",
 }
 VISION_CLASSIFICATION_ARCHITECTURES: set[str] = {
     "BeitForImageClassification",
     "ViTForImageClassification",
     "DeiTForImageClassification",
     "DeiTForImageClassificationWithTeacher",
+    "SiglipForImageClassification",
 }
 VISION_ARCHITECTURES: set[str] = VISION_MODEL_ARCHITECTURES | VISION_CLASSIFICATION_ARCHITECTURES
 

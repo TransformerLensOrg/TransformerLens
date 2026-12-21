@@ -882,6 +882,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 self.cfg.output_logits_soft_cap,
             )
             center_unembed = False
+        # A bare encoder (ViTModel, DeiTModel) has no unembedding to center.
+        if "unembed" not in (self.adapter.component_mapping or {}):
+            center_unembed = False
 
         if verbose:
             print("  Extracting state dict from existing model...")
@@ -957,6 +960,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         if fold_ln:
             self._fold_layer_norms_into_batched_experts()
         if adapter is not None:
+            # For writes the state dict cannot carry, such as ViT's embeddings.
+            adapter._center_writing_weights_requested = center_writing_weights
             adapter.postprocess_weights(self)
 
     def _block_submodule_key_to_bridge(self, key: str) -> str:
@@ -2196,7 +2201,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         residual to ``forward(..., start_at_layer=0)`` to resume the pass.
         ``attention_mask`` is the caller's mask, else the tokenizer's for a padded
         string batch on either padding side, else one read off the pad token for a
-        token tensor when the tokenizer pads left, else ``None``.
+        token tensor when ``forward`` would mask its ``padding_side`` (left padding, or
+        any padding on a bidirectional or encoder-decoder model), or, with no
+        ``padding_side``, when the tokenizer pads left; else ``None``.
 
         ``shortformer_pos_embed`` is always ``None``: no model returns a separate
         positional stream. Shortformer blocks re-derive positions themselves, so a
@@ -2213,15 +2220,47 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             tokens = input
             if isinstance(tokens, torch.Tensor) and tokens.ndim == 1:
                 tokens = tokens.unsqueeze(0)
+            # An explicit padding_side says how the tensor was padded, so the mask is
+            # the one forward() would use for it.
+            _explicit_needs_mask = padding_side is not None and self._padding_needs_mask(
+                padding_side == "left"
+            )
+            if attention_mask is None and _explicit_needs_mask:
+                if self.tokenizer is None or self.tokenizer.pad_token_id is None:
+                    raise ValueError(
+                        "padding_side=... on token input reads the padding off the pad "
+                        "token, which needs a tokenizer with a pad_token_id. Pass "
+                        "attention_mask=... to state the padding directly instead."
+                    )
             if (
                 attention_mask is None
                 and self.tokenizer is not None
-                and self.tokenizer.padding_side == "left"
+                and (
+                    _explicit_needs_mask or (padding_side or self.tokenizer.padding_side) == "left"
+                )
             ):
                 _prepend = self.cfg.default_prepend_bos if prepend_bos is None else prepend_bos
-                attention_mask = utils.get_attention_mask(self.tokenizer, tokens, _prepend)
+                attention_mask = utils.get_attention_mask(
+                    self.tokenizer, tokens, _prepend, padding_side=padding_side
+                )
         residual = self.forward(tokens, stop_at_layer=0, attention_mask=attention_mask)
         return residual, tokens, None, attention_mask
+
+    def _padding_needs_mask(self, left_padded: bool) -> bool:
+        """Whether padding changes real-token outputs unless it is masked.
+
+        Left padding shifts positions. Right padding is harmless for a causal model's
+        real tokens, so it stays unmasked to match HookedTransformer, but bidirectional
+        and encoder-decoder models attend to it.
+        """
+        underlying_model = getattr(getattr(self, "_driver", None), "underlying_model", None)
+        model_config = getattr(underlying_model, "config", None)
+        return (
+            left_padded
+            or bool(getattr(model_config, "is_encoder_decoder", False))
+            or not self.adapter.supports_causal_loss
+            or getattr(self.cfg, "attention_dir", "causal") != "causal"
+        )
 
     def _accepts_derived_position_ids(self) -> bool:
         """Whether it is safe to hand the wrapped model a mask-derived ``position_ids``.
@@ -2553,15 +2592,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 and not _is_inputs_embeds
             )
 
-            # Left padding needs a mask and corrected positions. Right padding is
-            # harmless for causal real-token positions and remains unmasked to
-            # match HookedTransformer; bidirectional/encoder inputs still need it.
-            _layout_needs_mask = (
-                _resolved_padding_side == "left"
-                or is_encoder_decoder
-                or not self.adapter.supports_causal_loss
-                or getattr(self.cfg, "attention_dir", "causal") != "causal"
-            )
+            # Left padding needs a mask and corrected positions; see _padding_needs_mask.
+            _layout_needs_mask = self._padding_needs_mask(_resolved_padding_side == "left")
             # The loss is the exception: it must skip the transitions into the pads
             # whichever side they are on, for strings and token input alike.
             _loss_needs_mask = (_is_batched_list or _is_padded_tokens) and return_type in (
@@ -2780,7 +2812,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 logits = to_torch(logits)
             # Stash only the cache object (not the full output) for generate().
             if getattr(self, "_capture_hf_cache", False):
-                # The KV replay feeds this back as past_key_values, which SSMs silently ignore.
+                # The KV replay feeds this back as past_key_values. SSMs reach it from transformers
+                # 5.24 (huggingface/transformers#50585 renamed cache_params to cache); before
+                # that they recompute each step.
                 self._last_hf_cache = _output_cache(output, ("cache", "past_key_values"))
             if return_type == "logits_and_cache":
                 return (logits, _output_cache(output))
@@ -3510,6 +3544,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                             self._set_decode_step_position_ids(
                                 forward_kwargs, running_attention_mask, current_tokens
                             )
+                            if not self.adapter.stateful_decode_takes_attention_mask:
+                                # As in the stateful branch: Mamba's one-token step takes no mask.
+                                forward_kwargs.pop("attention_mask", None)
                             logits = self(
                                 current_tokens[:, -1:],
                                 return_type="logits",
@@ -4293,11 +4330,15 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             fallback_result = self.hf_generate(input_tokens, return_type="tokens", **hf_kwargs)
             from transformers.utils import ModelOutput
 
-            if isinstance(fallback_result, ModelOutput) and "past_key_values" in fallback_result:
+            # transformers >= 5.24 names the returned cache `cache`.
+            cache_fields = ("cache", "past_key_values")
+            if isinstance(fallback_result, ModelOutput) and any(
+                f in fallback_result for f in cache_fields
+            ):
                 # Match the hooked loop's result and release the cache, which on hybrids
                 # holds a KV cache for as long as the caller keeps the result.
                 fallback_result = type(fallback_result)(
-                    **{k: v for k, v in fallback_result.items() if k != "past_key_values"}
+                    **{k: v for k, v in fallback_result.items() if k not in cache_fields}
                 )
             if not output_logits and return_type == "str":
                 assert isinstance(fallback_result, torch.Tensor)

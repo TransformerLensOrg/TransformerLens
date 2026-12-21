@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
+from transformers import GraniteMoeConfig, GraniteMoeForCausalLM
 from transformers.integrations import moe as hf_moe
 from transformers.integrations.moe import ExpertsInterface, use_experts_implementation
 from transformers.models.granitemoe.modeling_granitemoe import GraniteMoeExperts
@@ -169,6 +170,26 @@ def test_dispatch_uses_probe_not_package_versions(
     assert probes == [(torch.device("mps"), torch.float32)]
 
 
+def test_default_hf_policy_falls_back_on_broken_mps():
+    config = GraniteMoeConfig(
+        vocab_size=8,
+        hidden_size=8,
+        intermediate_size=4,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        num_local_experts=4,
+        num_experts_per_tok=2,
+    )
+    block = GraniteMoeForCausalLM(config).model.layers[0].block_sparse_moe
+    _guard_mps_experts(block)
+    inputs = torch.randn(3, 8).as_subclass(_MpsInput)
+    indices = torch.tensor([[0, 1], [1, 2], [3, 0]])
+    weights = torch.full((3, 2), 0.5)
+    with pytest.warns(RuntimeWarning, match="eager experts"), torch.no_grad():
+        block.experts(inputs, indices, weights)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("corruption", [None, "missing_write", "prefix_write"])
 def test_primitive_probe_checks_products_and_untouched_rows(monkeypatch, dtype, corruption):
@@ -263,7 +284,7 @@ def test_unexpected_probe_failure_propagates(monkeypatch):
     [
         (device, policy)
         for device in ["cpu", "cuda"]
-        for policy in ["grouped_mm", "eager", "batched_mm", None]
+        for policy in ["grouped_mm", "auto", "eager", "batched_mm", None]
     ]
     + [("mps", policy) for policy in ["eager", "batched_mm", None]],
 )

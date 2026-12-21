@@ -146,6 +146,7 @@ from transformer_lens.model_bridge.supported_architectures import (
     RWKV7ArchitectureAdapter,
     RwkvArchitectureAdapter,
     SeedOssArchitectureAdapter,
+    SiglipArchitectureAdapter,
     SmolLM3ArchitectureAdapter,
     StableLmArchitectureAdapter,
     Starcoder2ArchitectureAdapter,
@@ -337,6 +338,8 @@ SUPPORTED_ARCHITECTURES = {
     "DeiTForImageClassificationWithTeacher": ViTArchitectureAdapter,
     "Dinov2Model": Dinov2ArchitectureAdapter,
     "Dinov2WithRegistersModel": Dinov2ArchitectureAdapter,
+    "SiglipVisionModel": SiglipArchitectureAdapter,
+    "SiglipForImageClassification": SiglipArchitectureAdapter,
 }
 
 

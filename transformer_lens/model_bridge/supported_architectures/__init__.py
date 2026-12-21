@@ -307,6 +307,9 @@ from transformer_lens.model_bridge.supported_architectures.rwkv7 import RWKV7Arc
 from transformer_lens.model_bridge.supported_architectures.seed_oss import (
     SeedOssArchitectureAdapter,
 )
+from transformer_lens.model_bridge.supported_architectures.siglip import (
+    SiglipArchitectureAdapter,
+)
 from transformer_lens.model_bridge.supported_architectures.smollm3 import SmolLM3ArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.stablelm import (
     StableLmArchitectureAdapter,
@@ -472,6 +475,7 @@ __all__ = [
     "RobertaArchitectureAdapter",
     "RWKV7ArchitectureAdapter",
     "SeedOssArchitectureAdapter",
+    "SiglipArchitectureAdapter",
     "SmolLM3ArchitectureAdapter",
     "StableLmArchitectureAdapter",
     "SwitchTransformersArchitectureAdapter",

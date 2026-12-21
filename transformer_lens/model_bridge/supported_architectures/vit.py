@@ -37,7 +37,10 @@ from transformer_lens.conversion_utils.conversion_steps import RearrangeTensorCo
 from transformer_lens.conversion_utils.param_processing_conversion import (
     ParamProcessingConversion,
 )
-from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
+from transformer_lens.model_bridge.architecture_adapter import (
+    ArchitectureAdapter,
+    ResidualLayout,
+)
 from transformer_lens.model_bridge.generalized_components import (
     AttentionBridge,
     BlockBridge,
@@ -227,3 +230,47 @@ class ViTArchitectureAdapter(ArchitectureAdapter):
         state_dict["distillation_unembed.weight"] = new_weight.to(weight.dtype)
         state_dict["distillation_unembed.bias"] = new_bias.to(bias.dtype)
         return state_dict
+
+    def residual_layout(self) -> ResidualLayout:
+        """Where weight processing folds and centers; the default walk needs a token table.
+
+        A bare encoder returns ``ln_final``'s output, so there it keeps its gain. The
+        embeddings module is not in the state dict; postprocess_weights() centers it.
+        """
+        norm_readers: Dict[str, list[str]] = {}
+        residual_writers: list[str] = []
+        value_output_pairs: list[tuple[str, str]] = []
+        for i in range(self.cfg.n_layers):
+            block = f"blocks.{i}"
+            norm_readers[f"{block}.ln1"] = [f"{block}.attn.{p}" for p in "qkv"]
+            norm_readers[f"{block}.ln2"] = [f"{block}.mlp.in"]
+            residual_writers += [f"{block}.attn.o", f"{block}.mlp.out"]
+            value_output_pairs.append((f"{block}.attn.v", f"{block}.attn.o"))
+        if "unembed" in self.get_component_mapping():
+            norm_readers["ln_final"] = ["unembed"]
+        return ResidualLayout(
+            norm_readers=norm_readers,
+            residual_writers=residual_writers,
+            value_output_pairs=value_output_pairs,
+            refactor_attention=True,
+        )
+
+    def postprocess_weights(self, bridge: Any) -> None:
+        """Center the embeddings' writes over d_model, as the blocks' writes are.
+
+        The residual stream is then mean-zero everywhere; every read of it is through
+        a LayerNorm, so the output is unchanged.
+        """
+        if not self._center_writing_weights_requested:
+            return
+        embeddings = bridge.embed.original_component
+        projection = embeddings.patch_embeddings.projection
+        writes = [(projection.weight, 0), (projection.bias, 0)]
+        for name in ("cls_token", "distillation_token", "mask_token", "position_embeddings"):
+            writes.append((getattr(embeddings, name, None), -1))
+        with torch.no_grad():
+            for param, d_model_dim in writes:
+                if param is not None:
+                    # At least float32, as process_weights centers.
+                    value = param.to(torch.promote_types(param.dtype, torch.float32))
+                    param.copy_(value - value.mean(d_model_dim, keepdim=True))
