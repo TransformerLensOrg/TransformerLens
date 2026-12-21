@@ -663,6 +663,14 @@ class ActivationCache:
         registered = hook_dict if isinstance(hook_dict, dict) else None
         plan: List[Tuple[List[str], Callable[[], List[torch.Tensor]]]] = []
 
+        def scaled(
+            src: int, reader: Callable[[], List[torch.Tensor]]
+        ) -> Callable[[], List[torch.Tensor]]:
+            scale = self._downstream_scale(src, layer)
+            if scale is None:
+                return reader
+            return lambda: [self._rescale(c, scale) for c in reader()]
+
         def read(key: Any) -> Callable[[], List[torch.Tensor]]:
             return lambda: [self[key]]
 
@@ -676,11 +684,13 @@ class ActivationCache:
             return [self[("mlp_out", l)]]
 
         def add_mixer(l: int) -> None:
-            plan.append((self._mixer_labels(l), lambda: self._mixer_stack(l, Slice(None))[0]))
+            plan.append(
+                (self._mixer_labels(l), scaled(l, lambda: self._mixer_stack(l, Slice(None))[0]))
+            )
 
         def add_attn_slot(l: int) -> None:
             if self._has_attn(l):
-                plan.append(([f"{l}_attn_out"], read(("attn_out", l))))
+                plan.append(([f"{l}_attn_out"], scaled(l, read(("attn_out", l)))))
                 # Parallel hybrids (Falcon-H1) add a mixer output beside attention.
                 if self._mixer_out_names(l):
                     add_mixer(l)
@@ -689,21 +699,28 @@ class ActivationCache:
 
         def add_mlp_slot(l: int) -> None:
             if self._has_mlp(l):
-                plan.append(([f"{l}_mlp_out"], lambda: mlp_out(l)))
+                plan.append(([f"{l}_mlp_out"], scaled(l, lambda: mlp_out(l))))
             elif not self._has_attn(l) and self._mixer_role(l) == "mlp":
                 add_mixer(l)
+            side_labels = self._side_output_labels(l)
+            if side_labels:
+                plan.append((side_labels, scaled(l, lambda: self._side_outputs(l, Slice(None))[0])))
 
         def add_between_block_features(l: int) -> None:
             rows = self._between_block_feature_terms(l) if incl_embeds else []
             if rows:
-                plan.append(([label for label, _ in rows], lambda: [row for _, row in rows]))
+                plan.append(
+                    ([label for label, _ in rows], scaled(l, lambda: [row for _, row in rows]))
+                )
 
         if incl_embeds:
             if self.has_embed:
                 rows = self._input_feature_terms()
-                plan.append(([label for label, _ in rows], lambda: [row for _, row in rows]))
+                plan.append(
+                    ([label for label, _ in rows], scaled(0, lambda: [row for _, row in rows]))
+                )
             if self._pos_embed_in_resid():
-                plan.append((["pos_embed"], read("hook_pos_embed")))
+                plan.append((["pos_embed"], scaled(0, read("hook_pos_embed"))))
         for l in range(layer):
             add_between_block_features(l)
             if incl_attn:
@@ -732,6 +749,90 @@ class ActivationCache:
             incl_embeds=incl_embeds,
         )
         return [label for labels, _ in plan for label in labels]
+
+    def _residual_output_scales(self) -> List[Optional[torch.Tensor]]:
+        """Per block, the scale it applies to the whole residual stream after its residual adds.
+
+        Gemma 4 multiplies each layer's output by a learned ``layer_scalar``, so everything
+        written before it is rescaled too. None for blocks without such a scale (or a scale of
+        1). Read once per cache.
+        """
+        memo = self.__dict__.get("_residual_output_scales_memo")
+        if memo is not None:
+            return memo
+        scales: List[Optional[torch.Tensor]] = []
+        for block in list(getattr(self.model, "blocks", None) or []):
+            scale = getattr(block, "residual_output_scale", None)
+            if scale is not None and not isinstance(scale, torch.Tensor):
+                scale = torch.tensor(float(scale))
+            if scale is not None and bool(torch.all(scale == 1)):
+                scale = None
+            scales.append(None if scale is None else scale.detach())
+        self.__dict__["_residual_output_scales_memo"] = scales
+        return scales
+
+    def _downstream_scale(self, layer: int, target: int) -> Optional[torch.Tensor]:
+        """Factor by which a contribution written in block ``layer`` reaches ``target``.
+
+        The product of the residual output scales of blocks ``layer`` to ``target - 1``; for the
+        embeddings use ``layer=0``. None when it is 1.
+        """
+        total: Optional[torch.Tensor] = None
+        for scale in self._residual_output_scales()[max(layer, 0) : max(target, 0)]:
+            if scale is not None:
+                total = scale if total is None else total * scale
+        return total
+
+    @staticmethod
+    def _rescale(x: torch.Tensor, scale: Optional[torch.Tensor]) -> torch.Tensor:
+        return x if scale is None else x * scale.to(device=x.device, dtype=x.dtype)
+
+    def _side_output_labels(self, layer: int) -> List[str]:
+        """Labels for block ``layer``'s post-MLP residual side outputs, without reading cache."""
+        block = self.model.blocks[layer]
+        return [
+            f"{layer}_{label}_out"
+            for name, label in (getattr(block, "residual_side_outputs", None) or {}).items()
+            if name in block._modules
+        ]
+
+    def _side_outputs(self, layer: int, pos_slice: Slice) -> Tuple[List[torch.Tensor], List[str]]:
+        """Residual writes of block ``layer`` after its MLP, e.g. Gemma 4's per-layer input.
+
+        A block lists them in ``residual_side_outputs`` as ``{submodule: label}``; each writes
+        its submodule's ``hook_out`` and is labelled ``{layer}_{label}_out``.
+        """
+        block = self.model.blocks[layer]
+        outputs: List[torch.Tensor] = []
+        labels: List[str] = []
+        for name, label in (getattr(block, "residual_side_outputs", None) or {}).items():
+            if name in block._modules:
+                outputs.append(pos_slice.apply(self[f"blocks.{layer}.{name}.hook_out"], dim=-2))
+                labels.append(f"{layer}_{label}_out")
+        return outputs, labels
+
+    def _scaled_accumulated_bias(
+        self, layer: int, mlp_input: bool, include_mlp_biases: bool
+    ) -> torch.Tensor:
+        """``accumulated_bias`` with each layer's biases carried through later residual scales."""
+        if self._downstream_scale(0, layer) is None:
+            return self.model.accumulated_bias(
+                layer, mlp_input, include_mlp_biases=include_mlp_biases
+            )
+        total = self.model.accumulated_bias(0, mlp_input=False)
+        previous = total
+        for l in range(layer):
+            current = self.model.accumulated_bias(
+                l + 1, mlp_input=False, include_mlp_biases=include_mlp_biases
+            )
+            total = total + self._rescale(current - previous, self._downstream_scale(l, layer))
+            previous = current
+        if mlp_input:
+            with_attn = self.model.accumulated_bias(
+                layer, mlp_input=True, include_mlp_biases=include_mlp_biases
+            )
+            total = total + (with_attn - previous)
+        return total
 
     def accumulated_resid(
         self,
@@ -1096,7 +1197,10 @@ class ActivationCache:
                 ``mlp_out``. Parallel hybrids (Falcon-H1) add their mixer output
                 (``0_mamba_out``) after ``0_attn_out``. A sequential block with no
                 ``hook_mlp_out`` (GraniteMoeHybrid with experts sums its MoE and shared MLP
-                inline) contributes ``resid_post - resid_mid`` as its ``mlp_out``.
+                inline) contributes ``resid_post - resid_mid`` as its ``mlp_out``. Residual
+                writes after the MLP (Gemma 4's ``0_per_layer_input_out``) are in the MLP
+                slot. When later blocks rescale the whole residual stream (Gemma 4's
+                ``layer_scalar``), each component is carried through those scales.
             apply_ln:
                 Whether to apply LayerNorm to the stack.
             pos_slice:
@@ -1479,6 +1583,7 @@ class ActivationCache:
                 else self._neuron_contribution_scale(block)
             )
             delta = ((mapped - raw) * contribution_scale).to(bias_dtype)
+            delta = self._rescale(delta, self._downstream_scale(l, layer))
             correction = delta if correction is None else correction + delta
         return correction
 
@@ -1529,7 +1634,24 @@ class ActivationCache:
             raise ValueError(
                 f"layer must be >= 0 with incl_remainder=True (-1/None mean n_layers); got {layer}."
             )
+        return self._stack_head_results(
+            layer, return_labels, incl_remainder, pos_slice, apply_ln, scale_target=layer
+        )
 
+    def _stack_head_results(
+        self,
+        layer: int,
+        return_labels: bool,
+        incl_remainder: bool,
+        pos_slice: Slice,
+        apply_ln: bool,
+        scale_target: int,
+    ) -> Any:
+        """``stack_head_results`` with heads carried to the residual stream at ``scale_target``.
+
+        ``get_full_resid_decomposition(mlp_input=True)`` stacks the heads of ``layer`` itself,
+        which reach ``resid_mid`` before that block's residual output scale.
+        """
         # Idempotent; cleans up stale Bridge entries without the 'already cached' warning,
         # which is only meaningful for direct compute_head_results callers.
         self._ensure_head_results()
@@ -1546,7 +1668,7 @@ class ActivationCache:
             if post is not None:
                 scale, weight, centers, _ = post
                 result = self._apply_post_norm_map(result, scale.unsqueeze(-2), weight, centers)
-            components.append(result)
+            components.append(self._rescale(result, self._downstream_scale(l, scale_target)))
             labels.extend([f"L{l}H{h}" for h in range(self.model.cfg.n_heads)])
         if components:
             components = torch.cat(components, dim=-2)
@@ -1640,6 +1762,9 @@ class ActivationCache:
                 f"blocks.{layer}.mlp is a mixture-of-experts layer with per-expert weights, "
                 f"so its neurons cannot be expanded. {alternative}"
             )
+        reason = getattr(self.model.blocks[layer], "neuron_expansion_unsupported_reason", None)
+        if reason:
+            raise NotImplementedError(f"blocks.{layer}: {reason} {alternative}")
 
     def get_neuron_results(
         self,
@@ -1818,7 +1943,11 @@ class ActivationCache:
             if post is not None:
                 a_l = a_l / post_scale
             # (a_l / s)[..., None] is [..., d_mlp, 1]; broadcast with lin_form_l [d_mlp, n_outs]
-            components.append((a_l / scale)[..., None] * lin_form_l)
+            components.append(
+                self._rescale(
+                    (a_l / scale)[..., None] * lin_form_l, self._downstream_scale(l, layer)
+                )
+            )
         if not components:
             empty_src = pos_slice.apply(self["hook_embed"], dim=-2)
             return torch.zeros(
@@ -1952,14 +2081,13 @@ class ActivationCache:
         else:
             per_layer: list = []
             for l in mlp_layers:
-                per_layer.append(
-                    self.get_neuron_results(
-                        l,
-                        pos_slice=pos_slice,
-                        neuron_slice=neuron_slice,
-                        project_output_onto=project_2d,
-                    )
+                neuron_results = self.get_neuron_results(
+                    l,
+                    pos_slice=pos_slice,
+                    neuron_slice=neuron_slice,
+                    project_output_onto=project_2d,
                 )
+                per_layer.append(self._rescale(neuron_results, self._downstream_scale(l, layer)))
             if per_layer:
                 components = torch.cat(per_layer, dim=-2)
                 components = einops.rearrange(
@@ -2191,10 +2319,13 @@ class ActivationCache:
             )
             return _project_onto(stack, project_2d) if project_2d is not None else stack
 
-        head_stack, head_labels = self.stack_head_results(
+        head_stack, head_labels = self._stack_head_results(
             layer + int(mlp_input and self._mlp_input_includes_attn(layer)),
-            pos_slice=pos_slice,
             return_labels=True,
+            incl_remainder=False,
+            pos_slice=pos_slice,
+            apply_ln=False,
+            scale_target=layer,
         )
         resid_dtype = head_stack.dtype
         resid_device = head_stack.device
@@ -2213,7 +2344,7 @@ class ActivationCache:
         mixer_list: List[torch.Tensor] = []
         for l in mixer_layers:
             mixers, mixer_labels = self._mixer_stack(l, pos_slice, subtract_bias=True)
-            mixer_list.extend(mixers)
+            mixer_list.extend(self._rescale(m, self._downstream_scale(l, layer)) for m in mixers)
             labels.extend(mixer_labels)
         if mixer_list:
             mixer_stack = torch.stack(mixer_list, dim=0)
@@ -2236,6 +2367,21 @@ class ActivationCache:
                 )
                 labels.extend(neuron_labels)
                 components.append(neuron_stack)
+                # Residual writes besides the MLP; decompose_resid(mode="mlp") has them otherwise.
+                side_list: List[torch.Tensor] = []
+                for l in range(layer):
+                    side_outputs, side_labels = self._side_outputs(l, pos_slice)
+                    side_list.extend(
+                        self._rescale(o, self._downstream_scale(l, layer)) for o in side_outputs
+                    )
+                    labels.extend(side_labels)
+                if side_list:
+                    side_stack = torch.stack(side_list, dim=0)
+                    if ln_folded:
+                        side_stack = _ln_then_project(side_stack)
+                    elif project_2d is not None:
+                        side_stack = _project_onto(side_stack, project_2d)
+                    components.append(side_stack)
             else:
                 # Get the stack of just the MLP outputs
                 # mlp_input included for completeness, but it doesn't actually matter, since it's
@@ -2255,12 +2401,18 @@ class ActivationCache:
                 labels.extend(mlp_labels)
                 components.append(mlp_stack)
 
+        embed_scale = self._downstream_scale(0, layer)
         if self.has_embed:
-            feature_rows = self._input_feature_terms()
+            feature_rows = [(0, label, row) for label, row in self._input_feature_terms()]
             for between in range(1, layer + 1):
-                feature_rows += self._between_block_feature_terms(between)
-            for label, row in feature_rows:
-                embed = pos_slice.apply(row, -2)[None]
+                feature_rows += [
+                    (between, label, row)
+                    for label, row in self._between_block_feature_terms(between)
+                ]
+            for src, label, row in feature_rows:
+                embed = self._rescale(
+                    pos_slice.apply(row, -2)[None], self._downstream_scale(src, layer)
+                )
                 if ln_folded:
                     embed = _ln_then_project(embed)
                 elif project_2d is not None:
@@ -2268,7 +2420,7 @@ class ActivationCache:
                 labels.append(label)
                 components.append(embed)
         if self._pos_embed_in_resid():
-            pos_embed = pos_slice.apply(self["pos_embed"], -2)[None]
+            pos_embed = self._rescale(pos_slice.apply(self["pos_embed"], -2)[None], embed_scale)
             if ln_folded:
                 pos_embed = _ln_then_project(pos_embed)
             elif project_2d is not None:
@@ -2276,7 +2428,7 @@ class ActivationCache:
             labels.append("pos_embed")
             components.append(pos_embed)
         # If we didn't expand the neurons, the MLP biases are already included in the MLP outputs.
-        bias_full = self.model.accumulated_bias(
+        bias_full = self._scaled_accumulated_bias(
             layer, mlp_input, include_mlp_biases=expand_neurons
         ).to(device=resid_device, dtype=resid_dtype)
         bias_correction = self._post_norm_bias_correction(
