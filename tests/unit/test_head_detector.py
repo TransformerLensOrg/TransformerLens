@@ -113,9 +113,17 @@ def test_mul_score_preserves_nonzero_behavior() -> None:
     assert score == pytest.approx(1.0)
 
 
-def test_detect_head_list_with_two_token_prompt_does_not_produce_nan() -> None:
+def test_detect_head_list_excludes_zero_remaining_attention_prompts_from_mean() -> None:
     model = _StubModel(torch.device("cpu"))
-    scores = detect_head(
+    normal_only = detect_head(
+        model,
+        "hello world again",
+        "previous_token_head",
+        exclude_bos=True,
+        exclude_current_token=True,
+        error_measure="mul",
+    )
+    mixed = detect_head(
         model,
         ["hello", "hello world again"],
         "previous_token_head",
@@ -123,7 +131,19 @@ def test_detect_head_list_with_two_token_prompt_does_not_produce_nan() -> None:
         exclude_current_token=True,
         error_measure="mul",
     )
-    assert torch.isfinite(scores).all()
+    assert torch.isfinite(mixed).all()
+    assert torch.allclose(mixed, normal_only)
+
+    # When every prompt has zero remaining attention, return 0.0 (no NaN).
+    all_empty = detect_head(
+        model,
+        ["hello", "world"],
+        "previous_token_head",
+        exclude_bos=True,
+        exclude_current_token=True,
+        error_measure="mul",
+    )
+    assert torch.equal(all_empty, torch.zeros_like(all_empty))
 
 
 def test_duplicate_and_induction_patterns_on_accelerator_if_available() -> None:
@@ -140,12 +160,33 @@ def test_duplicate_and_induction_patterns_on_accelerator_if_available() -> None:
     assert torch.equal(get_induction_head_detection_pattern(tokens_dev), expected_ind)
 
 
-def test_detect_head_moves_tensor_detection_pattern_to_model_device() -> None:
+def test_detect_head_follows_attention_pattern_device() -> None:
     device = _accelerator_device()
     if device is None:
         pytest.skip("No accelerator available")
 
     model = _StubModel(device)
     cpu_pattern = get_previous_token_head_detection_pattern(torch.tensor([[0, 1, 2, 3]]))
-    scores = detect_head(model, "one two three", cpu_pattern, error_measure="mul")
-    assert torch.isfinite(scores).all()
+
+    # Accelerator cache with CPU tensor detection pattern.
+    scores_dev_cache = detect_head(model, "one two three", cpu_pattern, error_measure="mul")
+    assert torch.isfinite(scores_dev_cache).all()
+
+    # CPU cache passed to an accelerator model (e.g. cache.to("cpu")) with CPU and
+    # accelerator tensor patterns as well as a named string pattern.
+    cpu_attn = torch.tril(torch.ones(1, 4, 4, device=torch.device("cpu")))
+    cpu_attn = cpu_attn / cpu_attn.sum(dim=-1, keepdim=True)
+    cpu_cache = {("pattern", 0, "attn"): cpu_attn}
+
+    scores_cpu_cache_cpu_pat = detect_head(
+        model, "one two three", cpu_pattern, cache=cpu_cache, error_measure="mul"
+    )
+    scores_cpu_cache_dev_pat = detect_head(
+        model, "one two three", cpu_pattern.to(device), cache=cpu_cache, error_measure="mul"
+    )
+    scores_cpu_cache_str_pat = detect_head(
+        model, "one two three", "previous_token_head", cache=cpu_cache, error_measure="mul"
+    )
+    assert torch.allclose(scores_cpu_cache_cpu_pat, scores_dev_cache)
+    assert torch.allclose(scores_cpu_cache_dev_pat, scores_dev_cache)
+    assert torch.allclose(scores_cpu_cache_str_pat, scores_dev_cache)

@@ -121,8 +121,8 @@ def detect_head(
             raise ValueError(CACHE_WITH_SEQ_LIST_ERR)
         if not seq:
             raise ValueError(EMPTY_SEQ_LIST_ERR)
-        batch_scores = [
-            detect_head(
+        batch_results = [
+            _detect_head_single(
                 model,
                 batch_seq,
                 detection_pattern,
@@ -133,8 +133,41 @@ def detect_head(
             )
             for batch_seq in seq
         ]
-        return torch.stack(batch_scores).mean(0)
+        batch_scores = torch.stack([scores for scores, _ in batch_results])
+        valid_mask = torch.stack([valid for _, valid in batch_results])
+        valid_counts = valid_mask.sum(dim=0)
+        summed_scores = torch.where(valid_mask, batch_scores, torch.zeros_like(batch_scores)).sum(
+            dim=0
+        )
+        return torch.where(
+            valid_counts > 0,
+            summed_scores / valid_counts.clamp(min=1).to(summed_scores.dtype),
+            torch.zeros_like(summed_scores),
+        )
 
+    return _detect_head_single(
+        model,
+        seq,
+        detection_pattern,
+        heads=heads,
+        cache=cache,
+        exclude_bos=exclude_bos,
+        exclude_current_token=exclude_current_token,
+        error_measure=error_measure,
+    )[0]
+
+
+def _detect_head_single(
+    model: TransformerLensModel,
+    seq: str,
+    detection_pattern: Union[torch.Tensor, HeadName],
+    heads: Optional[Union[List[LayerHeadTuple], LayerToHead]] = None,
+    cache: Optional[ActivationCache] = None,
+    *,
+    exclude_bos: bool = False,
+    exclude_current_token: bool = False,
+    error_measure: ErrorMeasure = "mul",
+) -> Tuple[torch.Tensor, torch.Tensor]:
     cfg = model.cfg
     # Without truncation, so a sequence longer than the context window keeps
     # its length and is rejected below rather than cut silently to n_ctx.
@@ -149,9 +182,7 @@ def detect_head(
         detection_pattern = cast(
             torch.Tensor,
             eval(f"get_{detection_pattern}_detection_pattern(tokens.cpu())"),
-        ).to(cfg.device)
-    else:
-        detection_pattern = detection_pattern.to(cfg.device)
+        )
 
     # if we're using "mul", detection_pattern should consist of zeros and ones
     if error_measure == "mul" and not set(detection_pattern.unique().tolist()).issubset({0, 1}):
@@ -176,13 +207,14 @@ def detect_head(
         layer2heads = heads
 
     matches = -torch.ones(cfg.n_layers, cfg.n_heads, dtype=cfg.dtype)
+    valid = torch.ones(cfg.n_layers, cfg.n_heads, dtype=torch.bool)
 
     for layer, layer_heads in layer2heads.items():
         # [n_heads q_pos k_pos]
         layer_attention_patterns = cache["pattern", layer, "attn"]
         for head in layer_heads:
             head_attention_pattern = layer_attention_patterns[head, :, :]
-            head_score = compute_head_attention_similarity_score(
+            head_score, is_valid = _compute_head_attention_similarity_score(
                 head_attention_pattern,
                 detection_pattern=detection_pattern,
                 exclude_bos=exclude_bos,
@@ -190,7 +222,8 @@ def detect_head(
                 error_measure=error_measure,
             )
             matches[layer, head] = head_score
-    return matches
+            valid[layer, head] = is_valid
+    return matches, valid
 
 
 # Previous token head
@@ -255,6 +288,54 @@ def get_supported_heads() -> None:
     print(f"Supported heads: {HEAD_NAMES}")
 
 
+def _compute_head_attention_similarity_score(
+    attention_pattern: torch.Tensor,  # [q_pos k_pos]
+    detection_pattern: torch.Tensor,  # [seq_len seq_len] (seq_len == q_pos == k_pos)
+    *,
+    exclude_bos: bool,
+    exclude_current_token: bool,
+    error_measure: ErrorMeasure,
+) -> Tuple[float, bool]:
+    assert is_square(
+        attention_pattern
+    ), f"Attention pattern is not square; got shape {attention_pattern.shape}"
+
+    if detection_pattern.device != attention_pattern.device:
+        detection_pattern = detection_pattern.to(attention_pattern.device)
+
+    # mul
+
+    if error_measure == "mul":
+        # Clone before masking. attention_pattern is a view into the caller's
+        # ActivationCache, so masking in place permanently corrupts the cached
+        # pattern: its rows stop summing to 1 and every later use of that cache
+        # silently reads modified activations.
+        if exclude_bos or exclude_current_token:
+            attention_pattern = attention_pattern.clone()
+        if exclude_bos:
+            attention_pattern[:, 0] = 0
+        if exclude_current_token:
+            attention_pattern.fill_diagonal_(0)
+        total_attention = attention_pattern.sum()
+        if total_attention == 0:
+            return 0.0, False
+        score = attention_pattern * detection_pattern
+        return (score.sum() / total_attention).item(), True
+
+    # abs
+
+    abs_diff = (attention_pattern - detection_pattern).abs()
+    assert (abs_diff - torch.tril(abs_diff).to(abs_diff.device)).sum() == 0
+
+    size = len(abs_diff)
+    if exclude_bos:
+        abs_diff[:, 0] = 0
+    if exclude_current_token:
+        abs_diff.fill_diagonal_(0)
+
+    return 1 - round((abs_diff.mean() * size).item(), 3), True
+
+
 def compute_head_attention_similarity_score(
     attention_pattern: torch.Tensor,  # [q_pos k_pos]
     detection_pattern: torch.Tensor,  # [seq_len seq_len] (seq_len == q_pos == k_pos)
@@ -272,38 +353,10 @@ def compute_head_attention_similarity_score(
       exclude_current_token: `True` if the current token at each position should be omitted from comparison. `False` otherwise.
       error_measure: "abs" for using absolute values of element-wise differences as the error measure. "mul" for using element-wise multiplication (legacy code).
     """
-    assert is_square(
-        attention_pattern
-    ), f"Attention pattern is not square; got shape {attention_pattern.shape}"
-
-    # mul
-
-    if error_measure == "mul":
-        # Clone before masking. attention_pattern is a view into the caller's
-        # ActivationCache, so masking in place permanently corrupts the cached
-        # pattern: its rows stop summing to 1 and every later use of that cache
-        # silently reads modified activations.
-        if exclude_bos or exclude_current_token:
-            attention_pattern = attention_pattern.clone()
-        if exclude_bos:
-            attention_pattern[:, 0] = 0
-        if exclude_current_token:
-            attention_pattern.fill_diagonal_(0)
-        total_attention = attention_pattern.sum()
-        if total_attention == 0:
-            return 0.0
-        score = attention_pattern * detection_pattern
-        return (score.sum() / total_attention).item()
-
-    # abs
-
-    abs_diff = (attention_pattern - detection_pattern).abs()
-    assert (abs_diff - torch.tril(abs_diff).to(abs_diff.device)).sum() == 0
-
-    size = len(abs_diff)
-    if exclude_bos:
-        abs_diff[:, 0] = 0
-    if exclude_current_token:
-        abs_diff.fill_diagonal_(0)
-
-    return 1 - round((abs_diff.mean() * size).item(), 3)
+    return _compute_head_attention_similarity_score(
+        attention_pattern,
+        detection_pattern=detection_pattern,
+        exclude_bos=exclude_bos,
+        exclude_current_token=exclude_current_token,
+        error_measure=error_measure,
+    )[0]
