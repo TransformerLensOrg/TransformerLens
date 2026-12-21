@@ -20,6 +20,9 @@ VISION_ARCHS = [
     "ViTForImageClassification",
     "ViTModel",
     "DeiTForImageClassification",
+    "DeiTForImageClassificationWithTeacher",
+    "Dinov2Model",
+    "Dinov2WithRegistersModel",
 ]
 
 

@@ -102,11 +102,14 @@ AUDIO_ARCHITECTURES: set[str] = {
 VISION_MODEL_ARCHITECTURES: set[str] = {
     "ViTModel",
     "DeiTModel",
+    "Dinov2Model",
+    "Dinov2WithRegistersModel",
 }
 VISION_CLASSIFICATION_ARCHITECTURES: set[str] = {
     "BeitForImageClassification",
     "ViTForImageClassification",
     "DeiTForImageClassification",
+    "DeiTForImageClassificationWithTeacher",
 }
 VISION_ARCHITECTURES: set[str] = VISION_MODEL_ARCHITECTURES | VISION_CLASSIFICATION_ARCHITECTURES
 
