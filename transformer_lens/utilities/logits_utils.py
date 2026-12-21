@@ -26,8 +26,11 @@ def logits_to_df(
         logits: 1-D tensor of shape [d_vocab]; raw model logits for one position.
         tokenizer: Optional HF tokenizer used to materialise ``token_string``;
             when ``None``, the column is omitted.
-        top_k: Optional cap on the number of returned rows.
+        top_k: Optional cap on the number of returned rows. Must be positive.
     """
+    if top_k is not None and top_k <= 0:
+        # A negative cap would slice off the lowest rows instead of truncating.
+        raise ValueError(f"top_k must be greater than 0, got {top_k}.")
     # Lazy import — keeps `import transformer_lens` free of pandas's
     # warnings unless logits_to_df is actually called.
     import pandas as pd
