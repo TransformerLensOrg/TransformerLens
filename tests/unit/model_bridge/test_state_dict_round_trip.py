@@ -10,11 +10,19 @@ used to replace parameters that share underlying storage with something else
 (a split QKV/gate-up component's view into its combined weight, the combined
 weight itself, or a tied pair like embed/unembed, #1725) wholesale, desyncing
 them from whatever they share storage with.
+
+Also covers weights no bridge component maps (batched MoE experts, attention
+sinks, SSM parameters, vision embeddings): state_dict() left them out, so a
+round trip reported every key matched while those weights kept their old values.
 """
 from __future__ import annotations
 
+import copy
+from typing import Any
+
 import pytest
 import torch
+import transformers
 from transformers import GPT2Config, GPT2LMHeadModel, Phi3Config, Phi3ForCausalLM
 
 from transformer_lens.config import TransformerBridgeConfig
@@ -525,3 +533,150 @@ def test_boot_transformers_assign_true_tied_embed_unembed_stays_in_sync():
     assert not torch.allclose(
         logits_before, logits_after
     ), "loading a new embedding matrix should change the forward pass output"
+
+
+_TINY_TEXT: dict[str, Any] = dict(
+    vocab_size=32,
+    hidden_size=16,
+    intermediate_size=24,
+    num_hidden_layers=2,
+    num_attention_heads=2,
+    num_key_value_heads=2,
+    max_position_embeddings=16,
+    pad_token_id=0,
+    bos_token_id=1,
+    eos_token_id=2,
+)
+
+# architecture -> (config overrides, a key state_dict() must carry though no component maps it)
+_UNMAPPED_WEIGHT_MODELS: dict[str, tuple[dict[str, Any], str]] = {
+    "MixtralForCausalLM": (
+        dict(_TINY_TEXT, num_local_experts=2),
+        "blocks.1.mlp.experts.gate_up_proj",
+    ),
+    "GptOssForCausalLM": (
+        dict(_TINY_TEXT, head_dim=8, num_local_experts=2, num_experts_per_tok=1),
+        "blocks.1.attn.sinks",
+    ),
+    "DeepseekV3ForCausalLM": (
+        dict(
+            _TINY_TEXT,
+            moe_intermediate_size=12,
+            n_routed_experts=2,
+            num_experts_per_tok=1,
+            n_group=1,
+            topk_group=1,
+            first_k_dense_replace=1,
+            q_lora_rank=8,
+            kv_lora_rank=8,
+            qk_rope_head_dim=4,
+            qk_nope_head_dim=4,
+            v_head_dim=8,
+        ),
+        "blocks.1.mlp.gate.e_score_correction_bias",
+    ),
+    "StableLmForCausalLM": (
+        dict(_TINY_TEXT, qk_layernorm=True),
+        "blocks.1.attn.q_norm.norms.1.weight",
+    ),
+    "ApertusForCausalLM": (dict(_TINY_TEXT), "blocks.1.mlp.act_fn.alpha_p"),
+    "MambaForCausalLM": (
+        dict(vocab_size=32, hidden_size=16, num_hidden_layers=2, state_size=4),
+        "blocks.1.mixer.A_log",
+    ),
+    "ViTForImageClassification": (
+        dict(
+            hidden_size=16,
+            intermediate_size=24,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            image_size=16,
+            patch_size=8,
+        ),
+        "embed.cls_token",
+    ),
+}
+
+
+def _tiny_hf_model(architecture: str, overrides: dict[str, Any], seed: int) -> torch.nn.Module:
+    model_class = getattr(transformers, architecture)
+    torch.manual_seed(seed)
+    model = model_class._from_config(
+        model_class.config_class(**overrides), attn_implementation="eager"
+    ).eval()
+    with torch.no_grad():
+        for tensor in model.state_dict().values():
+            if tensor.is_floating_point():
+                # Constant-initialized weights (norm gains, sinks) must differ by seed too.
+                tensor.add_(0.05 * torch.rand_like(tensor))
+    return model
+
+
+@pytest.mark.parametrize("assign", [False, True])
+@pytest.mark.parametrize("architecture", list(_UNMAPPED_WEIGHT_MODELS))
+def test_round_trip_restores_weights_no_component_maps(architecture: str, assign: bool):
+    overrides, unmapped_key = _UNMAPPED_WEIGHT_MODELS[architecture]
+    source_hf = _tiny_hf_model(architecture, overrides, seed=0)
+    target_hf = _tiny_hf_model(architecture, overrides, seed=1)
+    source, target = (
+        build_bridge_from_module(
+            hf_model, architecture=architecture, hf_config=copy.deepcopy(hf_model.config)
+        )
+        for hf_model in (source_hf, target_hf)
+    )
+
+    saved = {key: value.clone() for key, value in source.state_dict().items()}
+    assert unmapped_key in saved
+    target.load_state_dict(saved, strict=True, assign=assign)
+
+    source_weights = source.original_model.state_dict()
+    for key, value in target.original_model.state_dict().items():
+        assert torch.equal(value, source_weights[key]), f"{key} was not restored"
+
+    if architecture == "ViTForImageClassification":
+        inputs = torch.rand(1, 3, 16, 16)
+    else:
+        inputs = torch.arange(3, 11).unsqueeze(0)
+    with torch.no_grad():
+        expected, actual = source.original_model(inputs), target.original_model(inputs)
+    assert torch.equal(actual.logits, expected.logits)
+
+
+def test_strict_load_reports_a_missing_expert_weight():
+    overrides, unmapped_key = _UNMAPPED_WEIGHT_MODELS["MixtralForCausalLM"]
+    hf_model = _tiny_hf_model("MixtralForCausalLM", overrides, seed=0)
+    bridge = build_bridge_from_module(
+        hf_model, architecture="MixtralForCausalLM", hf_config=hf_model.config
+    )
+    saved = bridge.state_dict()
+    del saved[unmapped_key]
+    with pytest.raises(RuntimeError, match="Missing key.*gate_up_proj"):
+        bridge.load_state_dict(saved, strict=True)
+
+
+def test_state_dict_emits_each_weight_once():
+    """Aliases of a mapped weight stay out: only weights nothing else records are added."""
+    gpt2 = _tiny_gpt2_bridge().state_dict()
+    assert not [key for key in gpt2 if "qkv" in key or "c_attn" in key or "c_fc" in key]
+
+    # BLOOM's q/k/v are copies, not views, of the joint projection forward() no longer reads.
+    config = transformers.BloomConfig(vocab_size=32, hidden_size=16, n_layer=1, n_head=2)
+    bloom = build_bridge_from_module(
+        transformers.BloomForCausalLM(config), architecture="BloomForCausalLM", hf_config=config
+    ).state_dict()
+    assert "blocks.0.attn.q.weight" in bloom
+    assert not [key for key in bloom if "qkv" in key or "query_key_value" in key]
+
+
+def test_meta_model_state_dict_keeps_unmapped_weights():
+    """Every meta tensor has data pointer 0, which must not read as shared storage."""
+    overrides, unmapped_key = _UNMAPPED_WEIGHT_MODELS["MixtralForCausalLM"]
+    hf_model = _tiny_hf_model("MixtralForCausalLM", overrides, seed=0)
+    config = copy.deepcopy(hf_model.config)
+    materialized = build_bridge_from_module(
+        hf_model, architecture="MixtralForCausalLM", hf_config=config
+    )
+    expected = set(materialized.state_dict())
+    materialized.original_model.to("meta")
+    assert unmapped_key in expected
+    assert set(materialized.state_dict()) == expected

@@ -216,8 +216,8 @@ def has_batched_experts(module: nn.Module) -> bool:
     """Whether this MoE block stores its experts as batched 3-D Parameters.
 
     Those parameters are not ``weight``/``bias`` leaves of a declared bridge
-    submodule, so ``TransformerBridge.state_dict()`` drops them and no state-dict
-    pass can reach them.
+    submodule, so weight processing never sees them and no state-dict pass can
+    reach them.
     """
     return any(
         parameter.ndim == 3 and name.rpartition(".")[2] in _BATCHED_PROJECTIONS

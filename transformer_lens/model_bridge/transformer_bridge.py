@@ -118,6 +118,22 @@ def _storage_group_keys(state_dict: dict[str, torch.Tensor]) -> set[str]:
     return {key for keys in by_storage.values() if len(keys) > 1 for key in keys}
 
 
+def _storage_span(tensor: torch.Tensor) -> tuple[int, int, int]:
+    """Storage identity plus the first and one-past-last byte ``tensor`` reads from it.
+
+    Keyed on the storage object, not its data pointer, which is 0 for every meta tensor.
+    """
+    start = int(tensor.storage_offset())
+    last = start + sum(
+        (int(size) - 1) * int(step) for size, step in zip(tensor.shape, tensor.stride())
+    )
+    return (
+        tensor.untyped_storage()._cdata,
+        start * tensor.element_size(),
+        (last + 1) * tensor.element_size(),
+    )
+
+
 def _stop_on_block_exit(module: nn.Module, args: Any, output: Any) -> None:
     """Module forward hook ending the run with the residual a block just returned."""
     raise StopAtLayerException(output[0] if isinstance(output, (tuple, list)) else output)
@@ -888,7 +904,12 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
 
         if verbose:
             print("  Extracting state dict from existing model...")
-        state_dict = self.state_dict()
+        # Only the mapped weights: the passes below address tensors by component key.
+        raw_state_dict = self.original_model.state_dict()
+        state_dict = {
+            tl_key: raw_state_dict[actual_keys[0]]
+            for tl_key, actual_keys in self._mapped_tl_keys(raw_state_dict)[0].items()
+        }
         adapter = self.adapter
 
         # Untie the unembedding from the embedding it shares storage with (GPT-2's embed,
@@ -998,8 +1019,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         FFN gains while attention and dense layers of the same model lose theirs, and
         the mixed basis surfaces only in DLA / logit-lens / factored-matrix reads.
 
-        Runs on the live model because the readers include tensors the state dict
-        cannot carry: batched experts, and the shared-expert MLPs that Qwen2-MoE and
+        Runs on the live model because the readers include tensors ProcessWeights
+        never receives: batched experts, and the shared-expert MLPs that Qwen2-MoE and
         GLM4-MoE hang off the same norm.
         """
         # An adapter that declares fold_ln unsupported cannot have its norms folded
@@ -5710,8 +5731,11 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
     def state_dict(self, destination=None, prefix="", keep_vars=False):
         """Get state dict with TransformerLens format keys.
 
-        Converts HuggingFace format keys to TransformerLens format and filters out
-        _original_component references and nested HuggingFace components.
+        Converts HuggingFace format keys to TransformerLens format and drops the
+        _original_component aliases of weights a bridge component already exposes.
+        Weights and buffers no bridge component maps (batched MoE experts, SSM
+        parameters, learned vision embeddings, ...) are kept under the name of the
+        closest mapped component, so the result always describes the whole model.
 
         A direct no-argument call returns a clean state dict with bridge component
         paths converted to TL format. Calls that supply ``destination`` or
@@ -5736,58 +5760,77 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
 
         raw_state_dict = self.original_model.state_dict(keep_vars=keep_vars)
 
-        # Clean _original_component references and convert to TL format
-        # Also filter out nested HuggingFace components that are wrapped by bridge components
-        tl_state_dict = {}
+        return {
+            tl_key: raw_state_dict[actual_keys[0]]
+            for tl_key, actual_keys in self._tl_key_to_actual_keys(raw_state_dict).items()
+        }
 
-        for key, value in raw_state_dict.items():
-            # Skip _original_component keys
-            if key == "_original_component" or key.startswith("_original_component."):
+    def _mapped_tl_keys(
+        self, raw_state_dict: dict[str, torch.Tensor]
+    ) -> tuple[dict[str, list[str]], list[tuple[str, str]]]:
+        """Split the raw keys into those a bridge component maps and the rest.
+
+        Returns the TL-format key of every mapped weight with all raw paths that
+        reach it, and ``(TL-format key, raw key)`` pairs for the remaining keys.
+        """
+        mapped: dict[str, list[str]] = {}
+        unmapped: list[tuple[str, str]] = []
+        for actual_key in raw_state_dict:
+            if actual_key == "_original_component" or actual_key.startswith("_original_component."):
                 continue
-
-            # Remove all _original_component from the key
-            clean_key = key.replace("._original_component", "")
-
-            # Check if this is a valid bridge path (not a nested HF component)
-            if not self._is_valid_bridge_path(clean_key):
-                continue
-
+            clean_key = actual_key.replace("._original_component", "")
             # Normalize bridge component names to HF names for conversion
             # (e.g., 'ln1' -> 'ln_1', 'mlp.in' -> 'mlp.c_fc')
             hf_key = self._normalize_bridge_key_to_hf(clean_key)
-
-            # Convert to TL format - this uses the adapter's component_mapping
             tl_key = self.adapter.convert_hf_key_to_tl_key(hf_key)
+            if self._is_valid_bridge_path(clean_key):
+                mapped.setdefault(tl_key, []).append(actual_key)
+            else:
+                unmapped.append((tl_key, actual_key))
+        return mapped, unmapped
 
-            # Only add if we haven't seen this TL key yet (handles duplicates)
-            if tl_key not in tl_state_dict:
-                tl_state_dict[tl_key] = value
+    def _tl_key_to_actual_keys(
+        self, raw_state_dict: dict[str, torch.Tensor]
+    ) -> dict[str, list[str]]:
+        """Map each key state_dict() emits to every raw parameter/buffer path behind it.
 
-        return tl_state_dict
-
-    def _tl_key_to_actual_keys(self) -> dict[str, list[str]]:
-        """Inverse of the renaming state_dict() applies: map each TL-format key
-        back to every raw parameter/buffer path that represents it.
-
-        Mirrors the filtering and key-conversion in state_dict() exactly, except
-        it keeps every raw key for a given TL key instead of only the first-seen
-        one. Bridge components frequently expose the same underlying parameter
+        Shared by state_dict() and load_state_dict() so the two stay inverses.
+        Bridge components frequently expose the same underlying parameter
         through more than one attribute path (e.g. GPT-2's split q/k/v weights
         are views into the wrapped module's combined c_attn weight, reachable
         both via a block-level shortcut and via the nested _original_component
         chain) - all of those aliases must be written for the round trip to
         actually change what forward() reads, not just what state_dict() shows.
         """
-        mapping: dict[str, list[str]] = {}
-        for actual_key in self.original_model.state_dict():
-            if actual_key == "_original_component" or actual_key.startswith("_original_component."):
+        mapping, unmapped = self._mapped_tl_keys(raw_state_dict)
+
+        # Most unmapped paths are aliases of a mapped weight. Keep the ones that are not:
+        # nothing else in the state dict would record their values.
+        owners: dict[int, list[tuple[int, int, str]]] = {}
+
+        def claim(tl_key: str, actual_key: str) -> None:
+            storage, start, stop = _storage_span(raw_state_dict[actual_key])
+            owners.setdefault(storage, []).append((start, stop, tl_key))
+
+        for tl_key, actual_keys in mapping.items():
+            for actual_key in actual_keys:
+                claim(tl_key, actual_key)
+        mapped_keys = set(mapping)
+        for tl_key, actual_key in unmapped:
+            if tl_key in mapped_keys:
                 continue
-            clean_key = actual_key.replace("._original_component", "")
-            if not self._is_valid_bridge_path(clean_key):
+            # A joint projection the bridge split into its own q/k/v copies is never read.
+            if ".qkv." in tl_key and tl_key.replace(".qkv.", ".q.") in mapped_keys:
                 continue
-            hf_key = self._normalize_bridge_key_to_hf(clean_key)
-            tl_key = self.adapter.convert_hf_key_to_tl_key(hf_key)
-            mapping.setdefault(tl_key, []).append(actual_key)
+            storage, start, stop = _storage_span(raw_state_dict[actual_key])
+            owner = next(
+                (key for lo, hi, key in owners.get(storage, []) if start < hi and lo < stop), None
+            )
+            if owner is None:
+                mapping.setdefault(tl_key, []).append(actual_key)
+                claim(tl_key, actual_key)
+            elif owner not in mapped_keys:
+                mapping[owner].append(actual_key)
         return mapping
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
@@ -5812,7 +5855,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             if actual_key != "_original_component":
                 clean_to_actual[actual_key.replace("._original_component", "")] = actual_key
 
-        tl_to_actual = self._tl_key_to_actual_keys()
+        tl_to_actual = self._tl_key_to_actual_keys(current_state_dict)
 
         mapped_state_dict = {}
         unexpected_keys = []
