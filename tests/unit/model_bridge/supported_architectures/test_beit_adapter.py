@@ -95,6 +95,19 @@ class TestBeitRelativePositionBias:
             assert mapping["rel_pos_bias"].name == "beit.shared_position_bias"
 
 
+class TestBeitResidualLayout:
+    @pytest.mark.parametrize("use_mean_pooling", [True, False], ids=["mean", "cls"])
+    def test_ln_final_feeds_the_classifier_with_either_pooling(
+        self, adapter: BeitArchitectureAdapter, use_mean_pooling: bool
+    ) -> None:
+        # The pooled norm's output goes straight into the classifier, so it folds there.
+        adapter.prepare_model(_hf_model(use_mean_pooling=use_mean_pooling))
+        layout = adapter.residual_layout()
+        assert layout.norm_readers["ln_final"] == ["unembed"]
+        assert len(layout.norm_readers) == 2 * 2 + 1
+        assert layout.refactor_attention
+
+
 class TestBeitLayerScaleFold:
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
     def test_prepare_model_folds_layer_scale_into_output_rows(

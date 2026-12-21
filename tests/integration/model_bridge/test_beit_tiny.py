@@ -206,7 +206,8 @@ class TestBeitTinyForwardEquivalence:
     def test_fold_ln_keeps_logits(self, reference, inputs):
         pixel_values, kwargs = inputs
         bridge = _bridge(reference)
-        # Default processing raises on vision encoders (no embed.weight to center), as on ViT.
+        # fold_ln alone keeps the logits exactly; center_unembed shifts each image's logits
+        # by a constant (TestBeitTinyCompatibilityMode runs the default processing).
         bridge.process_weights(
             center_writing_weights=False, fold_value_biases=False, center_unembed=False
         )
@@ -409,3 +410,85 @@ class TestBeitTinyApplyLn:
             unbatched.apply_ln_to_stack(stack, pos_slice=pos_slice, has_batch_dim=False),
             batched.apply_ln_to_stack(stack[:, None], pos_slice=pos_slice)[:, 0],
         )
+
+
+def _compat_bridge(reference, **flags):
+    bridge = _bridge(reference)
+    bridge.enable_compatibility_mode(disable_warnings=True, **flags)
+    return bridge
+
+
+@pytest.fixture(scope="module")
+def compat_bridge(reference):
+    return _compat_bridge(reference)
+
+
+def _centered(logits: torch.Tensor) -> torch.Tensor:
+    return logits - logits.mean(dim=-1, keepdim=True)
+
+
+class TestBeitTinyCompatibilityMode:
+    """enable_compatibility_mode() runs ViT's residual layout and embedding centering."""
+
+    def test_logits_match_hf_up_to_a_per_row_constant(self, reference, compat_bridge, inputs):
+        # center_unembed shifts each image's logits by a constant; nothing else moves.
+        pixel_values, kwargs = inputs
+        with torch.no_grad():
+            logits = compat_bridge(pixel_values, **kwargs)
+            expected = reference(pixel_values=pixel_values, **kwargs).logits
+        torch.testing.assert_close(_centered(logits), _centered(expected), rtol=0, atol=ATOL)
+
+    def test_norms_folded_value_biases_moved_and_writes_centered(self, compat_bridge):
+        d_model = compat_bridge.cfg.d_model
+        # The pooler's norm with mean pooling, else beit.layernorm.
+        norms = [compat_bridge.ln_final]
+        for layer in compat_bridge.original_model.beit.layers:
+            norms += [layer.layernorm_before, layer.layernorm_after]
+            assert layer.attention.v_proj.bias.abs().max() == 0
+            assert layer.attention.o_proj.weight.mean(dim=0).abs().max() < 1e-6
+            assert layer.mlp.fc2.weight.mean(dim=0).abs().max() < 1e-6
+        for norm in norms:
+            assert torch.equal(norm.weight, torch.ones(d_model))
+            assert torch.equal(norm.bias, torch.zeros(d_model))
+        assert compat_bridge.original_model.classifier.weight.mean(dim=0).abs().max() < 1e-6
+
+    def test_residual_stream_is_mean_zero(self, compat_bridge, inputs):
+        # The embeddings' writes are centered too, the position table included (DiT).
+        pixel_values, kwargs = inputs
+        with torch.no_grad():
+            _, cache = compat_bridge.run_with_cache(pixel_values, **kwargs)
+        for i in range(N_LAYERS):
+            for site in ("pre", "mid", "post"):
+                name = f"blocks.{i}.hook_resid_{site}"
+                assert cache[name].mean(dim=-1).abs().max() < 1e-5, name
+
+    def test_bias_tables_and_layer_scale_are_left_alone(self, reference, compat_bridge):
+        # Neither is in the state dict that processing rewrites; the layer scale stays folded.
+        tables = _bias_modules(reference)
+        for name, module in _bias_modules(compat_bridge.original_model).items():
+            expected = tables[name].relative_position_bias_table
+            assert torch.equal(module.relative_position_bias_table, expected), name
+        for layer in compat_bridge.original_model.beit.layers:
+            assert torch.equal(layer.lambda_1, torch.ones_like(layer.lambda_1))
+            assert torch.equal(layer.lambda_2, torch.ones_like(layer.lambda_2))
+
+    @pytest.mark.parametrize("center_writing_weights", [True, False])
+    def test_refactor_keeps_the_processed_output(self, reference, inputs, center_writing_weights):
+        flags = dict(center_writing_weights=center_writing_weights)
+        processed = _compat_bridge(reference, **flags)
+        refactored = _compat_bridge(reference, refactor_factored_attn_matrices=True, **flags)
+        pixel_values, kwargs = inputs
+        with torch.no_grad():
+            expected = processed(pixel_values, **kwargs)
+            output = refactored(pixel_values, **kwargs)
+        torch.testing.assert_close(output, expected, rtol=0, atol=ATOL)
+        d_head = refactored.cfg.d_head
+        for layer in refactored.original_model.beit.layers:
+            for W_O in layer.attention.o_proj.weight.T.split(d_head):
+                torch.testing.assert_close(W_O @ W_O.T, torch.eye(d_head), rtol=0, atol=1e-5)
+
+    def test_no_processing_leaves_the_output_unchanged(self, reference, bridge, inputs):
+        pixel_values, kwargs = inputs
+        unprocessed = _compat_bridge(reference, no_processing=True)
+        with torch.no_grad():
+            assert torch.equal(unprocessed(pixel_values, **kwargs), bridge(pixel_values, **kwargs))
