@@ -22,18 +22,7 @@ from transformer_lens.factories.architecture_adapter_factory import (
 from transformer_lens.tools.model_registry import HF_SUPPORTED_ARCHITECTURES
 
 
-@pytest.fixture
-def qwen3_5_dependency_available(monkeypatch):
-    """Make adapter-only tests independent of the installed Transformers build."""
-    import transformers
-
-    monkeypatch.setattr(transformers, "__version__", "5.10.0")
-    monkeypatch.setattr(transformers, "Qwen3_5ForCausalLM", object(), raising=False)
-
-
 class TestQwen3_5ArchitectureDetection:
-    """Tests that do not require a Transformers build with Qwen3.5 classes."""
-
     def test_model_type_qwen3_5_routes_to_text_only_architecture(self):
         from transformer_lens.model_bridge.sources.transformers import (
             determine_architecture_from_hf_config,
@@ -75,9 +64,7 @@ class TestQwen3_5ArchitectureDetection:
 class TestQwen3_5LoadingGuards:
     """Text-only routing and preloaded-model guards."""
 
-    def test_prepare_loading_swaps_top_level_config_for_text_config(
-        self, qwen3_5_dependency_available
-    ):
+    def test_prepare_loading_swaps_top_level_config_for_text_config(self):
         from transformer_lens.model_bridge.supported_architectures.qwen3_5 import (
             Qwen3_5ArchitectureAdapter,
         )
@@ -91,7 +78,7 @@ class TestQwen3_5LoadingGuards:
 
         assert model_kwargs["config"] is text_config
 
-    def test_prepare_model_accepts_text_only_model(self, qwen3_5_dependency_available):
+    def test_prepare_model_accepts_text_only_model(self):
         from transformer_lens.model_bridge.supported_architectures.qwen3_5 import (
             Qwen3_5ArchitectureAdapter,
         )
@@ -101,7 +88,7 @@ class TestQwen3_5LoadingGuards:
 
         adapter.prepare_model(hf_model)
 
-    def test_prepare_model_rejects_conditional_generation_model(self, qwen3_5_dependency_available):
+    def test_prepare_model_rejects_conditional_generation_model(self):
         from transformer_lens.model_bridge.supported_architectures.qwen3_5 import (
             Qwen3_5ArchitectureAdapter,
         )
@@ -114,7 +101,7 @@ class TestQwen3_5LoadingGuards:
         with pytest.raises(ValueError, match="text-only"):
             adapter.prepare_model(hf_model)
 
-    def test_prepare_model_rejects_unswapped_top_level_config(self, qwen3_5_dependency_available):
+    def test_prepare_model_rejects_unswapped_top_level_config(self):
         from transformer_lens.model_bridge.supported_architectures.qwen3_5 import (
             Qwen3_5ArchitectureAdapter,
         )
@@ -130,9 +117,7 @@ class TestQwen3_5LoadingGuards:
         with pytest.raises(ValueError, match="text-only"):
             adapter.prepare_model(hf_model)
 
-    def test_load_weights_false_uses_prepared_text_config(
-        self, monkeypatch, qwen3_5_dependency_available
-    ):
+    def test_load_weights_false_uses_prepared_text_config(self, monkeypatch):
         from transformer_lens.model_bridge.bridge import TransformerBridge
         from transformer_lens.model_bridge.sources import transformers as source
 
@@ -251,7 +236,7 @@ class TestQwen3_5ComponentMapping:
     """self_attn is not a block submodule (absent on linear-attn layers); dense GatedMLP only."""
 
     @pytest.fixture
-    def adapter(self, qwen3_5_dependency_available):
+    def adapter(self):
         from transformer_lens.model_bridge.supported_architectures.qwen3_5 import (
             Qwen3_5ArchitectureAdapter,
         )
@@ -299,7 +284,7 @@ class TestQwen3_5ConfigAttributes:
     """cfg attributes set by the adapter."""
 
     @pytest.fixture
-    def adapter(self, qwen3_5_dependency_available):
+    def adapter(self):
         from transformer_lens.model_bridge.supported_architectures.qwen3_5 import (
             Qwen3_5ArchitectureAdapter,
         )
@@ -307,7 +292,7 @@ class TestQwen3_5ConfigAttributes:
         cfg = _make_bridge_cfg()
         return Qwen3_5ArchitectureAdapter(cfg)
 
-    def test_n_key_value_heads_not_set_when_absent(self, qwen3_5_dependency_available):
+    def test_n_key_value_heads_not_set_when_absent(self):
         from transformer_lens.config.transformer_bridge_config import (
             TransformerBridgeConfig,
         )
