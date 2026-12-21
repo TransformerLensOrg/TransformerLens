@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 import torch
 
+from transformer_lens.ActivationCache import ActivationCache
 from transformer_lens.config import TransformerLensConfig
 from transformer_lens.head_detector import (
     compute_head_attention_similarity_score,
@@ -41,11 +42,15 @@ class _StubModel:
 
     def run_with_cache(
         self, tokens: torch.Tensor, remove_batch_dim: bool = True
-    ) -> tuple[None, dict[tuple[str, int, str], torch.Tensor]]:
+    ) -> tuple[None, ActivationCache]:
         seq_len = tokens.shape[-1]
         attn = torch.tril(torch.ones(1, seq_len, seq_len, device=self._cfg.device))
         attn = attn / attn.sum(dim=-1, keepdim=True)
-        return None, {("pattern", 0, "attn"): attn}
+        return None, ActivationCache(
+            {"blocks.0.attn.hook_pattern": attn},
+            self,
+            has_batch_dim=not remove_batch_dim,
+        )
 
     def run_with_hooks(self, *args: Any, **kwargs: Any) -> Any:
         raise NotImplementedError
@@ -176,7 +181,9 @@ def test_detect_head_follows_attention_pattern_device() -> None:
     # accelerator tensor patterns as well as a named string pattern.
     cpu_attn = torch.tril(torch.ones(1, 4, 4, device=torch.device("cpu")))
     cpu_attn = cpu_attn / cpu_attn.sum(dim=-1, keepdim=True)
-    cpu_cache = {("pattern", 0, "attn"): cpu_attn}
+    cpu_cache = ActivationCache(
+        {"blocks.0.attn.hook_pattern": cpu_attn}, model, has_batch_dim=False
+    )
 
     scores_cpu_cache_cpu_pat = detect_head(
         model, "one two three", cpu_pattern, cache=cpu_cache, error_measure="mul"

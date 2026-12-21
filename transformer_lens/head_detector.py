@@ -4,6 +4,7 @@ Utilities for detecting specific types of heads (e.g. previous token heads).
 """
 
 import logging
+import math
 from collections import defaultdict
 from typing import Dict, List, Optional, Tuple, Union, cast
 
@@ -208,15 +209,25 @@ def _detect_head_single(
 
     matches = -torch.ones(cfg.n_layers, cfg.n_heads, dtype=cfg.dtype)
     valid = torch.ones(cfg.n_layers, cfg.n_heads, dtype=torch.bool)
+    patterns_by_device: Dict[torch.device, torch.Tensor] = {}
 
     for layer, layer_heads in layer2heads.items():
         # [n_heads q_pos k_pos]
         layer_attention_patterns = cache["pattern", layer, "attn"]
+        layer_device = layer_attention_patterns.device
+        layer_detection_pattern = patterns_by_device.get(layer_device)
+        if layer_detection_pattern is None:
+            layer_detection_pattern = (
+                detection_pattern
+                if detection_pattern.device == layer_device
+                else detection_pattern.to(layer_device)
+            )
+            patterns_by_device[layer_device] = layer_detection_pattern
         for head in layer_heads:
             head_attention_pattern = layer_attention_patterns[head, :, :]
             head_score, is_valid = _compute_head_attention_similarity_score(
                 head_attention_pattern,
-                detection_pattern=detection_pattern,
+                detection_pattern=layer_detection_pattern,
                 exclude_bos=exclude_bos,
                 exclude_current_token=exclude_current_token,
                 error_measure=error_measure,
@@ -316,11 +327,11 @@ def _compute_head_attention_similarity_score(
             attention_pattern[:, 0] = 0
         if exclude_current_token:
             attention_pattern.fill_diagonal_(0)
-        total_attention = attention_pattern.sum()
-        if total_attention == 0:
-            return 0.0, False
         score = attention_pattern * detection_pattern
-        return (score.sum() / total_attention).item(), True
+        result = (score.sum() / attention_pattern.sum()).item()
+        if math.isnan(result):
+            return 0.0, False
+        return result, True
 
     # abs
 
