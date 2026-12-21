@@ -17,8 +17,14 @@ document classifiers. BEiT blocks use ViT's module names; three things differ:
   resizes the position table whenever the grid differs), so the embeddings are
   wrapped as a plain component.
 
-The relative position bias is added to the attention scores inside HF's
-attention, so `hook_pattern` includes it.
+The relative position bias, `[1, n_heads, pos, pos]`, is the output of a
+module of its own, added to the attention scores inside HF's attention:
+`blocks.{i}.rel_pos_bias.hook_out` holds layer i's, and with
+`use_shared_relative_position_bias` the one bias every layer adds is
+`rel_pos_bias.hook_out`. A hook that returns another tensor replaces it. The
+module's first argument is the patch grid, not a tensor, so its `hook_in`
+never fires. `hook_pattern` is taken after the softmax, so it includes the
+bias.
 """
 
 from typing import Any, Dict
@@ -57,9 +63,17 @@ class BeitArchitectureAdapter(ViTArchitectureAdapter):
         super().__init__(cfg)
         self.component_mapping = self._build_beit_mapping(mean_pooling=True)
 
-    def _build_beit_mapping(self, mean_pooling: bool) -> Dict[str, Any]:
+    def _build_beit_mapping(
+        self, mean_pooling: bool, layer_bias: bool = False, shared_bias: bool = False
+    ) -> Dict[str, Any]:
         mapping = self._build_component_mapping(prefix="beit.", with_classifier=True)
         mapping["embed"] = GeneralizedComponent(name="beit.embeddings")
+        if layer_bias:
+            mapping["blocks"].submodules["rel_pos_bias"] = GeneralizedComponent(
+                name="relative_position_bias"
+            )
+        if shared_bias:
+            mapping["rel_pos_bias"] = GeneralizedComponent(name="beit.shared_position_bias")
         if mean_pooling:
             mapping["ln_final"] = NormalizationBridge(
                 name="beit.pooler.layernorm",
@@ -69,10 +83,14 @@ class BeitArchitectureAdapter(ViTArchitectureAdapter):
         return mapping
 
     def prepare_model(self, hf_model: Any) -> None:
-        """Fold the layer scale and map the final norm the model actually uses."""
+        """Fold the layer scale and map the final norm and position biases the model uses."""
         for layer in hf_model.beit.layers:
             _fold_layer_scale(layer.lambda_1, layer.attention.o_proj)
             _fold_layer_scale(layer.lambda_2, layer.mlp.fc2)
         pooler = hf_model.beit.pooler
         mean_pooling = getattr(pooler, "layernorm", None) is not None
-        self.component_mapping = self._build_beit_mapping(mean_pooling=mean_pooling)
+        self.component_mapping = self._build_beit_mapping(
+            mean_pooling=mean_pooling,
+            layer_bias=hf_model.beit.layers[0].relative_position_bias is not None,
+            shared_bias=hf_model.beit.shared_position_bias is not None,
+        )

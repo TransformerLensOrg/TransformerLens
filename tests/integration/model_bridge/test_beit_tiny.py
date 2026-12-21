@@ -82,6 +82,19 @@ def _record(seen: dict, name: str, _module: Any, args: tuple, kwargs: dict, outp
     seen[name] = (hook_in, output)
 
 
+def _bias_modules(model: Any) -> dict:
+    """The relative position bias modules, by the name of the bridge component on each."""
+    beit = model.beit
+    modules = {
+        f"blocks.{i}.rel_pos_bias": layer.relative_position_bias
+        for i, layer in enumerate(beit.layers)
+        if layer.relative_position_bias is not None
+    }
+    if beit.shared_position_bias is not None:
+        modules["rel_pos_bias"] = beit.shared_position_bias
+    return modules
+
+
 def _hf_tensors(reference: Any, pixel_values: torch.Tensor, kwargs: dict) -> dict:
     """What each bridge hook should hold, read from forward hooks on the unfolded HF model."""
     beit = reference.beit
@@ -108,6 +121,7 @@ def _hf_tensors(reference: Any, pixel_values: torch.Tensor, kwargs: dict) -> dic
                 f"blocks.{i}.mlp.out": mlp.fc2,
             }
         )
+    modules.update(_bias_modules(reference))
     seen: dict = {}
     handles = [
         module.register_forward_hook(partial(_record, seen, name), with_kwargs=True)
@@ -120,7 +134,10 @@ def _hf_tensors(reference: Any, pixel_values: torch.Tensor, kwargs: dict) -> dic
 
     expected = {}
     for name, (hook_in, output) in seen.items():
-        expected[f"{name}.hook_in"] = hook_in
+        # A bias module's first argument is the patch grid, not a tensor, so its hook_in
+        # never fires and the cache has none.
+        if isinstance(hook_in, torch.Tensor):
+            expected[f"{name}.hook_in"] = hook_in
         # BeitAttention returns (output, weights).
         expected[f"{name}.hook_out"] = output[0] if name.endswith(".attn") else output
     for name, module in modules.items():
@@ -205,6 +222,11 @@ class TestBeitTinyHFDelegation:
         # prepare_model() folds the layer scale into these two in place.
         assert bridge.blocks[0].attn.o is beit.layers[0].attention.o_proj
         assert bridge.blocks[0].mlp.out is beit.layers[0].mlp.fc2
+        # The bias bridges replace HF's modules, so their hooks reach the attention scores.
+        if beit.layers[0].relative_position_bias is not None:
+            assert bridge.blocks[0].rel_pos_bias is beit.layers[0].relative_position_bias
+        if beit.shared_position_bias is not None:
+            assert bridge.rel_pos_bias is beit.shared_position_bias
 
 
 class TestBeitTinyHookShapes:
@@ -241,6 +263,40 @@ class TestBeitTinyRelativePositionBias:
             torch.testing.assert_close(
                 cache[f"blocks.{i}.attn.hook_pattern"], attentions[i], rtol=0, atol=ATOL
             )
+
+    def test_bias_hooks_hold_the_bias_hf_adds_to_the_scores(self, reference, bridge, inputs, run):
+        pixel_values, kwargs = inputs
+        _, cache = run
+        names = {f"{name}.hook_out" for name in _bias_modules(reference)}
+        # Absolute positions (DiT) have no bias, so no bias hook.
+        assert {name for name in cache if "rel_pos_bias" in name} == names
+        # Each bias module has a hook_in too, which never fires: its input is the patch grid.
+        assert {f"{name}.hook_in" for name in _bias_modules(reference)} <= set(bridge.hook_dict)
+        expected = _hf_tensors(reference, pixel_values, kwargs)
+        n_pos = cache["hook_embed"].shape[1]
+        for name in names:
+            assert cache[name].shape == (1, reference.config.num_attention_heads, n_pos, n_pos)
+            torch.testing.assert_close(cache[name], expected[name], rtol=0, atol=ATOL)
+
+    def test_zeroing_the_bias_hook_is_zeroing_the_bias_table(self, reference, bridge, inputs, run):
+        pixel_values, kwargs = inputs
+        biases = _bias_modules(reference)
+        if not biases:
+            # Absolute positions (DiT): no bias, so no bias hook.
+            assert not any("rel_pos_bias" in name for name in bridge.hook_dict)
+            return
+        name = next(iter(biases))  # blocks.0.rel_pos_bias, or the shared rel_pos_bias
+        ablated = copy.deepcopy(reference)
+        with torch.no_grad():
+            _bias_modules(ablated)[name].relative_position_bias_table.zero_()
+            expected = ablated(pixel_values=pixel_values, **kwargs).logits
+            logits = bridge.run_with_hooks(
+                pixel_values,
+                fwd_hooks=[(f"{name}.hook_out", lambda bias, hook: torch.zeros_like(bias))],
+                **kwargs,
+            )
+        torch.testing.assert_close(logits, expected, rtol=0, atol=ATOL)
+        assert not torch.allclose(logits, run[0], rtol=0, atol=ATOL)
 
 
 class TestBeitTinyMeanPooling:

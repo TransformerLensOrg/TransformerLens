@@ -71,6 +71,30 @@ class TestBeitMeanPooling:
         assert adapter.component_mapping["ln_final"].name == "beit.layernorm"
 
 
+class TestBeitRelativePositionBias:
+    @pytest.mark.parametrize(
+        "overrides, layer_bias, shared_bias",
+        [
+            (dict(use_relative_position_bias=True), True, False),
+            (dict(use_shared_relative_position_bias=True), False, True),
+            (dict(use_absolute_position_embeddings=True), False, False),
+        ],
+        ids=["relative_bias", "shared_relative_bias", "absolute_positions"],
+    )
+    def test_prepare_model_maps_the_bias_modules_the_model_has(
+        self, adapter: BeitArchitectureAdapter, overrides: dict, layer_bias: bool, shared_bias: bool
+    ) -> None:
+        adapter.prepare_model(_hf_model(**overrides))
+        mapping = adapter.component_mapping
+        block_submodules = mapping["blocks"].submodules
+        assert ("rel_pos_bias" in block_submodules) == layer_bias
+        assert ("rel_pos_bias" in mapping) == shared_bias
+        if layer_bias:
+            assert block_submodules["rel_pos_bias"].name == "relative_position_bias"
+        if shared_bias:
+            assert mapping["rel_pos_bias"].name == "beit.shared_position_bias"
+
+
 class TestBeitLayerScaleFold:
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
     def test_prepare_model_folds_layer_scale_into_output_rows(

@@ -98,3 +98,23 @@ class TestBeitLayerScale:
         torch.testing.assert_close(bridge.blocks[0].mlp.out.original_component.weight, expected)
         folded_scale = bridge.original_model.beit.layers[0].lambda_1.detach()
         torch.testing.assert_close(folded_scale, torch.ones_like(folded_scale))
+
+
+class TestBeitRelativePositionBias:
+    def test_each_layer_caches_the_bias_it_adds(self, models, pixel_values):
+        hf_model, bridge = models
+        layers = hf_model.beit.layers
+        # DiT has absolute positions: no bias, so no bias hook.
+        has_bias = layers[0].relative_position_bias is not None
+        names = {f"blocks.{i}.rel_pos_bias.hook_out" for i in range(len(layers)) if has_bias}
+        with torch.no_grad():
+            _, cache = bridge.run_with_cache(
+                pixel_values, names_filter=lambda name: "rel_pos_bias" in name
+            )
+            assert set(cache.keys()) == names
+            for i, layer in enumerate(layers if has_bias else []):
+                bias = cache[f"blocks.{i}.rel_pos_bias.hook_out"]
+                assert bias.shape == (1, 12, 197, 197)
+                # 224 / 16 = 14 patches a side.
+                expected = layer.relative_position_bias((14, 14), dim_size=197)
+                torch.testing.assert_close(bias, expected)
