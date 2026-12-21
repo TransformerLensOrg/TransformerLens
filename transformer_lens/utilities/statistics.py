@@ -58,7 +58,10 @@ def _sample_median(t: torch.Tensor, dim: int) -> torch.Tensor:
     n = ordered.shape[dim]
     lower = ordered.select(dim, (n - 1) // 2)
     upper = ordered.select(dim, n // 2)
-    return lower + (upper - lower) / 2
+    # Halving each value first keeps the midpoint finite whenever both values are finite (no
+    # overflow in ``upper - lower``) and infinite when one of them is (no ``inf - inf``).
+    # Equal middle values, including an odd length, are returned unchanged.
+    return torch.where(lower == upper, lower, lower / 2 + upper / 2)
 
 
 def bootstrap_ci(

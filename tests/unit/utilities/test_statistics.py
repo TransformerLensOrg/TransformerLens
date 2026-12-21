@@ -15,7 +15,11 @@ from transformer_lens.utilities import (
     statistics,
     success_rate_ci,
 )
-from transformer_lens.utilities.statistics import _binomial_cdf, _count_hits
+from transformer_lens.utilities.statistics import (
+    _binomial_cdf,
+    _count_hits,
+    _sample_median,
+)
 
 
 def test_derive_generator_is_keyed_and_stable():
@@ -86,13 +90,33 @@ def test_bootstrap_ci_median_averages_the_two_middle_values():
     x = torch.tensor([0.0, 1.0])
     low, high = bootstrap_ci(x, statistic="median", confidence=0.4, n_resamples=4000)
     assert low.item() == high.item() == 0.5
-    # The interval of the median is equivariant under negation.
-    torch.manual_seed(0)
-    effects = torch.randn(4, 8)
-    lo, hi = bootstrap_ci(effects, statistic="median", n_resamples=2000)
-    lo_neg, hi_neg = bootstrap_ci(-effects, statistic="median", n_resamples=2000)
-    torch.testing.assert_close(lo, -hi_neg)
-    torch.testing.assert_close(hi, -lo_neg)
+    # The interval of the median is equivariant under negation; with the lower middle value
+    # (torch.median) this resample distribution of [0, 1, 2, 3] gives (0, 2) and (-3, -1) instead.
+    x = torch.tensor([0.0, 1.0, 2.0, 3.0])
+    lo, hi = bootstrap_ci(x, statistic="median", confidence=0.8, n_resamples=4000)
+    lo_neg, hi_neg = bootstrap_ci(-x, statistic="median", confidence=0.8, n_resamples=4000)
+    assert (lo.item(), hi.item()) == (0.5, 2.5)
+    assert (lo_neg.item(), hi_neg.item()) == (-2.5, -0.5)
+
+
+def test_sample_median_midpoint_is_finite_or_infinite_as_its_middle_values():
+    inf = float("inf")
+    big = torch.finfo(torch.float32).max
+    cases = [
+        ([-big, -big, big, big], 0.0),  # finite but far apart: no overflow
+        ([big, big, big, big], big),
+        ([0.0, inf], inf),  # one middle value infinite
+        ([-inf, 0.0], -inf),
+        ([1.0, inf, inf, 2.0], inf),  # both middle values infinite: no inf - inf
+        ([-inf, -inf, 0.0, 1.0], -inf),
+        ([1.0, 2.0, 3.0], 2.0),
+        ([3.0, 0.0, 1.0, 2.0], 1.5),
+    ]
+    for values, expected in cases:
+        assert _sample_median(torch.tensor(values), dim=0).item() == expected, values
+    rows = torch.tensor([[1.0, inf, 2.0, 3.0], [big, -big, 0.0, 1.0]])
+    assert torch.equal(_sample_median(rows, dim=-1), torch.tensor([2.5, 0.5]))
+    assert torch.equal(_sample_median(rows.T, dim=0), torch.tensor([2.5, 0.5]))
 
 
 @pytest.mark.parametrize("statistic", ["mean", "median"])
