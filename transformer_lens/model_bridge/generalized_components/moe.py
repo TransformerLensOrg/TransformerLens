@@ -116,7 +116,8 @@ def _mps_experts_forward(experts: nn.Module, *args: Any, **kwargs: Any) -> Any:
     if (
         isinstance(hidden_states, torch.Tensor)
         and hidden_states.device.type == "mps"
-        and getattr(config, "_experts_implementation", None) == "grouped_mm"
+        # transformers >= 5.27 defaults to "auto", which picks grouped_mm on MPS.
+        and getattr(config, "_experts_implementation", None) in ("grouped_mm", "auto")
     ):
         eager = _hf_eager_experts_forward(forward)
         if eager is not None:
