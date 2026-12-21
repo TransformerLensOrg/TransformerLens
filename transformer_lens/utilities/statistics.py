@@ -48,6 +48,22 @@ def standard_error(x: torch.Tensor, *, dim: int = -1) -> torch.Tensor:
     return moved.std(dim=-1, unbiased=True) / math.sqrt(n)
 
 
+def _sample_median(t: torch.Tensor, dim: int) -> torch.Tensor:
+    """Sample median along ``dim``: the mean of the two middle values when the length is even.
+
+    ``torch.median`` returns the lower of the two middle values instead, which biases the
+    statistic downward and makes ``median(-x) != -median(x)``.
+    """
+    ordered = t.sort(dim=dim).values
+    n = ordered.shape[dim]
+    lower = ordered.select(dim, (n - 1) // 2)
+    upper = ordered.select(dim, n // 2)
+    # Halving each value first keeps the midpoint finite whenever both values are finite (no
+    # overflow in ``upper - lower``) and infinite when one of them is (no ``inf - inf``).
+    # Equal middle values, including an odd length, are returned unchanged.
+    return torch.where(lower == upper, lower, lower / 2 + upper / 2)
+
+
 def bootstrap_ci(
     x: torch.Tensor,
     *,
@@ -81,7 +97,7 @@ def bootstrap_ci(
     if n < 1:
         raise ValueError("cannot bootstrap an empty axis")
     gen = generator if generator is not None else derive_generator(0)
-    reduce = torch.mean if statistic == "mean" else lambda t, dim: t.median(dim=dim).values
+    reduce = torch.mean if statistic == "mean" else _sample_median
     stats = []
     for start in range(0, n_resamples, chunk_size):
         count = min(chunk_size, n_resamples - start)
