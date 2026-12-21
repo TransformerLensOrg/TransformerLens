@@ -10,7 +10,9 @@ document classifiers. BEiT blocks use ViT's module names; three things differ:
   `hook_mlp_out`, `W_O` and `W_out` carry the real residual contributions.
 - Mean pooling (`use_mean_pooling`): `beit.layernorm` is an Identity and the
   final norm is `beit.pooler.layernorm`, applied to the mean of the patch
-  tokens, so `ln_final` maps there.
+  tokens, so `ln_final` maps there. Its cached scale is then one per image,
+  and `apply_ln` divides every position by its image's scale, so the mean of
+  a decomposition's patch positions is what `ln_final` normalizes.
 - `BeitEmbeddings.forward` takes no `interpolate_pos_encoding` argument (it
   resizes the position table whenever the grid differs), so the embeddings are
   wrapped as a plain component.

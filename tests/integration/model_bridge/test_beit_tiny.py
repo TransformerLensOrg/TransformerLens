@@ -255,3 +255,101 @@ class TestBeitTinyMeanPooling:
             torch.testing.assert_close(cache["ln_final.hook_in"], resid)
             normalized = normalized[:, 0]
         torch.testing.assert_close(cache["unembed.hook_in"], normalized)
+
+
+# A 32x32 image has 16 patch tokens after the CLS token.
+POS_SLICES = {"all": None, "patches": (1, 17), "list": [0, 2], "last": -1}
+
+
+@pytest.fixture(scope="module", params=[1, 2, 3], ids=lambda n: f"batch{n}")
+def batch_cache(bridge, request):
+    pixel_values = torch.randn(request.param, 3, 32, 32, generator=torch.Generator().manual_seed(2))
+    with torch.no_grad():
+        return bridge.run_with_cache(pixel_values)[1]
+
+
+def _at_positions(x: torch.Tensor, pos_slice: Any) -> torch.Tensor:
+    """x at the positions that pos_slice selects on axis 1."""
+    if pos_slice is None:
+        return x
+    return x[:, slice(*pos_slice) if isinstance(pos_slice, tuple) else pos_slice]
+
+
+def _final_scale(cache: Any, pos_slice: Any) -> torch.Tensor:
+    """ln_final's cached scale at the positions of a stack sliced with pos_slice."""
+    scale = cache["ln_final.hook_scale"]
+    if scale.ndim == 3:
+        # CLS pooling: the final norm runs at every position.
+        return _at_positions(scale, pos_slice)
+    # Mean pooling: one scale per image, for every position.
+    return scale if isinstance(pos_slice, int) else scale[:, None]
+
+
+class TestBeitTinyApplyLn:
+    @pytest.mark.parametrize("pos_slice", list(POS_SLICES.values()), ids=list(POS_SLICES))
+    def test_decompose_resid_divides_by_each_images_final_scale(self, batch_cache, pos_slice):
+        stack = batch_cache.decompose_resid(pos_slice=pos_slice)
+        expected = (stack - stack.mean(-1, keepdim=True)) / _final_scale(batch_cache, pos_slice)
+        actual = batch_cache.decompose_resid(apply_ln=True, pos_slice=pos_slice)
+        torch.testing.assert_close(actual, expected)
+
+    @pytest.mark.parametrize("pos_slice", list(POS_SLICES.values()), ids=list(POS_SLICES))
+    def test_accumulated_resid_divides_by_each_images_final_scale(self, batch_cache, pos_slice):
+        # accumulated_resid(apply_ln=True) recomputes the final norm per component instead.
+        stack = batch_cache.accumulated_resid(pos_slice=pos_slice)
+        expected = (stack - stack.mean(-1, keepdim=True)) / _final_scale(batch_cache, pos_slice)
+        actual = batch_cache.apply_ln_to_stack(stack, pos_slice=pos_slice)
+        torch.testing.assert_close(actual, expected)
+
+    @pytest.mark.parametrize("pos_slice", list(POS_SLICES.values()), ids=list(POS_SLICES))
+    def test_projected_neuron_rows_use_each_images_final_scale(self, batch_cache, pos_slice):
+        # With a projection the neuron rows divide by the cached scale outside apply_ln_to_stack.
+        directions = torch.randn(32, 3, generator=torch.Generator().manual_seed(3))
+        stack = batch_cache.get_full_resid_decomposition(apply_ln=True, pos_slice=pos_slice)
+        projected = batch_cache.get_full_resid_decomposition(
+            apply_ln=True, pos_slice=pos_slice, project_output_onto=directions
+        )
+        torch.testing.assert_close(projected, stack @ directions)
+
+    def test_decomposition_sums_to_what_ln_final_normalizes(self, batch_cache):
+        total = batch_cache.decompose_resid(apply_ln=True).sum(0)
+        normalized = batch_cache["ln_final.hook_normalized"]
+        if normalized.ndim == 2:
+            # Mean pooling: ln_final normalizes the mean of the patch positions.
+            total = total[:, 1:].mean(1)
+        torch.testing.assert_close(total, normalized)
+
+    @pytest.mark.parametrize("mlp_input", [False, True], ids=["ln1", "ln2"])
+    @pytest.mark.parametrize("pos_slice", list(POS_SLICES.values()), ids=list(POS_SLICES))
+    def test_block_norm_divides_each_position_by_its_own_scale(
+        self, reference, batch_cache, mlp_input, pos_slice
+    ):
+        # Block norms run before pooling, so their scale keeps its position axis.
+        layer = N_LAYERS - 1
+        block = reference.beit.layers[layer]
+        eps = (block.layernorm_after if mlp_input else block.layernorm_before).eps
+        resid = batch_cache[f"blocks.{layer}.hook_resid_{'mid' if mlp_input else 'pre'}"]
+        x = _at_positions(resid, pos_slice)
+        scale = (x.var(-1, unbiased=False, keepdim=True) + eps).sqrt()
+        stack = batch_cache.decompose_resid(layer=layer, mlp_input=mlp_input, pos_slice=pos_slice)
+        actual = batch_cache.decompose_resid(
+            layer=layer, mlp_input=mlp_input, apply_ln=True, pos_slice=pos_slice
+        )
+        torch.testing.assert_close(actual, (stack - stack.mean(-1, keepdim=True)) / scale)
+        torch.testing.assert_close(actual.sum(0), (x - x.mean(-1, keepdim=True)) / scale)
+
+    @pytest.mark.parametrize("pos_slice", list(POS_SLICES.values()), ids=list(POS_SLICES))
+    def test_remove_batch_dim_matches_the_batched_result(self, bridge, pos_slice):
+        pixel_values = torch.randn(1, 3, 32, 32, generator=torch.Generator().manual_seed(2))
+        with torch.no_grad():
+            _, batched = bridge.run_with_cache(pixel_values)
+            _, unbatched = bridge.run_with_cache(pixel_values, remove_batch_dim=True)
+        torch.testing.assert_close(
+            unbatched.decompose_resid(apply_ln=True, pos_slice=pos_slice),
+            batched.decompose_resid(apply_ln=True, pos_slice=pos_slice)[:, 0],
+        )
+        stack = unbatched.accumulated_resid(pos_slice=pos_slice)
+        torch.testing.assert_close(
+            unbatched.apply_ln_to_stack(stack, pos_slice=pos_slice, has_batch_dim=False),
+            batched.apply_ln_to_stack(stack[:, None], pos_slice=pos_slice)[:, 0],
+        )

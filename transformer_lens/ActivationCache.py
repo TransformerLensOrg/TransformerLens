@@ -1763,7 +1763,14 @@ class ActivationCache:
                 f"to have cached this hook (some non-decoder-only architectures expose LN scale "
                 f"under different module paths)."
             ) from e
-        scale = pos_slice.apply(scale, dim=-2)
+        if key == "ln_final.hook_scale" and scale.ndim == (2 if self.has_batch_dim else 1):
+            # Only the final norm can run after pooling (BEiT's mean pooling): one scale per
+            # sequence, for every position. Block norms always keep their position axis. An
+            # integer pos_slice drops the stack's position axis, so add none.
+            if pos_slice.mode != "int":
+                scale = scale.unsqueeze(-2)
+        else:
+            scale = pos_slice.apply(scale, dim=-2)
         if batch_slice is not None and self.has_batch_dim:
             scale = batch_slice.apply(scale)
         return scale
