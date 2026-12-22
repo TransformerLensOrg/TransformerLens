@@ -1,6 +1,7 @@
 """GLM-MoE-DSA attention bridge component."""
 from __future__ import annotations
 
+import importlib
 import inspect
 from typing import Any, Dict, Optional
 
@@ -46,6 +47,31 @@ def _repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
         batch, num_key_value_heads, n_rep, slen, head_dim
     )
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
+
+
+def _selected_keys(topk_indices: torch.Tensor, total_len: int) -> torch.Tensor:
+    """Boolean ``[batch, query, key]`` mask of the selected keys; -1 marks an unavailable one."""
+    # A spare last column takes the -1 selections and is dropped.
+    selected = torch.zeros(
+        (*topk_indices.shape[:-1], total_len + 1), dtype=torch.bool, device=topk_indices.device
+    )
+    selected.scatter_(-1, topk_indices.masked_fill(topk_indices < 0, total_len).long(), True)
+    return selected[..., :total_len]
+
+
+def _selectable_keys(attention_mask: torch.Tensor, seq_length: int, total_len: int) -> torch.Tensor:
+    """The keys that HF's indexer could select for each query (transformers >= 5.26).
+
+    Asks HF's own selection for every key it has instead of its top k, so that padding, later
+    tokens, unwritten static cache slots and packed sequences follow its reading of the counts.
+    """
+    modeling = importlib.import_module("transformers.models.glm_moe_dsa.modeling_glm_moe_dsa")
+    counts = torch.atleast_2d(attention_mask)
+    capacity = counts.shape[-1] - 1
+    equal_scores = torch.zeros((counts.shape[0], seq_length, capacity), device=counts.device)
+    return _selected_keys(
+        modeling.select_indexer_tokens(equal_scores, attention_mask, capacity), total_len
+    )
 
 
 class GlmMoeDsaAttentionBridge(MLAAttentionBridge):
@@ -206,20 +232,25 @@ class GlmMoeDsaAttentionBridge(MLAAttentionBridge):
         topk_indices = self.hook_topk_indices(topk_indices)
 
         total_len = key_states.shape[2]
-        # A spare last column takes the -1 (unavailable) selections and is dropped.
         index_mask = torch.full(
-            (batch_size, seq_length, total_len + 1),
+            (batch_size, seq_length, total_len),
             float("-inf"),
             device=hidden_states.device,
             dtype=query_states.dtype,
         )
-        index_mask.scatter_(-1, topk_indices.masked_fill(topk_indices < 0, total_len), 0.0)
-        index_mask = self.hook_dsa_mask(index_mask[..., :total_len].contiguous()).unsqueeze(1)
+        index_mask.masked_fill_(_selected_keys(topk_indices, total_len), 0.0)
+        index_mask = self.hook_dsa_mask(index_mask).unsqueeze(1)
         if _TOPK_ONLY_MASKING:
             # HF masks unselected keys with finfo.min, so a query with no selection stays finite.
             attn_scores_mask = self._normalize_compatibility_mask_sentinel(
                 index_mask.clamp_min(torch.finfo(index_mask.dtype).min)
             )
+            if attention_mask is not None:
+                # The selection is HF's only mask here, so an edit of it could reach later tokens
+                # and padding. A query with no selectable key (a padding token) keeps HF's row.
+                selectable = _selectable_keys(attention_mask, seq_length, total_len).unsqueeze(1)
+                outside = ~selectable & selectable.any(dim=-1, keepdim=True)
+                attn_scores_mask = attn_scores_mask.masked_fill(outside, float("-inf"))
         elif attention_mask is not None and attention_mask.dim() == 4:
             # Only the score path needs the compat sentinel; the indexer mask above
             # feeds HF's own module and stays as HF built it.
