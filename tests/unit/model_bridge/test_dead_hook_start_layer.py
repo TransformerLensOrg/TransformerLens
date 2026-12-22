@@ -10,7 +10,20 @@ from typing import Any
 
 import pytest
 import torch
-from transformers import AutoModelForCausalLM, GPT2Config
+from transformers import (
+    AutoModelForCausalLM,
+    BertConfig,
+    BertForMaskedLM,
+    BloomConfig,
+    BloomForCausalLM,
+    GPT2Config,
+    ModernBertDecoderConfig,
+    ModernBertDecoderForCausalLM,
+    NanoChatConfig,
+    NanoChatForCausalLM,
+    Wav2Vec2Config,
+    Wav2Vec2Model,
+)
 
 from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.hook_points import HookPoint
@@ -251,3 +264,92 @@ def test_inputs_embeds_does_not_hide_a_dead_embedding_hook_in_a_token_run(bridge
 
     (message,) = _messages(records, "never fired")
     assert dead in message
+
+
+_TINY: dict[str, Any] = dict(vocab_size=128, hidden_size=16, pad_token_id=0)
+_TINY_DECODER: dict[str, Any] = dict(
+    _TINY, intermediate_size=32, num_hidden_layers=2, num_attention_heads=2
+)
+
+
+@pytest.mark.parametrize(
+    "hf_class, config",
+    [
+        (BertForMaskedLM, BertConfig(**_TINY_DECODER)),
+        (BloomForCausalLM, BloomConfig(**_TINY, n_layer=2, n_head=2)),
+        (ModernBertDecoderForCausalLM, ModernBertDecoderConfig(**_TINY_DECODER)),
+        (NanoChatForCausalLM, NanoChatConfig(**_TINY_DECODER, num_key_value_heads=2)),
+    ],
+)
+def test_a_resumed_run_skips_the_embedding_norm(hf_class: Any, config: Any) -> None:
+    config._attn_implementation = "eager"
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        hf_model = hf_class(config).eval()
+    model = build_bridge_from_module(
+        hf_model, hf_class.__name__, hf_config=config, device="cpu"
+    ).eval()
+    own_fired: list[str] = []
+    context_fired: list[str] = []
+    with torch.no_grad():
+        logits, cache = model.run_with_cache(TOKENS)
+        assert "embed_ln.hook_out" in cache
+        resid = cache["blocks.1.hook_resid_pre"]
+        _, resumed_cache = model.run_with_cache(resid, start_at_layer=1)
+        resumed = model.run_with_hooks(
+            resid, start_at_layer=1, fwd_hooks=[("hook_embed", _zero(own_fired))]
+        )
+
+        def resume() -> None:
+            with model.hooks(fwd_hooks=[("embed_ln.hook_out", _zero(context_fired))]):
+                model(resid, start_at_layer=1)
+
+        _, records = _recorded(resume)
+
+    assert not [name for name in resumed_cache if "embed" in name.replace("unembed", "")]
+    assert "ln_final.hook_out" in resumed_cache
+    torch.testing.assert_close(resumed, logits, atol=1e-5, rtol=0)
+    assert not own_fired and context_fired
+    (message,) = _messages(records, BELOW)
+    assert "embed_ln.hook_out" in message
+
+
+@pytest.mark.parametrize("stable", [True, False])
+def test_a_stopped_audio_run_knows_where_embed_ln_runs(stable: bool) -> None:
+    """Stable-LN wav2vec2 runs ``embed_ln`` after the blocks, so a stop comes before it."""
+    config = Wav2Vec2Config(
+        vocab_size=16,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        conv_dim=(8,),
+        conv_kernel=(10,),
+        conv_stride=(5,),
+        num_feat_extract_layers=1,
+        num_conv_pos_embeddings=4,
+        num_conv_pos_embedding_groups=2,
+        do_stable_layer_norm=stable,
+        feat_extract_norm="layer" if stable else "group",
+    )
+    config._attn_implementation = "eager"
+    model = build_bridge_from_module(
+        Wav2Vec2Model(config).eval(), "Wav2Vec2Model", hf_config=config, device="cpu"
+    ).eval()
+    dead = "embed_ln.hook_off_path"
+    model.embed_ln.hook_off_path = HookPoint()
+    model.clear_hook_registry()
+    model._initialize_hook_registry()
+
+    def stopped() -> None:
+        with torch.no_grad():
+            model.run_with_hooks(
+                torch.randn(1, 400),
+                stop_at_layer=1,
+                return_type=None,
+                fwd_hooks=[("embed_ln.hook_out", _keep), (dead, _keep)],
+            )
+
+    _, records = _recorded(stopped)
+    # Before the blocks the stop does not excuse a dead hook; after them neither hook was due.
+    assert [dead in m for m in _messages(records, "never fired")] == ([] if stable else [True])

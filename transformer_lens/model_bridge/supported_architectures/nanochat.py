@@ -45,6 +45,12 @@ def _arm_embed_norm(model: torch.nn.Module, args: Any) -> None:
         norm._pending_embed_norm = [embed_norm]
 
 
+def _disarm_embed_norm(model: torch.nn.Module, args: Any, output: Any) -> None:
+    """Forward hook, also run on errors: a forward that failed early leaves nothing armed."""
+    if isinstance(model.norm, _FinalNormBridge):
+        model.norm._pending_embed_norm = []
+
+
 class NanoChatArchitectureAdapter(ArchitectureAdapter):
     """Architecture adapter for NanoChatForCausalLM models."""
 
@@ -104,3 +110,4 @@ class NanoChatArchitectureAdapter(ArchitectureAdapter):
         super().prepare_model(hf_model)
         hf_model.model.embed_norm = copy.deepcopy(hf_model.model.norm)
         hf_model.model.register_forward_pre_hook(_arm_embed_norm)
+        hf_model.model.register_forward_hook(_disarm_embed_norm, always_call=True)

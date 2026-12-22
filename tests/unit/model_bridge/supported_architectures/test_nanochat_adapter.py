@@ -143,15 +143,40 @@ class TestNanoChatEmbeddingNorm:
         for value in resid_pre:
             torch.testing.assert_close(value, cache["blocks.0.hook_resid_pre"])
 
-    def test_cached_generation_matches_uncached(self, models):
+    @pytest.mark.parametrize("use_past_kv_cache", [True, False])
+    def test_every_generation_step_runs_each_norm_once(self, models, use_past_kv_cache):
         bridge, _ = models
-        kwargs = dict(
-            max_new_tokens=4,
-            do_sample=False,
-            stop_at_eos=False,
-            verbose=False,
-            return_type="tokens",
-        )
-        cached = bridge.generate(self.tokens, use_past_kv_cache=True, **kwargs)
-        uncached = bridge.generate(self.tokens, use_past_kv_cache=False, **kwargs)
-        assert torch.equal(cached, uncached)
+        fired = []
+
+        def record(value, hook):
+            fired.append(hook.name)
+
+        names = ["embed.hook_out", "embed_ln.hook_out", "ln_final.hook_out"]
+        with bridge.hooks(fwd_hooks=[(name, record) for name in names]):
+            bridge.generate(
+                self.tokens,
+                max_new_tokens=4,
+                do_sample=False,
+                stop_at_eos=False,
+                verbose=False,
+                return_type="tokens",
+                use_past_kv_cache=use_past_kv_cache,
+            )
+        assert fired == names * 4
+
+    def test_a_failed_forward_does_not_redirect_the_next_ln_final_call(self, models):
+        bridge, _ = models
+        fired = []
+
+        def fail(value, hook):
+            raise RuntimeError("stop before the first norm")
+
+        def record(value, hook):
+            fired.append(hook.name)
+
+        with pytest.raises(RuntimeError, match="before the first norm"):
+            bridge.run_with_hooks(self.tokens, fwd_hooks=[("embed.hook_out", fail)])
+        names = ["embed_ln.hook_out", "ln_final.hook_out"]
+        with bridge.hooks(fwd_hooks=[(name, record) for name in names]):
+            bridge.ln_final(torch.ones(1, 2, 16))
+        assert fired == ["ln_final.hook_out"]

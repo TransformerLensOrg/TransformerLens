@@ -112,7 +112,8 @@ class _FiredHookTracker:
     per run names such hooks.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, is_embedding_stage_hook: Callable[[str], bool]) -> None:
+        self.is_embedding_stage_hook = is_embedding_stage_hook
         self.fired: Dict[str, bool] = {}
         self.discarded: set[str] = set()
         self.layers: Dict[str, List[int]] = {}
@@ -133,7 +134,7 @@ class _FiredHookTracker:
         if name.startswith("blocks."):
             index = name.split(".")[1]
             layer = int(index) if index.isdigit() else None
-        embedding = layer is None and BridgeCore._is_embedding_stage_hook(name)
+        embedding = layer is None and self.is_embedding_stage_hook(name)
         positional = embedding and (name == "hook_pos_embed" or name.startswith("pos_embed."))
         self.fired.setdefault(label, False)
         if layer is not None:
@@ -854,8 +855,11 @@ class BridgeCore:
 
     # ---- hook lookup / mutation ----
 
-    @staticmethod
-    def _is_embedding_stage_hook(name: str) -> bool:
+    def _embed_ln_runs_after_blocks(self) -> bool:
+        """Whether the ``embed_ln`` module normalizes the last block's output instead."""
+        return False
+
+    def _is_embedding_stage_hook(self, name: str) -> bool:
         """Hooks belonging to the pre-block token/positional embedding stage.
 
         Excluded from ``start_at_layer`` output: the caller's residual already
@@ -863,8 +867,11 @@ class BridgeCore:
         though HF still computes (and discards) it. ``unembed``/``hook_unembed``
         are the output stage and deliberately not matched.
         """
-        return name in ("hook_embed", "hook_pos_embed", "hook_tokens") or name.startswith(
-            ("embed.", "pos_embed.")
+        # hook_embed is an alias of embed_ln.hook_out on a model that has one.
+        if name == "hook_embed" or name.startswith("embed_ln."):
+            return not self._embed_ln_runs_after_blocks()
+        return name in ("hook_pos_embed", "hook_tokens") or name.startswith(
+            ("embed.", "pos_embed.", "token_type_embed.")
         )
 
     def _check_hook_fireable(self, *names: str) -> None:
@@ -1428,7 +1435,7 @@ class BridgeCore:
             added_hooks: List[Tuple[HookPoint, Literal["fwd", "bwd"], LensHandle]] = []
             context_level = getattr(self, "context_level", 0) + 1
             self.context_level = context_level
-            tracker = _FiredHookTracker()
+            tracker = _FiredHookTracker(self._is_embedding_stage_hook)
 
             def add_hook_to_point(
                 hook_point: HookPoint,
@@ -1542,7 +1549,7 @@ class BridgeCore:
         """
         _validate_execution_kwargs(kwargs, "run_with_hooks")
         added_hooks: List[Tuple[HookPoint, Literal["fwd", "bwd"], LensHandle]] = []
-        tracker = _FiredHookTracker()
+        tracker = _FiredHookTracker(self._is_embedding_stage_hook)
         n_blocks = self._registered_block_count()
         effective_stop_layer = None
         if stop_at_layer is not None and n_blocks is not None:
