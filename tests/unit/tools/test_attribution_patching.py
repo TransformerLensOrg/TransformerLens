@@ -10,9 +10,11 @@ from typing import Any, Callable, Iterator
 import pytest
 import torch
 import torch.nn as nn
+from transformers import GPT2Config, GPT2LMHeadModel
 
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge import TransformerBridge
+from transformer_lens.model_bridge.sources import build_bridge_from_module
 from transformer_lens.tools.analysis.attribution_patching import (
     AttributionResult,
     EdgeAttributionConfig,
@@ -213,6 +215,54 @@ def test_gradient_cache_matches_closed_form_linear_gradient() -> None:
     expected[0, -1] = expected_last
 
     torch.testing.assert_close(grad, expected)
+
+
+@pytest.mark.parametrize("hook", ["attn.hook_q", "attn.hook_k", "attn.hook_v", "attn.hook_z"])
+def test_gradient_cache_of_per_head_points_alone(hook: str) -> None:
+    """A real bridge hands per-head hooks a reshaped view that its forward never consumes."""
+    torch.manual_seed(0)
+    config = GPT2Config(
+        vocab_size=D_VOCAB, n_positions=8, n_embd=8, n_layer=2, n_head=2, initializer_range=0.5
+    )
+    model = build_bridge_from_module(
+        GPT2LMHeadModel(config), "GPT2LMHeadModel", hf_config=config
+    ).eval()
+    names = [f"blocks.{layer}.{hook}" for layer in range(2)]
+    tokens = torch.tensor([[1, 2, 3]])
+    metric = _metric_fn(answer=1, wrong=2)
+
+    result = cache_activation_and_gradient(model, tokens, metric, names_filter=names)
+
+    # Reference: the gradient with respect to a zero offset added at each point.
+    offsets = {
+        name: torch.zeros_like(value).requires_grad_() for name, value in result.activations.items()
+    }
+    fwd_hooks = [(name, lambda value, hook, name=name: value + offsets[name]) for name in names]
+    with model.hooks(fwd_hooks=fwd_hooks):
+        metric(model(tokens)).backward()
+    assert set(result.gradients) == set(names)
+    for name in names:
+        torch.testing.assert_close(result.gradients[name], offsets[name].grad, rtol=1e-4, atol=1e-6)
+
+
+def test_gradient_cache_holds_none_where_the_metric_does_not_depend_on_the_point() -> None:
+    model = _LinearToyBridge()
+    result = cache_activation_and_gradient(
+        model,
+        model.to_tokens("prompt"),
+        lambda logits: model.unembed.weight.sum(),
+        names_filter=["blocks.0.hook_out"],
+    )
+    assert result.gradients == {"blocks.0.hook_out": None}
+
+
+def test_gradient_cache_removes_its_hooks_when_the_metric_is_not_scalar() -> None:
+    model = _LinearToyBridge()
+    with pytest.raises(ValueError, match="scalar"):
+        cache_activation_and_gradient(model, model.to_tokens("prompt"), lambda logits: logits)
+    for hook_point in model.hook_dict.values():
+        assert not hook_point.has_hooks()
+        assert not hook_point._forward_pre_hooks
 
 
 def test_gradient_cache_activation_only_skips_gradients() -> None:
