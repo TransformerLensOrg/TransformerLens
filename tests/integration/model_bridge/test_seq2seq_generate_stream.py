@@ -371,8 +371,10 @@ def test_stream_stops_at_eos(seq2seq_bridge, monkeypatch):
     "bos,eos,expected", ((9, 2, 9), (None, 2, 2), (None, [2, 3], 2), (None, None, 0))
 )
 def test_shared_decoder_start_fallback(seq2seq_bridge, monkeypatch, bos, eos, expected):
-    config = seq2seq_bridge.original_model.config
+    hf_model = seq2seq_bridge.original_model
+    config = hf_model.config
     monkeypatch.setattr(config, "decoder_start_token_id", None)
+    monkeypatch.setattr(hf_model.generation_config, "decoder_start_token_id", None)
     monkeypatch.setattr(config, "bos_token_id", bos, raising=False)
     monkeypatch.setattr(config, "eos_token_id", eos)
     source = torch.tensor([[4, 5], [6, 7]])

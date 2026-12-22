@@ -9,6 +9,7 @@ import logging
 import re
 import warnings
 from collections.abc import Generator
+from contextlib import nullcontext
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -3263,7 +3264,10 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         min_decoder_length = getattr(generation_config, "min_length", None)
         if decoder_prompt is not None:
             return decoder_prompt, min_decoder_length
-        start = getattr(config, "decoder_start_token_id", None)
+        # HF reads the generation config; Florence-2's top-level config has no value.
+        start = getattr(generation_config, "decoder_start_token_id", None)
+        if start is None:
+            start = getattr(config, "decoder_start_token_id", None)
         if start is None:
             # HF falls back to BOS, then EOS; IndicBART starts decoding from EOS.
             start = getattr(config, "bos_token_id", None)
@@ -3428,6 +3432,12 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         if pixel_values is not None or not isinstance(prompt_token_type_ids, torch.Tensor):
             prompt_token_type_ids = None
 
+        def keep_encoder_outputs(module: nn.Module, args: Any, output: Any) -> None:
+            # Encode an image once, as HF's generate does: the vision tower would
+            # otherwise dominate the cost of every step. Its hooks fire on the first step.
+            nonlocal encoder_outputs
+            encoder_outputs = output
+
         for gen_step_idx in tqdm.tqdm(range(max_new_tokens), disable=not verbose):
             with torch.no_grad():
                 if is_encoder_decoder:
@@ -3437,14 +3447,20 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                         encdec_kwargs["attention_mask"] = encoder_attention_mask.to(
                             encoder_input.device
                         )
+                    keep_encoding: Any = nullcontext()
                     if encoder_outputs is not None:
                         encdec_kwargs["encoder_outputs"] = encoder_outputs
-                    logits = self(
-                        encoder_input,
-                        return_type="logits",
-                        decoder_input=decoder_tokens,
-                        **encdec_kwargs,
-                    )
+                    elif pixel_values is not None:
+                        encdec_kwargs["pixel_values"] = pixel_values
+                        encoder = getattr(self.original_model, "get_encoder")()
+                        keep_encoding = encoder.register_forward_hook(keep_encoder_outputs)
+                    with keep_encoding:
+                        logits = self(
+                            encoder_input,
+                            return_type="logits",
+                            decoder_input=decoder_tokens,
+                            **encdec_kwargs,
+                        )
                 else:
                     forward_kwargs: Dict[str, Any] = {}
                     # A prompt mask covers only the prompt, so extend it by one
