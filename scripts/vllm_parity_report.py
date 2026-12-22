@@ -14,8 +14,10 @@ the fireable capture points the vLLM driver OFFERS (``driver.supported_hook_poin
   on this hook. The re-folded diff is also reported so a wrong un-fold direction is
   distinguishable.
 
-Non-fireable points (fused attention pattern/scores/rope, unembed) are withheld and
-reported, not compared. A final-position argmax agreement check sanity-checks logits.
+Edits at ``ln_final.hook_normalized`` must act on that same pre-weight value, so the logits
+after a scale and an add there are compared as well. Non-fireable points (fused attention
+pattern/scores/rope, unembed) are withheld and reported, not compared. A final-position
+argmax agreement check sanity-checks logits.
 
 GPU-ONLY: requires a CUDA device and a working ``vllm`` install (pinned build). This is
 NOT a CPU/per-PR CI job — it SKIPs cleanly when vLLM or a GPU is unavailable.
@@ -77,6 +79,12 @@ DIRECT_KINDS = {
 EMBED_HOOK = "embed.hook_out"
 POS_EMBED_HOOK = "pos_embed.hook_out"
 LNF_HOOK = "ln_final.hook_normalized"
+# Applied after the norm's weight and bias, a scale would scale the bias too and an add would
+# skip the weight.
+LNF_EDITS = [
+    ({"op": "scale", "factor": 0.5}, lambda value, hook: value * 0.5),
+    ({"op": "add", "value": 1.0}, lambda value, hook: value + 1.0),
+]
 
 
 def _to2d(t: torch.Tensor) -> torch.Tensor:
@@ -99,13 +107,15 @@ def _diff(a: torch.Tensor, b: torch.Tensor) -> tuple[float, bool, str]:
     return d, ok, f"abs={d:.2e} rel={d / max(scale, 1e-9):.2e} scale={scale:.1f}"
 
 
-def _refold_lnf(vllm_val: torch.Tensor, weight: torch.Tensor, is_gemma: bool) -> torch.Tensor:
-    """Re-apply the norm weight to the driver's (pre-weight) ln_final capture — used only
-    as a diagnostic so a wrong un-fold direction in the driver reads as 'refolded matches'
-    instead of an opaque mismatch."""
-    w = weight.detach().to(vllm_val.device, torch.float32)
-    factor = (1.0 + w) if is_gemma else w
-    return vllm_val.to(torch.float32) * factor
+def _refold_lnf(
+    hf_val: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, is_gemma: bool
+) -> torch.Tensor:
+    """Apply the norm weight (and a LayerNorm's bias) to HF's pre-weight ln_final value: what
+    the driver would serve without its un-fold. Diagnostic only, so that a lost un-fold reads
+    as 'refolded matches' instead of an opaque mismatch."""
+    w = weight.detach().to(hf_val.device, torch.float32)
+    refolded = hf_val.to(torch.float32) * ((1.0 + w) if is_gemma else w)
+    return refolded if bias is None else refolded + bias.detach().to(refolded)
 
 
 def verify(model_id: str) -> dict:
@@ -180,13 +190,27 @@ def verify(model_id: str) -> dict:
             if ok:
                 notes.append(f"ln_final direct={d:.2e}")
             else:
-                weight = vllm._driver.get_param("model.norm.weight")
+                # The overlay names the final norm: model.norm, transformer.ln_f, ...
+                norm_path = vllm._driver._capture_paths[LNF_HOOK]
+                weight = vllm._driver.get_param(f"{norm_path}.weight")
                 detail = f"{LNF_HOOK} maxdiff={d:.2e}"
                 if weight is not None:
-                    refolded = _refold_lnf(v_cache[LNF_HOOK], weight, is_gemma)
-                    rf_d, rf_ok, _rf = _diff(hf_cache[LNF_HOOK], refolded)
+                    bias = vllm._driver.get_param(f"{norm_path}.bias")
+                    refolded = _refold_lnf(hf_cache[LNF_HOOK], weight, bias, is_gemma)
+                    rf_d, rf_ok, _rf = _diff(refolded, v_cache[LNF_HOOK])
                     detail += f" (refolded={rf_d:.2e}{', un-fold regressed' if rf_ok else ''})"
                 mism.append(detail)
+
+        if LNF_HOOK in offered and vllm._driver.provides_sequence_logits:
+            for spec, edit in LNF_EDITS:
+                hf_edited = hf.run_with_hooks(toks, fwd_hooks=[(LNF_HOOK, edit)])
+                v_edited = vllm.forward(toks, intervene={LNF_HOOK: spec})
+                d, ok, profile = _diff(hf_edited, v_edited)
+                worst = max(worst, d if d != float("inf") else worst)
+                if ok:
+                    notes.append(f"ln_final {spec['op']} logits={d:.2e}")
+                else:
+                    mism.append(f"logits after ln_final {spec['op']} {profile}")
 
         # Logit sanity: the driver reconstructs full-sequence logits host-side; check the
         # final-position top-1 agrees (reusing the run_with_cache logits — no second forward).

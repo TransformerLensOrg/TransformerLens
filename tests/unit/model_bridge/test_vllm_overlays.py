@@ -65,6 +65,24 @@ def _overlay(hf_config):
 
 
 @pytest.mark.parametrize("hf_config,model_cls", CASES)
+def test_overlay_offers_these_hooks(hf_config, model_cls):
+    """The other tests loop over the overlay's own specs, so they miss a dropped hook."""
+    expected = {
+        "embed.hook_out",
+        "blocks.0.hook_out",
+        "blocks.0.attn.hook_out",
+        "blocks.0.mlp.hook_out",
+        "blocks.1.hook_out",
+        "blocks.1.attn.hook_out",
+        "blocks.1.mlp.hook_out",
+        "ln_final.hook_normalized",
+    }
+    if model_cls is GPT2LMHeadModel:
+        expected.add("pos_embed.hook_out")
+    assert set(_overlay(hf_config).capture_specs(hf_config)) == expected
+
+
+@pytest.mark.parametrize("hf_config,model_cls", CASES)
 def test_capture_paths_match_the_adapter(hf_config, model_cls):
     architecture = determine_architecture_from_hf_config(hf_config)
     adapter = ArchitectureAdapterFactory.select_architecture_adapter(

@@ -17,7 +17,7 @@ from transformer_lens.model_bridge.driver_protocol import (
 from transformer_lens.model_bridge.sources._driver_base import DriverBase
 
 from .intervention_specs import validate_spec
-from .worker_extension import _TL_TENSOR_KEY, decode_tensor
+from .worker_extension import _TL_TENSOR_KEY, decode_tensor, encode_tensor
 
 # vLLM's distributed teardown operates on process-wide globals, so close() may only run
 # it when no other VLLMDriver-owned engine is alive (notebook re-binding boots B before
@@ -74,7 +74,8 @@ class VLLMDriver(DriverBase):
         # runs — a per-forward re-fetch clones a d_vocab×d_model tensor to CPU every call.
         self._unembed: tuple[torch.Tensor, torch.Tensor | None, float, float | None] | None = None
         self._unembed_probed = False
-        # fp32 reciprocal of the guarded final-norm weight; None after a failed probe.
+        # fp32 guarded final-norm weight and its reciprocal; None after a failed probe.
+        self._lnf_denom: torch.Tensor | None = None
         self._lnf_inv_denom: torch.Tensor | None = None
         # fp32 final-norm bias (LayerNorm); None for RMSNorm, which has none.
         self._lnf_bias: torch.Tensor | None = None
@@ -167,7 +168,9 @@ class VLLMDriver(DriverBase):
 
         # Push intervention state (possibly empty) before generate — this also
         # resets stale interventions from prior forwards.
-        self._llm.collective_rpc("tl_set_interventions", args=(intervene_specs,))
+        self._llm.collective_rpc(
+            "tl_set_interventions", args=self._intervention_args(intervene_specs)
+        )
         # Open per-hook capture gates; first-write-wins means a fresh prefill writes and
         # subsequent forwards self-copy. Without this, repeated bridge.forward calls would
         # see the gate closed from the prior call and read stale buffers.
@@ -286,7 +289,9 @@ class VLLMDriver(DriverBase):
 
         # Reset accumulators so prior-forward chunks don't leak into the cat.
         self._llm.collective_rpc("tl_reset_accumulators")
-        self._llm.collective_rpc("tl_set_batched_interventions", args=(intervene_specs,))
+        self._llm.collective_rpc(
+            "tl_set_batched_interventions", args=self._intervention_args(intervene_specs)
+        )
 
         d_vocab = self.bridge_config.d_vocab
         outputs = self._llm.generate(
@@ -622,11 +627,22 @@ class VLLMDriver(DriverBase):
             logits = torch.cat([logits, pad], dim=-1)
         return logits.cpu()
 
-    def _unfold_ln_final(self, t: torch.Tensor) -> torch.Tensor:
-        """Convert vLLM's post-weight final-norm capture to the pre-weight value the
-        canonical hook name promises (minus a LayerNorm's bias, then ÷ weight; Gemma
-        folds ``1 + weight``). Warns once and serves the raw value when the norm
-        weight is unreachable — loud beats silent cross-backend mismatch."""
+    def _intervention_args(self, specs: dict) -> tuple:
+        """Arguments of the worker's intervention RPCs: ``specs``, plus the final norm's weight
+        and bias when an ``ln_final`` edit has to act on the pre-weight value the hook serves."""
+        if self._LN_FINAL not in specs or not self._probe_ln_final():
+            return (specs,)
+        assert self._lnf_denom is not None  # probe returned True
+        affine = {
+            "weight": encode_tensor(self._lnf_denom),
+            "bias": None if self._lnf_bias is None else encode_tensor(self._lnf_bias),
+        }
+        return (specs, {self._LN_FINAL: affine})
+
+    def _probe_ln_final(self) -> bool:
+        """Fetch the final norm's weight and bias once (Gemma folds ``1 + weight``). Warns and
+        returns False when the weight is unreachable: ``ln_final`` then stays post-weight, for
+        captures and edits alike — loud beats silent cross-backend mismatch."""
         if not self._lnf_probed:
             self._lnf_probed = True
             # The overlay's capture spec owns the module path; derive the weight from
@@ -636,23 +652,30 @@ class VLLMDriver(DriverBase):
             weight = self._gather_param(f"{path}.weight")
             if weight is None:
                 warnings.warn(
-                    "ln_final.hook_normalized: norm weight unreachable — the captured "
-                    "value stays POST-weight and will not match boot_transformers.",
+                    "ln_final.hook_normalized: norm weight unreachable — captured values "
+                    "and edits stay POST-weight and will not match boot_transformers.",
                     UserWarning,
-                    stacklevel=3,
+                    stacklevel=4,
                 )
             else:
                 w = weight.detach().to(torch.float32)
                 denom = (1.0 + w) if "gemma" in self.architecture.lower() else w
                 # Near-zero weight entries would blow up the division; identity beats inf.
                 denom = torch.where(denom.abs() < 1e-6, torch.ones_like(denom), denom)
+                self._lnf_denom = denom
                 self._lnf_inv_denom = denom.reciprocal()
                 # LayerNorm (GPT-2, GPT-NeoX) adds a bias after the weight.
                 bias = self._gather_param(f"{path}.bias")
                 if bias is not None:
                     self._lnf_bias = bias.detach().to(torch.float32)
-        if self._lnf_inv_denom is None:
+        return self._lnf_denom is not None
+
+    def _unfold_ln_final(self, t: torch.Tensor) -> torch.Tensor:
+        """Convert vLLM's post-weight final-norm capture to the pre-weight value the
+        canonical hook name promises: minus a LayerNorm's bias, then ÷ weight."""
+        if not self._probe_ln_final():
             return t
+        assert self._lnf_inv_denom is not None  # probe returned True
         t32 = t.to(torch.float32)
         if self._lnf_bias is not None:
             t32 = t32 - self._lnf_bias.to(device=t.device)
@@ -672,6 +695,7 @@ class VLLMDriver(DriverBase):
             log.debug("tl_remove_hooks failed during close(): %s", e)
         self._llm = None
         self._unembed = None
+        self._lnf_denom = None
         self._lnf_inv_denom = None
         self._lnf_bias = None
 

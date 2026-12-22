@@ -159,6 +159,7 @@ def register() -> None:
         # Batched-mode per-(req_id, hook) accumulators + global spec dict.
         self._tl_accum = {}
         self._tl_intervention_specs = {}
+        self._tl_output_affines = {}
         # Specs whose module isn't on this rank (PP layer shards); the boot site
         # verifies via tl_absent_hooks that every spec landed somewhere.
         self._tl_absent_hooks = set()
@@ -346,7 +347,8 @@ def _make_batched_hook(
         modified = t
         spec = getattr(worker, "_tl_intervention_specs", {}).get(canonical_name)
         if spec is not None:
-            modified = _apply_op(modified, spec)
+            affine = getattr(worker, "_tl_output_affines", {}).get(canonical_name)
+            modified = _apply_op(modified, spec, affine)
 
         qsl, req_ids = segment_by_request(worker.model_runner)
         accum: Dict[tuple, list] = worker._tl_accum

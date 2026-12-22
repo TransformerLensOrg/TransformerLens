@@ -19,9 +19,10 @@ Two hooks capture different points than HF/HookedTransformer:
 - ``ln_final.hook_normalized``: vLLM exposes ``x * rsqrt(var+eps) * weight``;
   HF/HT exposes the pre-weight value. The driver un-folds the user-facing
   capture (÷ weight, or ÷ (1 + weight) for Gemma) so the cache matches
-  ``boot_transformers``; logit reconstruction consumes the raw post-weight
-  value internally. If the norm weight is unreachable the driver warns and
-  serves the raw post-weight value.
+  ``boot_transformers``, and edits act on that same pre-weight value; logit
+  reconstruction consumes the raw post-weight value internally. If the norm
+  weight is unreachable the driver warns, serves the raw post-weight value and
+  edits that.
 """
 from __future__ import annotations
 

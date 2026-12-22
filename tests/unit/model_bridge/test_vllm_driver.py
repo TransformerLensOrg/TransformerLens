@@ -986,6 +986,14 @@ class TestVLLMDriverLnFinalUnfold:
         assert torch.equal(out2, t)
         assert driver._llm.collective_rpc.call_count == 1
 
+    def test_edit_stays_raw_when_weight_unreachable(self):
+        """Edits and captures must agree on the convention, also when it is the raw one."""
+        driver = _driver(captures={})
+        driver._llm.collective_rpc = MagicMock(return_value=[None])
+        specs = {"ln_final.hook_normalized": {"op": "suppress"}}
+        with pytest.warns(UserWarning, match="POST-weight"):
+            assert driver._intervention_args(specs) == (specs,)
+
     def test_unfold_caches_fetched_weight(self):
         driver = _driver(captures={})
         driver._llm.collective_rpc = _param_rpc({"model.norm.weight": torch.full((4,), 2.0)})
