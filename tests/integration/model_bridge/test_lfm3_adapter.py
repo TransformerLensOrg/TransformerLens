@@ -4,6 +4,8 @@ Real-checkpoint parity (fp32, eager, CPU). Marked slow: ~1.7B parameters, not in
 the CI cache allowlist. CI coverage comes from ``test_lfm3_tiny.py``.
 """
 
+import gc
+
 import pytest
 import torch
 
@@ -20,10 +22,47 @@ from transformer_lens.model_bridge.generalized_components import (  # noqa: E402
 pytestmark = pytest.mark.slow
 
 MODEL = "LiquidAI/LFM3-1.7B-Base"
+FORWARD_PROMPT = "The capital of France is Paris, and the capital of Spain is"
+GENERATE_PROMPT = "Once upon a time"
+MAX_NEW_TOKENS = 8
 
 
 @pytest.fixture(scope="module")
-def bridge() -> TransformerBridge:
+def hf_reference() -> dict[str, torch.Tensor]:
+    """Outputs of an eager HF copy the bridge never wraps.
+
+    ``bridge.original_model`` runs the bridge's own attention, so parity against it would
+    compare the reimplementation with itself. The reference is computed first and freed
+    before the bridge loads, so only one copy of the weights is in memory at a time.
+    """
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(MODEL)
+    hf = AutoModelForCausalLM.from_pretrained(
+        MODEL, dtype=torch.float32, attn_implementation="eager"
+    ).eval()
+    forward_tokens = tokenizer(FORWARD_PROMPT, return_tensors="pt").input_ids
+    generate_tokens = tokenizer(GENERATE_PROMPT, return_tensors="pt").input_ids
+    with torch.no_grad():
+        ref = {
+            "forward_tokens": forward_tokens,
+            "logits": hf(forward_tokens).logits,
+            "generate_tokens": generate_tokens,
+            "generated": hf.generate(
+                generate_tokens,
+                max_new_tokens=MAX_NEW_TOKENS,
+                min_new_tokens=MAX_NEW_TOKENS,
+                do_sample=False,
+            ),
+        }
+    del hf
+    gc.collect()
+    return ref
+
+
+@pytest.fixture(scope="module")
+def bridge(hf_reference: dict[str, torch.Tensor]) -> TransformerBridge:
+    # Depends on hf_reference so the reference copy is freed before this one loads.
     # The adapter forces eager attention (cfg.attn_implementation = "eager").
     return TransformerBridge.boot_transformers(MODEL, device="cpu", dtype=torch.float32)
 
@@ -61,23 +100,23 @@ class TestLfm3BridgeCreation:
 
 
 class TestLfm3ForwardEquivalence:
-    @pytest.fixture(scope="class")
-    def tokens(self, bridge: TransformerBridge) -> torch.Tensor:
-        return bridge.to_tokens("The capital of France is Paris, and the capital of Spain is")
-
-    def test_forward_matches_hf(self, bridge: TransformerBridge, tokens: torch.Tensor) -> None:
+    def test_forward_matches_hf(self, bridge: TransformerBridge, hf_reference) -> None:
         with torch.no_grad():
-            bridge_out = bridge(tokens)
-            hf_out = bridge.original_model(tokens).logits
-        max_diff = (bridge_out.float() - hf_out.float()).abs().max().item()
+            bridge_out = bridge(hf_reference["forward_tokens"])
+        max_diff = (bridge_out.float() - hf_reference["logits"].float()).abs().max().item()
         assert max_diff < 1e-4, f"Bridge vs HF max logit diff = {max_diff:.2e}"
 
-    def test_greedy_generation_matches_hf(self, bridge: TransformerBridge) -> None:
-        prompt = bridge.to_tokens("Once upon a time")
+    def test_greedy_generation_matches_hf(self, bridge: TransformerBridge, hf_reference) -> None:
         with torch.no_grad():
-            bridge_out = bridge.generate(prompt, max_new_tokens=8, do_sample=False)
-            hf_out = bridge.original_model.generate(prompt, max_new_tokens=8, do_sample=False)
-        assert torch.equal(bridge_out, hf_out)
+            # Match HF's generate, which runs the full budget without EOS here.
+            bridge_out = bridge.generate(
+                hf_reference["generate_tokens"],
+                max_new_tokens=MAX_NEW_TOKENS,
+                do_sample=False,
+                stop_at_eos=False,
+                verbose=False,
+            )
+        assert torch.equal(bridge_out, hf_reference["generated"])
 
 
 class TestLfm3HFDelegation:

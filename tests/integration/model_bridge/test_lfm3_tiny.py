@@ -7,6 +7,8 @@ test sequence, over every combination of ``use_sandwich_norm`` and
 coverage for the LFM3-specific paths (sandwich norms, per-head output gate).
 """
 
+import copy
+
 import pytest
 import torch
 
@@ -48,9 +50,14 @@ class _Tok:
     pass
 
 
-def _make_bridge(
+def _make_pair(
     use_sandwich_norm: bool, use_attention_gate: bool, rope_parameters: dict | None = None
-) -> TransformerBridge:
+) -> tuple[TransformerBridge, torch.nn.Module]:
+    """A bridge and an eager HF copy taken before the bridge installs itself in the HF tree.
+
+    ``bridge.original_model`` runs the bridge's own attention, so parity against it would
+    compare the reimplementation with itself.
+    """
     torch.manual_seed(0)
     cfg = Lfm3Config(
         vocab_size=256,
@@ -70,11 +77,19 @@ def _make_bridge(
         eos_token_id=2,
     )
     cfg.architectures = ["Lfm3ForCausalLM"]
-    hf = AutoModelForCausalLM.from_config(cfg).to(torch.float32).eval()
+    hf = AutoModelForCausalLM.from_config(cfg, attn_implementation="eager").to(torch.float32).eval()
+    reference = copy.deepcopy(hf)
     bridge_cfg = build_bridge_config_from_hf(
         hf.config, "Lfm3ForCausalLM", "lfm3-tiny", torch.float32
     )
-    return TransformerBridge(hf, Lfm3ArchitectureAdapter(bridge_cfg), tokenizer=_Tok())
+    bridge = TransformerBridge(hf, Lfm3ArchitectureAdapter(bridge_cfg), tokenizer=_Tok())
+    return bridge, reference
+
+
+def _make_bridge(
+    use_sandwich_norm: bool, use_attention_gate: bool, rope_parameters: dict | None = None
+) -> TransformerBridge:
+    return _make_pair(use_sandwich_norm, use_attention_gate, rope_parameters)[0]
 
 
 FLAG_COMBOS = [(True, True), (True, False), (False, True), (False, False)]
@@ -85,8 +100,19 @@ FLAG_COMBOS = [(True, True), (True, False), (False, True), (False, False)]
     params=FLAG_COMBOS,
     ids=lambda p: f"sandwich={p[0]}-gate={p[1]}",
 )
-def bridge(request):
-    return _make_bridge(*request.param)
+def bridge_and_reference(request):
+    return _make_pair(*request.param)
+
+
+@pytest.fixture(scope="module")
+def bridge(bridge_and_reference):
+    return bridge_and_reference[0]
+
+
+@pytest.fixture(scope="module")
+def hf_reference(bridge_and_reference):
+    """Unwrapped eager HF model with the bridge's weights."""
+    return bridge_and_reference[1]
 
 
 @pytest.fixture(scope="module")
@@ -142,20 +168,28 @@ class TestLfm3TinyStructure:
 
 
 class TestLfm3TinyForwardPass:
-    def test_forward_matches_hf(self, bridge, tokens):
+    def test_reference_is_unwrapped(self, bridge, hf_reference):
+        """The parity reference must run HF's own modules, not the bridge's."""
+        assert hf_reference is not bridge.original_model
+        for i in ATTN_LAYERS:
+            assert type(hf_reference.model.layers[i].self_attn).__module__.startswith(
+                "transformers."
+            )
+
+    def test_forward_matches_hf(self, bridge, hf_reference, tokens):
         with torch.no_grad():
             bridge_out = bridge(tokens)
-            hf_out = bridge.original_model(tokens).logits
-        assert (bridge_out.float() - hf_out.float()).abs().max().item() == 0.0
+            hf_out = hf_reference(tokens).logits
+        torch.testing.assert_close(bridge_out.float(), hf_out.float(), rtol=1e-5, atol=1e-5)
 
     def test_forward_matches_hf_with_checkpoint_rope(self, tokens):
-        bridge = _make_bridge(True, True, rope_parameters=CHECKPOINT_ROPE)
+        bridge, hf_reference = _make_pair(True, True, rope_parameters=CHECKPOINT_ROPE)
         with torch.no_grad():
             bridge_out = bridge(tokens)
-            hf_out = bridge.original_model(tokens).logits
-        assert (bridge_out.float() - hf_out.float()).abs().max().item() == 0.0
+            hf_out = hf_reference(tokens).logits
+        torch.testing.assert_close(bridge_out.float(), hf_out.float(), rtol=1e-5, atol=1e-5)
 
-    def test_greedy_generation_matches_hf(self, bridge):
+    def test_greedy_generation_matches_hf(self, bridge, hf_reference):
         """Exercises the shared cache across conv states, sliding and full KV."""
         prompt = torch.tensor([[3, 4, 5, 6]])
         with torch.no_grad():
@@ -163,7 +197,7 @@ class TestLfm3TinyForwardPass:
             bridge_out = bridge.generate(
                 prompt, max_new_tokens=6, do_sample=False, stop_at_eos=False, verbose=False
             )
-            hf_out = bridge.original_model.generate(
+            hf_out = hf_reference.generate(
                 prompt, max_new_tokens=6, min_new_tokens=6, do_sample=False
             )
         assert torch.equal(bridge_out, hf_out)
@@ -235,3 +269,83 @@ class TestLfm3TinyHooks:
         assert pattern[:, outside].abs().max().item() == 0.0
         full_pattern = cache[f"blocks.{ATTN_LAYERS[0]}.attn.hook_pattern"][0]
         assert full_pattern[:, (q - k >= SLIDING_WINDOW)].abs().max().item() > 0.0
+
+
+class TestLfm3TinyResidDecomposition:
+    """Conv blocks write ``post_operator_norm(conv_out)`` when sandwich norms are on."""
+
+    def test_decompose_resid_sums_to_resid(self, bridge, tokens):
+        with torch.no_grad():
+            _, cache = bridge.run_with_cache(tokens)
+        n_layers = len(LAYERS)
+        stack, labels = cache.decompose_resid(n_layers, return_labels=True)
+        for i in CONV_LAYERS:
+            assert f"{i}_conv_out" in labels
+        torch.testing.assert_close(stack.sum(0), cache["ln_final.hook_in"])
+
+    def test_conv_row_is_post_norm_output(self, bridge, tokens):
+        with torch.no_grad():
+            _, cache = bridge.run_with_cache(tokens)
+        stack, labels = cache.decompose_resid(len(LAYERS), return_labels=True)
+        for i in CONV_LAYERS:
+            source = (
+                f"blocks.{i}.ln1_post.hook_out"
+                if bridge.cfg.use_sandwich_norm
+                else f"blocks.{i}.conv.hook_out"
+            )
+            assert torch.equal(stack[labels.index(f"{i}_conv_out")], cache[source])
+
+    def test_full_resid_decomposition_sums_to_resid(self, bridge, tokens):
+        with torch.no_grad():
+            _, cache = bridge.run_with_cache(tokens)
+        n_layers = len(LAYERS)
+        for expand_neurons in (True, False):
+            stack = cache.get_full_resid_decomposition(n_layers, expand_neurons=expand_neurons)
+            torch.testing.assert_close(
+                stack.sum(0), cache["ln_final.hook_in"], rtol=1e-4, atol=1e-4
+            )
+
+
+class TestLfm3TinySplitInputGate:
+    """With use_attn_in / use_split_qkv_input, the gate reads the forked per-head input."""
+
+    @pytest.mark.parametrize(
+        "flag, hook", [("use_attn_in", "hook_attn_in"), ("use_split_qkv_input", "hook_q_input")]
+    )
+    def test_split_input_matches_default_forward(self, flag, hook, tokens):
+        bridge = _make_bridge(True, True)
+        with torch.no_grad():
+            clean = bridge(tokens)
+            setattr(bridge.cfg, flag, True)
+            split = bridge(tokens)
+        torch.testing.assert_close(split, clean, rtol=1e-5, atol=1e-5)
+
+    @pytest.mark.parametrize(
+        "flag, hook", [("use_attn_in", "hook_attn_in"), ("use_split_qkv_input", "hook_q_input")]
+    )
+    def test_patching_one_head_input_reaches_its_gate(self, flag, hook, tokens):
+        bridge = _make_bridge(True, True)
+        setattr(bridge.cfg, flag, True)
+        layer, head = ATTN_LAYERS[0], 1
+        name = f"blocks.{layer}.attn.{hook}"
+
+        def zero_head(t, hook):
+            t = t.clone()
+            t[:, :, head, :] = 0.0
+            return t
+
+        with torch.no_grad():
+            _, clean = bridge.run_with_cache(tokens, names_filter=f"blocks.{layer}.attn.hook_gate")
+            with bridge.hooks(fwd_hooks=[(name, zero_head)]):
+                _, patched = bridge.run_with_cache(
+                    tokens, names_filter=f"blocks.{layer}.attn.hook_gate"
+                )
+        gate_clean = clean[f"blocks.{layer}.attn.hook_gate"]
+        gate_patched = patched[f"blocks.{layer}.attn.hook_gate"]
+        others = [h for h in range(N_HEADS) if h != head]
+        # Zeroed input with no gate bias gives a zero logit for that head only.
+        torch.testing.assert_close(
+            gate_patched[..., head], torch.zeros_like(gate_patched[..., head])
+        )
+        assert not torch.allclose(gate_clean[..., head], gate_patched[..., head])
+        torch.testing.assert_close(gate_patched[..., others], gate_clean[..., others])
