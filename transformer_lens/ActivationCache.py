@@ -1717,11 +1717,13 @@ class ActivationCache:
         layer: Optional[int],
         mlp_input: bool,
         pos_slice: Slice,
+        has_pos_dim: bool,
         batch_slice: Optional[Slice] = None,
     ) -> torch.Tensor:
         """Look up the cached LN scale and apply pos/batch slicing. Surfaces a clearer error
         when the expected hook isn't in the cache (some non-decoder-only architectures expose
-        LN scale at a different path or not at all).
+        LN scale at a different path or not at all). has_pos_dim says whether the values to
+        scale still have a position axis.
         """
         norm = "ln2" if mlp_input else "ln1"
         blocks = getattr(self.model, "blocks", None)
@@ -1765,9 +1767,8 @@ class ActivationCache:
             ) from e
         if key == "ln_final.hook_scale" and scale.ndim == (2 if self.has_batch_dim else 1):
             # Only the final norm can run after pooling (BEiT's mean pooling): one scale per
-            # sequence, for every position. Block norms always keep their position axis. An
-            # integer pos_slice drops the stack's position axis, so add none.
-            if pos_slice.mode != "int":
+            # sequence, for every position. Block norms always keep their position axis.
+            if has_pos_dim:
                 scale = scale.unsqueeze(-2)
         else:
             scale = pos_slice.apply(scale, dim=-2)
@@ -1790,7 +1791,9 @@ class ActivationCache:
         RMS models drop the ``mean(W_out_n) * sum_p`` term (no centering). ``s`` is the
         MLP-input norm scale when ``mlp_input`` is set, else the ln1 scale.
         """
-        scale = self._get_cached_ln_scale(layer, mlp_input=mlp_input, pos_slice=pos_slice)
+        scale = self._get_cached_ln_scale(
+            layer, mlp_input=mlp_input, pos_slice=pos_slice, has_pos_dim=pos_slice.mode != "int"
+        )
 
         apply_centering = self._uses_ln_centering(layer)
         sum_p = project_2d.sum(dim=0) if apply_centering else None  # [n_outs]
@@ -2046,7 +2049,8 @@ class ActivationCache:
             residual_stack:
                 A tensor, whose final dimension is d_model. The other trailing dimensions are
                 assumed to be the same as the stored hook_scale - which may or may not include batch
-                or position dimensions.
+                or position dimensions. A final norm that runs after pooling has one scale per
+                sequence, which applies to a pooled stack and to every position of an unpooled one.
             layer:
                 The layer we're taking the input to. In [0, n_layers], n_layers means the unembed.
                 None maps to the n_layers case, ie the unembed.
@@ -2076,6 +2080,9 @@ class ActivationCache:
         if layer is None or layer == -1:
             # Default to the residual stream immediately pre unembed
             layer = self.model.cfg.n_layers
+
+        # An integer pos_slice drops the position axis, and so does pooling the stack.
+        has_pos_dim = residual_stack.ndim == (4 if has_batch_dim else 3)
 
         if has_batch_dim:
             # Apply batch slice to the stack
@@ -2107,7 +2114,7 @@ class ActivationCache:
             residual_stack = residual_stack - residual_stack.mean(dim=-1, keepdim=True)
 
         # Shape is [batch, position, 1] or [position, 1]; final dim is a dummy for broadcasting.
-        scale = self._get_cached_ln_scale(layer, mlp_input, pos_slice, batch_slice)
+        scale = self._get_cached_ln_scale(layer, mlp_input, pos_slice, has_pos_dim, batch_slice)
 
         return residual_stack / scale
 

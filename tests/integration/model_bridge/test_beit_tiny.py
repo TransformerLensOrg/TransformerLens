@@ -376,6 +376,27 @@ class TestBeitTinyApplyLn:
             total = total[:, 1:].mean(1)
         torch.testing.assert_close(total, normalized)
 
+    @pytest.mark.parametrize("batch_slice", [None, -1, [0]], ids=["all", "last", "list"])
+    @pytest.mark.parametrize("rows", [1, 2, 3])
+    def test_pooled_stack_divides_by_each_images_final_scale(self, batch_cache, rows, batch_slice):
+        """A stack pooled like ln_final's input, also when it has as many rows as images."""
+        stack, scale = batch_cache.accumulated_resid(), batch_cache["ln_final.hook_scale"]
+        normalized = batch_cache["ln_final.hook_normalized"]
+        if scale.ndim == 3:
+            # CLS pooling: the position is chosen after the final norm.
+            pooled, pos_slice = stack[:, :, 0], 0
+            scale, normalized = scale[:, 0], normalized[:, 0]
+        else:
+            pooled, pos_slice = stack[:, :, 1:].mean(2), None
+        assert len(pooled) == 3
+        pooled = pooled[-rows:]
+        images = slice(None) if batch_slice is None else batch_slice
+        expected = ((pooled - pooled.mean(-1, keepdim=True)) / scale)[:, images]
+        actual = batch_cache.apply_ln_to_stack(pooled, pos_slice=pos_slice, batch_slice=batch_slice)
+        torch.testing.assert_close(actual, expected)
+        # The last row is the residual stream that ln_final itself normalizes.
+        torch.testing.assert_close(actual[-1], normalized[images])
+
     @pytest.mark.parametrize("mlp_input", [False, True], ids=["ln1", "ln2"])
     @pytest.mark.parametrize("pos_slice", list(POS_SLICES.values()), ids=list(POS_SLICES))
     def test_block_norm_divides_each_position_by_its_own_scale(
