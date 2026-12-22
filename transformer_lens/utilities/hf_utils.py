@@ -249,7 +249,14 @@ def keep_single_column(dataset: Dataset | IterableDataset, col_name: str):
     """
     Acts on a HuggingFace dataset to delete all columns apart from a single column name - useful when we want to tokenize and mix together different strings
     """
-    for key in dataset.features:
+    columns = dataset.column_names
+    if columns is None:
+        # A schema-less IterableDataset (e.g. streamed JSON, from_generator) reports no columns
+        # until it is read, and its examples need not share the same keys. select_columns filters
+        # each example as it streams. It is only used here because on an arrow dataset it changes
+        # the fingerprint, which would invalidate existing tokenization caches.
+        return dataset.select_columns([col_name])
+    for key in columns:
         if key != col_name:
             dataset = dataset.remove_columns(key)
     return dataset
