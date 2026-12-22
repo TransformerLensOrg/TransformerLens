@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch.nn as nn
+from transformers import Qwen3_5ForCausalLM as _Qwen3_5ForCausalLM
+from transformers import Qwen3_5TextConfig
 
 from tests.unit.model_bridge.supported_architectures.helpers import (
     identity_hook_logit_error,
@@ -19,27 +21,8 @@ from transformer_lens.factories.architecture_adapter_factory import (
 )
 from transformer_lens.tools.model_registry import HF_SUPPORTED_ARCHITECTURES
 
-try:
-    from transformers import Qwen3_5ForCausalLM as _Qwen3_5ForCausalLM
-    from transformers import Qwen3_5TextConfig
-
-    _QWEN3_5_AVAILABLE = True
-except ImportError:
-    _QWEN3_5_AVAILABLE = False
-
-
-@pytest.fixture
-def qwen3_5_dependency_available(monkeypatch):
-    """Make adapter-only tests independent of the installed Transformers build."""
-    import transformers
-
-    monkeypatch.setattr(transformers, "__version__", "5.10.0")
-    monkeypatch.setattr(transformers, "Qwen3_5ForCausalLM", object(), raising=False)
-
 
 class TestQwen3_5ArchitectureDetection:
-    """Tests that do not require a Transformers build with Qwen3.5 classes."""
-
     def test_model_type_qwen3_5_routes_to_text_only_architecture(self):
         from transformer_lens.model_bridge.sources.transformers import (
             determine_architecture_from_hf_config,
@@ -81,9 +64,7 @@ class TestQwen3_5ArchitectureDetection:
 class TestQwen3_5LoadingGuards:
     """Text-only routing and preloaded-model guards."""
 
-    def test_prepare_loading_swaps_top_level_config_for_text_config(
-        self, qwen3_5_dependency_available
-    ):
+    def test_prepare_loading_swaps_top_level_config_for_text_config(self):
         from transformer_lens.model_bridge.supported_architectures.qwen3_5 import (
             Qwen3_5ArchitectureAdapter,
         )
@@ -97,7 +78,7 @@ class TestQwen3_5LoadingGuards:
 
         assert model_kwargs["config"] is text_config
 
-    def test_prepare_model_accepts_text_only_model(self, qwen3_5_dependency_available):
+    def test_prepare_model_accepts_text_only_model(self):
         from transformer_lens.model_bridge.supported_architectures.qwen3_5 import (
             Qwen3_5ArchitectureAdapter,
         )
@@ -107,7 +88,7 @@ class TestQwen3_5LoadingGuards:
 
         adapter.prepare_model(hf_model)
 
-    def test_prepare_model_rejects_conditional_generation_model(self, qwen3_5_dependency_available):
+    def test_prepare_model_rejects_conditional_generation_model(self):
         from transformer_lens.model_bridge.supported_architectures.qwen3_5 import (
             Qwen3_5ArchitectureAdapter,
         )
@@ -120,7 +101,7 @@ class TestQwen3_5LoadingGuards:
         with pytest.raises(ValueError, match="text-only"):
             adapter.prepare_model(hf_model)
 
-    def test_prepare_model_rejects_unswapped_top_level_config(self, qwen3_5_dependency_available):
+    def test_prepare_model_rejects_unswapped_top_level_config(self):
         from transformer_lens.model_bridge.supported_architectures.qwen3_5 import (
             Qwen3_5ArchitectureAdapter,
         )
@@ -136,9 +117,7 @@ class TestQwen3_5LoadingGuards:
         with pytest.raises(ValueError, match="text-only"):
             adapter.prepare_model(hf_model)
 
-    def test_load_weights_false_uses_prepared_text_config(
-        self, monkeypatch, qwen3_5_dependency_available
-    ):
+    def test_load_weights_false_uses_prepared_text_config(self, monkeypatch):
         from transformer_lens.model_bridge.bridge import TransformerBridge
         from transformer_lens.model_bridge.sources import transformers as source
 
@@ -257,7 +236,7 @@ class TestQwen3_5ComponentMapping:
     """self_attn is not a block submodule (absent on linear-attn layers); dense GatedMLP only."""
 
     @pytest.fixture
-    def adapter(self, qwen3_5_dependency_available):
+    def adapter(self):
         from transformer_lens.model_bridge.supported_architectures.qwen3_5 import (
             Qwen3_5ArchitectureAdapter,
         )
@@ -305,7 +284,7 @@ class TestQwen3_5ConfigAttributes:
     """cfg attributes set by the adapter."""
 
     @pytest.fixture
-    def adapter(self, qwen3_5_dependency_available):
+    def adapter(self):
         from transformer_lens.model_bridge.supported_architectures.qwen3_5 import (
             Qwen3_5ArchitectureAdapter,
         )
@@ -313,7 +292,7 @@ class TestQwen3_5ConfigAttributes:
         cfg = _make_bridge_cfg()
         return Qwen3_5ArchitectureAdapter(cfg)
 
-    def test_n_key_value_heads_not_set_when_absent(self, qwen3_5_dependency_available):
+    def test_n_key_value_heads_not_set_when_absent(self):
         from transformer_lens.config.transformer_bridge_config import (
             TransformerBridgeConfig,
         )
@@ -339,10 +318,6 @@ class TestQwen3_5ConfigAttributes:
         )
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5GatedQProjWeightProcessing:
     """Weight processing runs on a real tiny model and must leave the gated q_proj alone.
 
@@ -416,10 +391,6 @@ class TestQwen3_5GatedQProjWeightProcessing:
         assert gate.float().std() > 0
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5ComponentTypes:
     """Top-level bridge classes — guards against silent type substitution."""
 
@@ -432,10 +403,6 @@ class TestQwen3_5ComponentTypes:
         return Qwen3_5ArchitectureAdapter(_make_bridge_cfg())
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5AttnSubmodules:
     """Full-attention layers wire Qwen3-pattern submodules."""
 
@@ -462,10 +429,6 @@ class TestQwen3_5AttnSubmodules:
             assert sub.name == expected_path
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5HybridSpecifics:
     """Qwen3.5-specific config invariants."""
 
@@ -482,10 +445,6 @@ class TestQwen3_5HybridSpecifics:
         assert getattr(adapter.cfg, "gated_q_proj", False) is True
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5ArchitectureGuards:
     """Guards against drift from Qwen3 conventions."""
 
@@ -599,10 +558,6 @@ def _make_tiny_processable_bridge():
     return TransformerBridge(hf_model, adapter, tokenizer=MagicMock()), hf_model
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5Integration:
     """End-to-end tests; linear-attn falls back to torch when flash-linear-attention is absent."""
 
@@ -702,10 +657,6 @@ class TestQwen3_5Integration:
             )
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5RMSNormOffset:
     """Norm paths the bridge computes itself must apply HF's (1 + weight) scale."""
 
@@ -726,10 +677,6 @@ class TestQwen3_5RMSNormOffset:
         assert error < 1e-5
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5GatedDeltaNetEffectiveAttention:
     """Faithfulness gate for GatedDeltaNetBridge.compute_effective_attention.
 
@@ -831,10 +778,6 @@ class TestQwen3_5GatedDeltaNetEffectiveAttention:
         )
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5GatedDeltaNetState:
     """Faithful recurrent-state reconstruction + eager-scan interventions for GDN.
 
@@ -973,10 +916,6 @@ class TestQwen3_5GatedDeltaNetState:
             assert torch.equal(St, S[:, t])
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5GatedDeltaNetEagerScan:
     """Opt-in eager_scan path: fused-kernel parity, hook_ssm_state interventions."""
 
@@ -1159,10 +1098,6 @@ def _make_tiny_gqa_bridge():
     )
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_AVAILABLE,
-    reason="Qwen3_5TextConfig / Qwen3_5ForCausalLM not available in installed transformers",
-)
 class TestQwen3_5GatedDeltaNetGQA:
     """Cover the GDN GQA expansion (n_v_heads > n_k_heads) in CI, not just env-gated
     real-weight tests. Forward parity requires the Q/K repeat_interleave to be correct."""
