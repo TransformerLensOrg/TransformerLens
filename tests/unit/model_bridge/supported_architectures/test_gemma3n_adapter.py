@@ -79,11 +79,12 @@ def test_rmsnorm_offset_flag_matches_hf_norm():
 
     torch.manual_seed(0)
     d_model = 16
-    norm = Gemma3nRMSNorm(d_model, eps=1e-6)
+    eps = 1e-6
+    norm = Gemma3nRMSNorm(d_model, eps=eps)
     with torch.no_grad():
         norm.weight.copy_(torch.rand(d_model) + 0.5)
         x = torch.randn(3, d_model)
-        x_hat = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + norm.eps)
+        x_hat = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
         w = norm.weight
         expected = x_hat * ((1.0 + w) if _adapter().cfg.rmsnorm_uses_offset else w)
         torch.testing.assert_close(norm(x), expected)
