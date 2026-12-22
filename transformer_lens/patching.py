@@ -607,7 +607,8 @@ def generic_activation_patch(
         if store is None:
             store = torch.zeros(store_shape, device=store_device, dtype=store_dtype)
         elif store.dtype != store_dtype:
-            store = store.to(device=store_device, dtype=store_dtype)
+            # A combined move and cast can try to create float64 on the MPS source.
+            store = store.to(store_device).to(store_dtype)
         values = values.to(store.device)
         if flattened_output:
             store[:, c] = values
@@ -619,7 +620,7 @@ def generic_activation_patch(
             store_shape, device=_metric_device(model_device, store_dtype), dtype=store_dtype
         )
     if baseline_values is not None:
-        baseline_values = baseline_values.to(device=store.device, dtype=store.dtype)
+        baseline_values = baseline_values.to(store.device).to(store.dtype)
     if reduce == "mean":
         store = store.mean(dim=-1)
         if baseline_values is not None:
