@@ -287,14 +287,15 @@ jobs:
         # torch + resident models overflow it. Swap absorbs the model-load
         # spikes. 8G left the suite's heavy tail one xdist scheduling roll
         # from the runner killing the step at ~95% (identical SHAs pass and
-        # fail), so 16G — on the ~65G /mnt temp disk, keeping the OS disk
-        # free for the uv env and model caches.
+        # fail), so 16G. dd, not fallocate: on GitHub's AWS runners the root disk
+        # is a copy-on-write snapshot, and swapping to blocks never written before
+        # can deadlock the kernel there, which loses the runner.
         run: |
           sudo swapoff /swapfile 2>/dev/null || true
           sudo rm -f /swapfile
           sudo swapoff /mnt/swapfile 2>/dev/null || true
           sudo rm -f /mnt/swapfile
-          sudo fallocate -l 16G /mnt/swapfile
+          sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=16384 oflag=direct
           sudo chmod 600 /mnt/swapfile
           sudo mkswap /mnt/swapfile
           sudo swapon /mnt/swapfile
