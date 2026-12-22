@@ -115,7 +115,7 @@ Each row is checked against a tiny GPT-2 bridge and a tiny Gemma 3 bridge by `te
 | `blocks.{i}.hook_attn_out` | `blocks.{i}.attn.hook_out` | `blocks.{i}.ln1_post.hook_out` when a post-attention norm exists |
 | `blocks.{i}.hook_mlp_out` | `blocks.{i}.mlp.hook_out` | `blocks.{i}.ln2_post.hook_out` when a post-MLP norm exists |
 | `blocks.{i}.attn.hook_q` | `blocks.{i}.attn.q.hook_out` | |
-| `blocks.{i}.attn.hook_k` | `blocks.{i}.attn.k.hook_out` | |
+| `blocks.{i}.attn.hook_k` | `blocks.{i}.attn.k.hook_out` | on Falcon-H1 a separate hook, on K after `key_multiplier` |
 | `blocks.{i}.attn.hook_v` | `blocks.{i}.attn.v.hook_out` | |
 | `blocks.{i}.attn.hook_z` | `blocks.{i}.attn.o.hook_in` | |
 | `blocks.{i}.mlp.hook_pre` | `blocks.{i}.mlp.in.hook_out` | `blocks.{i}.mlp.gate.hook_out` on gated MLPs |
