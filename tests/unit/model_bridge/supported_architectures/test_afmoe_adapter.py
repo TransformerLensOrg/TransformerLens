@@ -73,6 +73,14 @@ class TestAfmoeComponentMapping:
         assert isinstance(shared, GatedMLPBridge)
         assert shared.optional is True
 
+    @pytest.mark.parametrize("mup_enabled, scale", [(True, 32**0.5), (False, 1.0)])
+    def test_embedding_scale_follows_mup_enabled(self, mup_enabled, scale):
+        cfg = _make_cfg()
+        # Not a TransformerBridgeConfig field; _HF_PASSTHROUGH_ATTRS sets it on real loads.
+        setattr(cfg, "mup_enabled", mup_enabled)
+        embed = AfmoeArchitectureAdapter(cfg).component_mapping["embed"]
+        assert embed._output_contribution_scale == scale
+
 
 class TestAfmoeRegistration:
     def test_factory_lookup(self):
