@@ -416,10 +416,12 @@ class ArchitectureAdapter:
 
         Args:
             state_dict: The state dictionary, keyed in TransformerLens format. The caller
-                passes ``bridge.state_dict()``, so keys have already been renamed by
-                ``convert_hf_key_to_tl_key`` — match ``blocks.0.attn.q.weight``, not
+                passes the entries of ``bridge.state_dict()`` that a bridge component
+                maps, so keys have already been renamed by ``convert_hf_key_to_tl_key``
+                — match ``blocks.0.attn.q.weight``, not
                 ``model.layers.0.self_attn.q_proj.weight``. An override that matches
-                HuggingFace names silently matches nothing.
+                HuggingFace names silently matches nothing, and so does one that matches
+                a weight no component maps (batched experts, ViT's ``embed.cls_token``).
 
         Returns:
             The modified state dictionary (default implementation returns unchanged)

@@ -70,6 +70,10 @@ class JointGateUpMLPBridge(GatedMLPBridge):
             JointGateUpMLPBridge._restore_filtered_gate_up_state_dict
         )
 
+    def split_projection(self) -> Optional[torch.nn.Module]:
+        """The fused gate/up projection, replaced by the separate gate and in."""
+        return getattr(self.original_component, self.fused_attr, None)
+
     @staticmethod
     def _filter_gate_up_state_dict(
         module: torch.nn.Module,

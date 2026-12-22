@@ -234,8 +234,9 @@ class ViTArchitectureAdapter(ArchitectureAdapter):
     def residual_layout(self) -> ResidualLayout:
         """Where weight processing folds and centers; the default walk needs a token table.
 
-        A bare encoder returns ``ln_final``'s output, so there it keeps its gain. The
-        embeddings module is not in the state dict; postprocess_weights() centers it.
+        A bare encoder returns ``ln_final``'s output, so there it keeps its gain. Weight
+        processing does not see the embeddings module's weights, which no component maps;
+        postprocess_weights() centers them.
         """
         norm_readers: Dict[str, list[str]] = {}
         residual_writers: list[str] = []

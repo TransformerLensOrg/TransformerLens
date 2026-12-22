@@ -165,6 +165,10 @@ class JointQKVAttentionBridge(AttentionBridge):
             return config
         return copy.deepcopy(config, memo)
 
+    def split_projection(self) -> Optional[torch.nn.Module]:
+        """The joint q/k/v projection, replaced by the separate q, k and v."""
+        return self.submodules.get("qkv")
+
     @staticmethod
     def _filter_qkv_state_dict(
         module: torch.nn.Module,

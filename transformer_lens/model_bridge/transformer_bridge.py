@@ -981,7 +981,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         if fold_ln:
             self._fold_layer_norms_into_batched_experts()
         if adapter is not None:
-            # For writes the state dict cannot carry, such as ViT's embeddings.
+            # For writes no component maps, such as ViT's embeddings.
             adapter._center_writing_weights_requested = center_writing_weights
             adapter.postprocess_weights(self)
 
@@ -5735,7 +5735,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         _original_component aliases of weights a bridge component already exposes.
         Weights and buffers no bridge component maps (batched MoE experts, SSM
         parameters, learned vision embeddings, ...) are kept under the name of the
-        closest mapped component, so the result always describes the whole model.
+        closest mapped component plus their own path below it, so the result always
+        describes the whole model. The exception is a fused projection a component
+        split into its own weights (q/k/v, gate/in): forward() no longer reads it.
 
         A direct no-argument call returns a clean state dict with bridge component
         paths converted to TL format. Calls that supply ``destination`` or
@@ -5771,22 +5773,52 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         """Split the raw keys into those a bridge component maps and the rest.
 
         Returns the TL-format key of every mapped weight with all raw paths that
-        reach it, and ``(TL-format key, raw key)`` pairs for the remaining keys.
+        reach it, and ``(TL-format key, raw key)`` pairs for the remaining keys. A
+        fused projection the bridge split into its own weights is in neither.
         """
+        component_names: dict[nn.Module, str] = {}
+        split_projections: set[nn.Module] = set()
+        for name, module in self.named_modules(remove_duplicate=False):
+            if isinstance(module, GeneralizedComponent):
+                if not any(part.startswith("_") for part in name.split(".")):
+                    component_names.setdefault(module, name)
+                split_projection = module.split_projection()
+                if split_projection is not None:
+                    split_projections.add(split_projection)
+
+        def unmapped_tl_key(actual_key: str) -> Optional[str]:
+            """The deepest component's name plus the tensor's own path under it."""
+            parts = actual_key.split(".")
+            owner, own_path = "", parts
+            module: nn.Module = self.original_model
+            for depth, part in enumerate(parts, start=1):
+                child = module._modules.get(part)
+                if child is None:
+                    break
+                module = child
+                if module in split_projections:
+                    return None
+                if module in component_names:
+                    owner, own_path = component_names[module], parts[depth:]
+            path = [part for part in own_path if part != "_original_component"]
+            return ".".join([owner, *path] if owner else path)
+
         mapped: dict[str, list[str]] = {}
         unmapped: list[tuple[str, str]] = []
         for actual_key in raw_state_dict:
             if actual_key == "_original_component" or actual_key.startswith("_original_component."):
                 continue
             clean_key = actual_key.replace("._original_component", "")
-            # Normalize bridge component names to HF names for conversion
-            # (e.g., 'ln1' -> 'ln_1', 'mlp.in' -> 'mlp.c_fc')
-            hf_key = self._normalize_bridge_key_to_hf(clean_key)
-            tl_key = self.adapter.convert_hf_key_to_tl_key(hf_key)
             if self._is_valid_bridge_path(clean_key):
+                # Normalize bridge component names to HF names for conversion
+                # (e.g., 'ln1' -> 'ln_1', 'mlp.in' -> 'mlp.c_fc')
+                hf_key = self._normalize_bridge_key_to_hf(clean_key)
+                tl_key = self.adapter.convert_hf_key_to_tl_key(hf_key)
                 mapped.setdefault(tl_key, []).append(actual_key)
             else:
-                unmapped.append((tl_key, actual_key))
+                unmapped_key = unmapped_tl_key(actual_key)
+                if unmapped_key is not None:
+                    unmapped.append((unmapped_key, actual_key))
         return mapped, unmapped
 
     def _tl_key_to_actual_keys(
@@ -5818,9 +5850,6 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         mapped_keys = set(mapping)
         for tl_key, actual_key in unmapped:
             if tl_key in mapped_keys:
-                continue
-            # A joint projection the bridge split into its own q/k/v copies is never read.
-            if ".qkv." in tl_key and tl_key.replace(".qkv.", ".q.") in mapped_keys:
                 continue
             storage, start, stop = _storage_span(raw_state_dict[actual_key])
             owner = next(

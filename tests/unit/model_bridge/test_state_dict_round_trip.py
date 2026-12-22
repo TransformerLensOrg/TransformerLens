@@ -668,6 +668,83 @@ def test_state_dict_emits_each_weight_once():
     assert not [key for key in bloom if "qkv" in key or "query_key_value" in key]
 
 
+@pytest.mark.parametrize(
+    "architecture, overrides",
+    [
+        ("Phi3ForCausalLM", {}),
+        ("Glm4ForCausalLM", dict(head_dim=8, attention_bias=False)),
+        (
+            "GraniteMoeHybridForCausalLM",
+            dict(
+                layer_types=["attention"] * 2,
+                num_local_experts=0,
+                shared_intermediate_size=24,
+                mamba_n_heads=2,
+            ),
+        ),
+        ("GPTNeoXForCausalLM", {}),
+    ],
+)
+def test_weight_processing_keeps_split_projections_out(
+    architecture: str, overrides: dict[str, Any]
+):
+    """Processed gate/up or q/k/v leave the fused weight's storage, which must not expose it."""
+    raw, processed = (
+        build_bridge_from_module(
+            _tiny_hf_model(architecture, dict(_TINY_TEXT, **overrides), seed=seed),
+            architecture=architecture,
+            hf_config=getattr(transformers, architecture).config_class(
+                **_TINY_TEXT, **overrides, attn_implementation="eager"
+            ),
+        )
+        for seed in (0, 1)
+    )
+    before = set(processed.state_dict())
+    processed.enable_compatibility_mode()
+    saved = {key: value.clone() for key, value in processed.state_dict().items()}
+
+    added = set(saved) - before
+    assert before <= set(saved)
+    # Folding a norm can give a projection the bias it lacked; nothing else may appear.
+    assert all(key.endswith(".bias") for key in added), added
+    raw.load_state_dict({key: saved[key] for key in before}, strict=True)
+    for key, value in raw.state_dict().items():
+        assert torch.equal(value, saved[key]), f"{key} was not restored"
+
+
+def test_unmapped_keys_follow_the_mapped_component_and_the_hf_path():
+    """HF names below a component stay as they are, even ones a text block also uses."""
+    config = transformers.Qwen3VLConfig(
+        text_config=dict(
+            _TINY_TEXT,
+            head_dim=8,
+            rope_scaling=dict(rope_type="default", mrope_section=[2, 1, 1]),
+        ),
+        vision_config=dict(
+            depth=1,
+            hidden_size=16,
+            intermediate_size=24,
+            num_heads=2,
+            out_hidden_size=16,
+            patch_size=4,
+            deepstack_visual_indexes=[0],
+            num_position_embeddings=16,
+        ),
+    )
+    config._attn_implementation = "eager"
+    hf_model = transformers.Qwen3VLForConditionalGeneration(config)
+    vision_tower = {
+        key.removeprefix("model.visual.")
+        for key in hf_model.state_dict()
+        if key.startswith("model.visual.blocks.")
+    }
+    assert "blocks.0.attn.qkv.weight" in vision_tower
+    keys = build_bridge_from_module(
+        hf_model, architecture="Qwen3VLForConditionalGeneration", hf_config=config
+    ).state_dict()
+    assert {f"vision_encoder.{key}" for key in vision_tower} <= set(keys)
+
+
 def test_meta_model_state_dict_keeps_unmapped_weights():
     """Every meta tensor has data pointer 0, which must not read as shared storage."""
     overrides, unmapped_key = _UNMAPPED_WEIGHT_MODELS["MixtralForCausalLM"]
