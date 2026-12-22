@@ -42,6 +42,7 @@ def test_copy_demos_creates_generated_dir_when_absent(tmp_path, monkeypatch):
         "Exploratory_Analysis_Demo.ipynb",
         "Jacobian_Lens_Coordinate_Patch_Benchmark_Demo.ipynb",
         "Jacobian_Lens_Decomposition_Demo.ipynb",
+        "Jacobian_Scopes_Demo.ipynb",
         "Main_Demo.ipynb",
         "Natural_Language_Autoencoders_Demo.ipynb",
         "SVD_Circuits_Demo.ipynb",
