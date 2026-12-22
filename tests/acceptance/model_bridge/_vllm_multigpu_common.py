@@ -63,7 +63,10 @@ def _cpu_boot_kwargs(parallel_kwargs: dict) -> dict:
         "pipeline_parallel_size", 1
     )
     # vLLM's automatic binding wants one NUMA node per rank; split this host's cores instead.
-    cpus = sorted(os.sched_getaffinity(0))
+    if hasattr(os, "sched_getaffinity"):
+        cpus = sorted(os.sched_getaffinity(0))
+    else:  # macOS: no CPU affinity, so vLLM numbers all cores too and only the share counts
+        cpus = list(range(os.cpu_count() or ranks))
     share = len(cpus) // ranks
     os.environ["VLLM_CPU_OMP_THREADS_BIND"] = "|".join(
         ",".join(map(str, cpus[r * share : (r + 1) * share])) for r in range(ranks)

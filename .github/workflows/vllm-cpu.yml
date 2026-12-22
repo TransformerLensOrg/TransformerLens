@@ -12,8 +12,10 @@ on:
       - main
       - dev*
     paths:
-      - "transformer_lens/model_bridge/sources/vllm/**"
-      - "transformer_lens/model_bridge/remote_bridge.py"
+      # The driver imports the adapter registry, and through it most of the package.
+      - "transformer_lens/**"
+      - "tests/conftest.py"
+      - "tests/acceptance/conftest.py"
       - "tests/acceptance/model_bridge/*vllm*"
       - "tests/unit/model_bridge/test_vllm_driver.py"
       - "scripts/vllm_parity_report.py"
@@ -63,8 +65,11 @@ jobs:
           uv sync --no-default-groups --group dev
           # The [vllm] extra locks vLLM's CUDA build. Its x86 CPU wheel of the same version is a
           # GitHub release asset (not on PyPI) and pins torch==2.11.0+cpu from PyTorch's index.
-          uv pip install \
-            "vllm @ https://github.com/vllm-project/vllm/releases/download/v0.20.2/vllm-0.20.2+cpu-cp38-abi3-manylinux_2_35_x86_64.whl" \
+          # uv.lock fixes the other versions, except setuptools and intel-openmp: the wheel pins those.
+          uv export --quiet --frozen --no-default-groups --group dev --extra vllm --no-hashes \
+            --no-emit-project --no-emit-package setuptools -o "$RUNNER_TEMP/constraints.txt"
+          uv pip install --constraints "$RUNNER_TEMP/constraints.txt" \
+            "vllm @ https://github.com/vllm-project/vllm/releases/download/v0.20.2/vllm-0.20.2+cpu-cp38-abi3-manylinux_2_35_x86_64.whl#sha256=d5272bf68bd628d0fe0f13054c680e4c4e8993f99e85e523d3781a531598a325" \
             --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match
       - name: Check the vLLM CPU build loads
         # Fails here, not as silent skips later; prints which kernel library this CPU got.
