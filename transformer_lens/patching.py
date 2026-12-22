@@ -484,7 +484,12 @@ def generic_activation_patch(
         assert index_axis_names is not None
         number_of_heads = model.cfg.n_heads
         # For some models, the number of key value heads is not the same as the number of attention heads
-        if activation_name in ["k", "v"] and model.cfg.n_key_value_heads is not None:
+        # (use_attn_in gives every query head its own K and V)
+        if (
+            activation_name in ["k", "v"]
+            and model.cfg.n_key_value_heads is not None
+            and not getattr(model.cfg, "use_attn_in", False)
+        ):
             number_of_heads = model.cfg.n_key_value_heads
 
         # Get the max range for all possible axes

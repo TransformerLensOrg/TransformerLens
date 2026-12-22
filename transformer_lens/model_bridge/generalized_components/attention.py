@@ -815,11 +815,10 @@ class AttentionBridge(GeneralizedComponent):
         head h's copy sees every head's W rows, not just head h's. This routes
         head h's copy through head h's W slice only via a per-head einsum.
 
-        Fires `linear_bridge.hook_out` on the flat 3D tensor so the hook sees
-        the same shape as the default path and downstream code receives a
-        consistent 4D `[B, S, H, d_head]` regardless of whether the user's
-        hook modified the tensor (which would otherwise trigger the
-        `hook_conversion.revert` 4D→3D flatten).
+        ``n_heads`` counts the heads in the weight. Under grouped-query attention
+        `use_attn_in` forks one copy per query head, so K/V arrive with several
+        copies per weight head; each is projected on its own and the result has
+        one head per copy.
         """
         component = linear_bridge.original_component
         assert component is not None, "LinearBridge.original_component not set"
@@ -835,18 +834,29 @@ class AttentionBridge(GeneralizedComponent):
             n_heads=n_heads,
             d_head=d_head,
         )
-        out = torch.einsum("bshd,hde->bshe", input_4d, w3d)
+        copies = einops.rearrange(input_4d, "b s (h copy) d -> b s h copy d", h=n_heads)
+        out = torch.einsum("bshcd,hde->bshce", copies, w3d)
         if bias is not None:
-            b2d = einops.rearrange(bias, "(n_heads d_head) -> n_heads d_head", n_heads=n_heads)
-            assert isinstance(b2d, torch.Tensor)
-            out = out + b2d
-        # Flatten to 3D for hook_out (matches default-path shape); the
-        # hook_conversion reshapes to 4D for the user's fwd_hook, then reverts
-        # to 3D if the hook returned a modified tensor. Return 4D always.
-        b, s = out.shape[0], out.shape[1]
-        out_flat = out.reshape(b, s, n_heads * d_head)
-        out_flat = linear_bridge.hook_out(out_flat)
-        return out_flat.reshape(b, s, n_heads, d_head)
+            b3d = einops.rearrange(bias, "(n_heads d_head) -> n_heads 1 d_head", n_heads=n_heads)
+            assert isinstance(b3d, torch.Tensor)
+            out = out + b3d
+        out = out.flatten(2, 3)
+        # hook_conversion flattens an edited [B, S, n_heads, d_head] back to 3D.
+        return linear_bridge.hook_out(out).reshape(out.shape)
+
+    @staticmethod
+    def _expand_kv_to_query_heads(
+        k: torch.Tensor, v: torch.Tensor, n_heads: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Repeat K/V ``[batch, heads, pos, d_head]`` for each query head of their group.
+
+        K/V that already have one head per query head (`use_attn_in`) pass through.
+        """
+        n_rep = n_heads // k.shape[1]
+        if n_rep > 1:
+            k = k.repeat_interleave(n_rep, dim=1)
+            v = v.repeat_interleave(n_rep, dim=1)
+        return k, v
 
     def _compute_per_head_result(
         self,

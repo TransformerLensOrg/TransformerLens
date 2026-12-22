@@ -191,10 +191,7 @@ class JointQKVPositionEmbeddingsAttentionBridge(
         k, v = self._update_kv_cache(k, v, **kwargs)
 
         # GQA: expand K/V heads to match Q heads
-        if num_kv_heads != num_heads:
-            n_rep = num_heads // num_kv_heads
-            k = k.repeat_interleave(n_rep, dim=1)
-            v = v.repeat_interleave(n_rep, dim=1)
+        k, v = self._expand_kv_to_query_heads(k, v, num_heads)
 
         kv_seq_len = k.shape[-2]  # Includes cached positions
         attn_scores = torch.matmul(q, k.transpose(-2, -1)) * (head_dim ** (-0.5))
