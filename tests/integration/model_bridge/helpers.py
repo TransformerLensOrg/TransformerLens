@@ -1,6 +1,7 @@
 """Shared helpers for bridge integration tests."""
 
 import copy
+import json
 
 import torch
 
@@ -43,3 +44,26 @@ def assert_bridge_matches_hf(bridge, *args, atol: float = 1e-5, **kwargs) -> Non
     hf_logits = hf_out.logits if hasattr(hf_out, "logits") else hf_out
     max_diff = (bridge_out - hf_logits).abs().max().item()
     assert max_diff < atol, f"Bridge vs HF max diff = {max_diff}"
+
+
+def save_with_unusable_hub_code(model, path, arch_name) -> str:
+    """Save ``model`` as a Hub repo whose own modeling file raises on import.
+
+    The repo's config class is importable and shares the model's ``model_type``, so only
+    loading the modeling file fails.
+    """
+    model.save_pretrained(path)
+    config_file = path / "config.json"
+    config = json.loads(config_file.read_text())
+    config["architectures"] = [arch_name]
+    config["auto_map"] = {
+        "AutoConfig": "configuration_hub.HubConfig",
+        "AutoModelForCausalLM": f"modeling_hub.{arch_name}",
+    }
+    config_file.write_text(json.dumps(config))
+    (path / "configuration_hub.py").write_text(
+        "from transformers import PretrainedConfig\n\n\n"
+        f"class HubConfig(PretrainedConfig):\n    model_type = {config['model_type']!r}\n"
+    )
+    (path / "modeling_hub.py").write_text('raise ImportError("Hub modeling code was imported")\n')
+    return str(path)
