@@ -30,17 +30,21 @@ class TransformersDriver(DriverBase):
         self._adapter = adapter
 
     @cached_property
-    def _uses_cache_keyword(self) -> bool:
+    def _cache_keyword(self) -> str:
+        """The name under which the wrapped forward takes ``past_key_values``."""
         try:
             params = signature(self._model.forward).parameters
         except (TypeError, ValueError):
-            return False
-        cache = params.get("cache")
-        return (
-            cache is not None
-            and cache.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
-            and "past_key_values" not in params
-        )
+            return "past_key_values"
+        if "past_key_values" not in params:
+            for name in ("cache", "cache_params"):
+                param = params.get(name)
+                if param is not None and param.kind in (
+                    Parameter.POSITIONAL_OR_KEYWORD,
+                    Parameter.KEYWORD_ONLY,
+                ):
+                    return name
+        return "past_key_values"
 
     def forward(
         self,
@@ -71,9 +75,10 @@ class TransformersDriver(DriverBase):
                 "TransformersDriver.forward does not generate; use "
                 "bridge.generate() for multi-token decoding."
             )
-        # Recent HF models renamed the argument; the bridge's public name stays unchanged.
-        if "past_key_values" in kwargs and self._uses_cache_keyword:
-            kwargs.setdefault("cache", kwargs.pop("past_key_values"))
+        # Recent HF models renamed the argument, and pure SSMs before transformers 5.24 call it
+        # cache_params; the bridge's public name stays unchanged.
+        if "past_key_values" in kwargs and self._cache_keyword != "past_key_values":
+            kwargs.setdefault(self._cache_keyword, kwargs.pop("past_key_values"))
         if input_ids is not None:
             raw = self._model(input_ids, **kwargs)
         else:
@@ -118,4 +123,4 @@ class TransformersDriver(DriverBase):
         """Used by weight-processing paths that move the model to a different
         device. Non-torch drivers don't implement this."""
         self._model = value
-        self.__dict__.pop("_uses_cache_keyword", None)
+        self.__dict__.pop("_cache_keyword", None)
