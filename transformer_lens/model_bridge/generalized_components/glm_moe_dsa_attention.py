@@ -242,15 +242,19 @@ class GlmMoeDsaAttentionBridge(MLAAttentionBridge):
         index_mask = self.hook_dsa_mask(index_mask).unsqueeze(1)
         if _TOPK_ONLY_MASKING:
             # HF masks unselected keys with finfo.min, so a query with no selection stays finite.
-            attn_scores_mask = self._normalize_compatibility_mask_sentinel(
-                index_mask.clamp_min(torch.finfo(index_mask.dtype).min)
-            )
+            masked = torch.finfo(index_mask.dtype).min
+            attn_scores_mask = index_mask.clamp_min(masked)
             if attention_mask is not None:
                 # The selection is HF's only mask here, so an edit of it could reach later tokens
                 # and padding. A query with no selectable key (a padding token) keeps HF's row.
                 selectable = _selectable_keys(attention_mask, seq_length, total_len).unsqueeze(1)
                 outside = ~selectable & selectable.any(dim=-1, keepdim=True)
-                attn_scores_mask = attn_scores_mask.masked_fill(outside, float("-inf"))
+                attn_scores_mask = attn_scores_mask.masked_fill(outside, masked)
+                # Equal values share the attention evenly. If an edit left a query no key, only
+                # -inf keeps its attention inside the keys that it could select.
+                emptied = (attn_scores_mask == masked).all(dim=-1, keepdim=True)
+                attn_scores_mask = attn_scores_mask.masked_fill(outside & emptied, float("-inf"))
+            attn_scores_mask = self._normalize_compatibility_mask_sentinel(attn_scores_mask)
         elif attention_mask is not None and attention_mask.dim() == 4:
             # Only the score path needs the compat sentinel; the indexer mask above
             # feeds HF's own module and stays as HF built it.

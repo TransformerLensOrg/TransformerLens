@@ -1,6 +1,7 @@
 """Integration tests for the GLM-MoE-DSA architecture adapter."""
 
 import copy
+import importlib
 
 import pytest
 import torch
@@ -227,6 +228,10 @@ def _select_no_key(indices: torch.Tensor, hook) -> torch.Tensor:
     return torch.full_like(indices, -1)
 
 
+def _select_last_key(indices: torch.Tensor, hook) -> torch.Tensor:
+    return torch.full_like(indices, 5)
+
+
 def _open_mask(mask: torch.Tensor, hook) -> torch.Tensor:
     return torch.zeros_like(mask)
 
@@ -254,19 +259,24 @@ class TestGlmMoeDsaEditedSelection:
     PADDED_VISIBLE = CAUSAL & REAL[:, None, :] & REAL[:, :, None]
 
     @staticmethod
-    def _patterns(bridge: TransformerBridge, edit, tokens, layers=(0, 1, 2), **kwargs) -> dict:
-        hook_name = "hook_topk_indices" if "key" in edit.__name__ else "hook_dsa_mask"
-        patterns = {}
+    def _run(bridge: TransformerBridge, hook_name: str, tokens, edits=(), **kwargs) -> dict:
+        """The values at one attention hook of every layer."""
+        values = {}
 
-        def keep(pattern, hook):
-            patterns[hook.name] = pattern.detach().clone()
+        def keep(value, hook):
+            values[hook.name] = value.detach().clone()
 
-        hooks = [(f"blocks.{layer}.attn.{hook_name}", edit) for layer in layers]
-        hooks += [(f"blocks.{layer}.attn.hook_pattern", keep) for layer in range(3)]
+        hooks = [*edits, *((f"blocks.{layer}.attn.{hook_name}", keep) for layer in range(3))]
         with torch.no_grad(), bridge.hooks(fwd_hooks=hooks):
             bridge.original_model(tokens, **kwargs)
-        assert len(patterns) == 3
-        return patterns
+        assert len(values) == 3
+        return values
+
+    @classmethod
+    def _patterns(cls, bridge: TransformerBridge, edit, tokens, layers=(0, 1, 2), **kwargs) -> dict:
+        edited = "hook_topk_indices" if "key" in edit.__name__ else "hook_dsa_mask"
+        edits = [(f"blocks.{layer}.attn.{edited}", edit) for layer in layers]
+        return cls._run(bridge, "hook_pattern", tokens, edits, **kwargs)
 
     @staticmethod
     def _assert_inside(patterns: dict, visible: torch.Tensor) -> None:
@@ -284,6 +294,7 @@ class TestGlmMoeDsaEditedSelection:
             _select_every_key,
             _open_mask,
             pytest.param(_select_no_key, marks=needs_topk_only_masking),
+            pytest.param(_select_last_key, marks=needs_topk_only_masking),
             pytest.param(_close_mask, marks=needs_topk_only_masking),
         ],
     )
@@ -325,7 +336,9 @@ class TestGlmMoeDsaEditedSelection:
         self._assert_inside(patterns, visible)
 
     @needs_topk_only_masking
-    @pytest.mark.parametrize("edit", [_select_every_key, _select_no_key, _open_mask, _close_mask])
+    @pytest.mark.parametrize(
+        "edit", [_select_every_key, _select_no_key, _select_last_key, _open_mask, _close_mask]
+    )
     def test_packed_sequences(self, bridge: TransformerBridge, edit) -> None:
         patterns = self._patterns(
             bridge,
@@ -337,6 +350,66 @@ class TestGlmMoeDsaEditedSelection:
         )
         segment = torch.tensor([0, 0, 1, 1, 1, 1])
         self._assert_inside(patterns, (self.CAUSAL & (segment[:, None] == segment))[None])
+
+    @needs_topk_only_masking
+    @pytest.mark.parametrize("case", ["one_prompt", "left_padded", "static_cache", "packed"])
+    def test_an_unedited_forward_keeps_hfs_masked_scores(self, monkeypatch, case) -> None:
+        """Every key that HF masks holds HF's finfo.min, and no key holds -inf."""
+        bridge, hf_reference = tiny_glm_moe_dsa_bridge()
+        tokens, kwargs = torch.arange(1, 9)[None], {}
+        if case in ("left_padded", "static_cache"):
+            tokens, kwargs = LEFT_PADDED_TOKENS, dict(attention_mask=LEFT_PADDED_MASK)
+        elif case == "packed":
+            kwargs = dict(
+                position_ids=torch.tensor([[0, 1, 0, 1, 2, 3, 4, 5]]),
+                cu_seq_lens_q=torch.tensor([0, 2, 8], dtype=torch.int32),
+                use_cache=False,
+            )
+
+        def cache() -> dict:
+            if case != "static_cache":
+                return {}
+            return dict(cache=StaticCache(config=hf_reference.config, max_cache_len=10))
+
+        modeling = importlib.import_module(type(hf_reference).__module__)
+        build_mask, hf_masks = modeling.build_attention_mask_from_topk, []
+
+        def keep_mask(*args, **kwargs):
+            hf_masks.append(build_mask(*args, **kwargs))
+            return hf_masks[-1]
+
+        with monkeypatch.context() as patch, torch.no_grad():
+            patch.setattr(modeling, "build_attention_mask_from_topk", keep_mask)
+            hf_reference(tokens, **kwargs, **cache())
+        scores = self._run(bridge, "hook_attn_scores", tokens, **kwargs, **cache())
+
+        assert len(hf_masks) == len(scores)
+        for hf_mask, values in zip(hf_masks, scores.values()):
+            masked = torch.finfo(values.dtype).min
+            closed = (hf_mask == masked).expand_as(values)
+            assert closed.any()
+            assert (values[closed] == masked).all()
+            assert (values[~closed] > masked).all()
+
+    @needs_topk_only_masking
+    def test_only_an_emptied_query_gets_negative_infinity(self, bridge: TransformerBridge) -> None:
+        def close_query_4(mask: torch.Tensor, hook) -> torch.Tensor:
+            mask = mask.clone()
+            mask[:, 4] = -torch.inf
+            return mask
+
+        edits = [("blocks.0.attn.hook_dsa_mask", close_query_4)]
+        scores = self._run(
+            bridge,
+            "hook_attn_scores",
+            LEFT_PADDED_TOKENS,
+            edits,
+            attention_mask=LEFT_PADDED_MASK,
+        )
+        expected = torch.zeros(2, 6, 6, dtype=torch.bool)
+        expected[:, 4] = ~self.PADDED_VISIBLE[:, 4]
+        assert torch.equal(torch.isneginf(scores[SCORES]), expected[:, None].expand(2, 4, 6, 6))
+        assert not any(torch.isneginf(values).any() for values in list(scores.values())[1:])
 
     def test_an_emptied_selection_attends_to_nothing_in_compat_mode(
         self, tiny_glm_moe_dsa_bridge_compat: TransformerBridge
