@@ -1,6 +1,6 @@
 """Bridge for Mamba-style depthwise causal Conv1d (distinct from GPT-2's Conv1D linear)."""
 import contextlib
-import inspect
+import sys
 import threading
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, cast
 
@@ -91,6 +91,15 @@ class DepthwiseConv1DBridge(GeneralizedComponent):
                     f"original_component={type(self.original_component).__name__})"
                 )
         return f"DepthwiseConv1DBridge(name={self.name}, original_component=None)"
+
+
+def hf_forward_globals(hf_module: Any) -> Optional[Dict[str, Any]]:
+    """Read from the defining class: transformers 5.15 wraps forward without ``functools.wraps``."""
+    for cls in type(hf_module).__mro__:
+        if "forward" in vars(cls):
+            module = sys.modules.get(cls.__module__)
+            return vars(module) if module is not None else None
+    return None
 
 
 def _is_view_of(tensor: Any, param: torch.Tensor) -> bool:
@@ -209,8 +218,7 @@ def route_causal_conv1d(hf_module: Any, conv_attr: str) -> Iterator[None]:
     without the kernel package, and the kernel path calls it with keyword arguments).
     """
     conv = getattr(hf_module, conv_attr, None)
-    forward = getattr(type(hf_module), "forward", None)
-    namespace = getattr(inspect.unwrap(forward), "__globals__", None) if forward else None
+    namespace = hf_forward_globals(hf_module)
     conv_module = getattr(conv, "original_component", None)
     if (
         namespace is None
