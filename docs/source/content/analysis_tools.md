@@ -53,6 +53,11 @@ Evaluation mode and gradient recording are separate choices: `model.eval()` disa
 training behavior such as dropout; it does not disable autograd. Do not wrap a
 gradient-based analysis in `torch.no_grad()` or `torch.inference_mode()`.
 
+The [Jacobian Scopes demo](../generated/demos/Jacobian_Scopes_Demo.ipynb) uses two
+Bridge hooks and autograd to measure sensitivity to each input embedding. It compares
+a target logit, the final hidden-state norm and the projection of that state onto
+the principal Fisher direction.
+
 ## Read the output with the right interpretation
 
 ### DLA: contributions, not ablation effects
