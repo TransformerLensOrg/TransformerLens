@@ -179,6 +179,8 @@ _HF_PASSTHROUGH_ATTRS = [
     "scale_emb",
     "scale_depth",
     "dim_model_base",
+    # AFMoE (muP embedding scale)
+    "mup_enabled",
     # RWKV-7 (attention-free recurrent, generalized delta-rule time-mixing).
     # head_dim is intentionally omitted: it is a read-only alias of d_head on
     # TransformerBridgeConfig, so a passthrough setattr would raise.

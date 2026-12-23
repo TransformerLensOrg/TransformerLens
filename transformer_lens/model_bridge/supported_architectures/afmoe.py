@@ -35,8 +35,14 @@ class AfmoeArchitectureAdapter(ArchitectureAdapter):
             **self._qkvo_weight_conversions(),
         }
 
+        # HF multiplies the embeddings by sqrt(hidden_size) before block 0 when mup_enabled.
+        mup_enabled = getattr(self.cfg, "mup_enabled", False)
+        embedding_scale = self.cfg.d_model**0.5 if mup_enabled else 1.0
+
         self.component_mapping = {
-            "embed": EmbeddingBridge(name="model.embed_tokens"),
+            "embed": EmbeddingBridge(
+                name="model.embed_tokens", output_contribution_scale=embedding_scale
+            ),
             "blocks": BlockBridge(
                 name="model.layers",
                 submodules={
