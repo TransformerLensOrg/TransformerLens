@@ -112,6 +112,7 @@ def test_run_ending_on_save_every_boundary_saves_final_weights(tmp_path):
     for name, value in model.state_dict().items():
         assert torch.equal(saved[name], value)
 
+
 def test_train_forwards_attention_mask_when_present():
     tokens = torch.tensor([[1, 2, 3, 0], [4, 5, 0, 0]], dtype=torch.long)
     mask = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.long)
