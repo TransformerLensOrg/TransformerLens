@@ -8,7 +8,16 @@ guard tests against drift toward neighbouring (single-mixer) hybrid patterns.
 Structural-only: no weight load, no HF Hub access.
 """
 
+import copy
+
 import pytest
+import torch
+from transformers import (
+    FalconH1Config,
+    FalconH1ForCausalLM,
+    LlamaConfig,
+    LlamaForCausalLM,
+)
 
 from tests.unit.model_bridge.supported_architectures.helpers import (
     identity_rope,
@@ -32,6 +41,7 @@ from transformer_lens.model_bridge.generalized_components import (
     SSM2MixerBridge,
     UnembeddingBridge,
 )
+from transformer_lens.model_bridge.sources import build_bridge_from_module
 from transformer_lens.model_bridge.supported_architectures.falcon_h1 import (
     FalconH1ArchitectureAdapter,
 )
@@ -591,3 +601,107 @@ class TestFalconH1ScaledHookK:
         )
         assert bridge.hook_aliases.get("hook_k") == "k.hook_out"
         assert not isinstance(bridge.__dict__.get("_modules", {}).get("hook_k"), torch.nn.Module)
+
+
+HOOK_K = "blocks.1.attn.hook_k"
+K_HOOK_OUT = "blocks.1.attn.k.hook_out"
+TOKENS = torch.tensor([[3, 4, 5, 6], [9, 8, 7, 6]])
+
+
+def _tiny_model(config_class, model_class, **kwargs):
+    config = config_class(
+        vocab_size=16,
+        hidden_size=32,
+        intermediate_size=40,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=16,
+        attn_implementation="eager",
+        **kwargs,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        return model_class(config).eval()
+
+
+class TestFalconH1HookKByName:
+    """The same split through the name users pass to a whole bridge, where the
+    template's ``hook_k -> k.hook_out`` alias must not replace the scaled hook."""
+
+    @pytest.fixture(scope="class")
+    def hf_model(self):
+        return _tiny_model(
+            FalconH1Config,
+            FalconH1ForCausalLM,
+            key_multiplier=KEY_MULTIPLIER,
+            mamba_d_ssm=32,
+            mamba_n_heads=4,
+            mamba_d_head=8,
+            mamba_d_state=4,
+        )
+
+    @pytest.fixture(scope="class", params=["default", "compatibility_mode"])
+    def bridge(self, request, hf_model):
+        bridge = build_bridge_from_module(
+            copy.deepcopy(hf_model), "FalconH1ForCausalLM", hf_config=hf_model.config
+        )
+        if request.param == "compatibility_mode":
+            bridge.enable_compatibility_mode(disable_warnings=True, no_processing=True)
+        return bridge
+
+    @pytest.fixture(scope="class")
+    def raw_k(self, hf_model):
+        """k_proj's output in the second layer of the unbridged model, split per head."""
+        captured = []
+        k_proj = hf_model.model.layers[1].self_attn.k_proj
+        handle = k_proj.register_forward_hook(lambda module, args, out: captured.append(out))
+        with torch.no_grad():
+            hf_model(TOKENS)
+        handle.remove()
+        return captured[0].unflatten(-1, (2, 8))
+
+    def test_cache_holds_scaled_and_raw_k_under_their_own_names(self, bridge, raw_k) -> None:
+        with torch.no_grad():
+            _, cache = bridge.run_with_cache(TOKENS)
+            _, filtered = bridge.run_with_cache(TOKENS, names_filter=HOOK_K)
+
+        torch.testing.assert_close(cache[HOOK_K], raw_k * KEY_MULTIPLIER)
+        torch.testing.assert_close(cache[K_HOOK_OUT], raw_k)
+        torch.testing.assert_close(filtered[HOOK_K], raw_k * KEY_MULTIPLIER)
+
+    def test_run_with_hooks_reads_scaled_k(self, bridge, raw_k) -> None:
+        captured: dict = {}
+        with torch.no_grad():
+            bridge.run_with_hooks(
+                TOKENS, fwd_hooks=[(HOOK_K, lambda t, hook: captured.update(k=t.clone()))]
+            )
+
+        torch.testing.assert_close(captured["k"], raw_k * KEY_MULTIPLIER)
+
+    def test_value_written_by_name_reaches_the_rotation_unscaled(self, bridge, raw_k) -> None:
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(7)
+            written = torch.randn_like(raw_k)
+        captured: dict = {}
+        with torch.no_grad():
+            bridge.run_with_hooks(
+                TOKENS,
+                fwd_hooks=[
+                    (HOOK_K, lambda t, hook: written),
+                    (
+                        "blocks.1.attn.hook_rot_k",
+                        lambda t, hook: captured.update(rot_k=t.clone()),
+                    ),
+                ],
+            )
+
+        # RoPE rotates, so it keeps the length of every head's key and leaves position 0 as it is.
+        torch.testing.assert_close(captured["rot_k"].norm(dim=-1), written.norm(dim=-1))
+        torch.testing.assert_close(captured["rot_k"][:, 0], written[:, 0])
+
+    def test_unscaled_architectures_keep_the_alias_by_name(self) -> None:
+        llama = _tiny_model(LlamaConfig, LlamaForCausalLM)
+        bridge = build_bridge_from_module(llama, "LlamaForCausalLM", hf_config=llama.config)
+
+        assert bridge.hook_dict[HOOK_K] is bridge.blocks[1].attn.k.hook_out

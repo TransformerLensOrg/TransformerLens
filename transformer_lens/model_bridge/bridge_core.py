@@ -474,7 +474,11 @@ class BridgeCore:
             aliases_tuple = self._compute_hook_aliases_cached(
                 hook_names_tuple, component_aliases_tuple
             )
-            aliases = dict(aliases_tuple)
+            # Template aliases are defaults: a component that registered its own hook under
+            # an alias name (Falcon-H1's scaled hook_k) keeps it.
+            aliases = {
+                alias: target for alias, target in aliases_tuple if alias not in self._hook_registry
+            }
             aliases.update(self._collect_block_instance_aliases())
             return aliases
         return {}
