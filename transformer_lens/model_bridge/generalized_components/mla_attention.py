@@ -149,6 +149,11 @@ class MLAAttentionBridge(PositionEmbeddingHooksMixin, AttentionBridge):
         # MLA params lazy-initialized from HF module (bridge config lacks these fields)
         self._mla_params_initialized = False
 
+    def set_original_component(self, original_component: torch.nn.Module) -> None:
+        """Wire the HF module, whose forward hooks fire on this bridge."""
+        super().set_original_component(original_component)
+        self._share_forward_hooks(original_component)
+
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         """Reimplemented MLA forward with hooks at each computation stage.
 

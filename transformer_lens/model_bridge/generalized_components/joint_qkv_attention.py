@@ -343,6 +343,7 @@ class JointQKVAttentionBridge(AttentionBridge):
             original_component: The original attention layer to wrap
         """
         super().set_original_component(original_component)
+        self._share_forward_hooks(original_component)
 
         # Capture HF-specific attention flags for faithful reconstruction
         self._reorder_and_upcast_attn = getattr(

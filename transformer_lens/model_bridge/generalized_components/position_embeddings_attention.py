@@ -118,6 +118,7 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
     def set_original_component(self, component: torch.nn.Module) -> None:
         """Wire HF module, validate adapter declarations."""
         super().set_original_component(component)
+        self._share_forward_hooks(component)
         self._validate_submodule_declarations(component)
         self._qk_norm_phase = self._decide_qk_norm_phase(component)
         self._qk_norm_per_head = (

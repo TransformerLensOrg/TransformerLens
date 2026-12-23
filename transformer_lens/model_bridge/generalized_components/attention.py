@@ -189,6 +189,16 @@ class AttentionBridge(GeneralizedComponent):
         if layer_idx_raw is not None:
             self._layer_idx = int(layer_idx_raw)
 
+    def _share_forward_hooks(self, hf_attention: torch.nn.Module) -> None:
+        """Fire the HF module's forward hooks when this bridge runs.
+
+        For bridges whose forward never calls that module, so its hooks would never fire.
+        transformers records output_attentions with one.
+        """
+        self._forward_hooks = hf_attention._forward_hooks
+        self._forward_hooks_with_kwargs = hf_attention._forward_hooks_with_kwargs
+        self._forward_hooks_always_called = hf_attention._forward_hooks_always_called
+
     def _apply_ln1_per_head(self, x: torch.Tensor) -> torch.Tensor:
         """Apply ln1 to [B, S, H, D] with H folded into the batch. Identity if ln1 unwired.
 
