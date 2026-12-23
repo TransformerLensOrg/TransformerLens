@@ -26,6 +26,7 @@ N_NEW = 32
 # Of the model's 30 layers: the residual stream a quarter deep, an MLP output half way.
 ADD_HOOK = "blocks.7.hook_out"
 SUPPRESS_HOOK = "blocks.15.mlp.hook_out"
+FINAL_HOOK = "ln_final.hook_normalized"
 
 
 @pytest.fixture(scope="module")
@@ -53,6 +54,8 @@ def runs(bridges):
     _, love = hf.run_with_cache(hf.to_tokens("Love"))
     _, hate = hf.run_with_cache(hf.to_tokens("Hate"))
     steer = (love[ADD_HOOK][0, -1] - hate[ADD_HOOK][0, -1]).detach()
+    # Doubled, so that adding it after the final norm's weight instead gives other tokens.
+    steer_final = 2 * (love[FINAL_HOOK][0, -1] - hate[FINAL_HOOK][0, -1]).detach()
     return {
         "clean": ({}, []),
         "add": (
@@ -62,6 +65,10 @@ def runs(bridges):
         "suppress": (
             {SUPPRESS_HOOK: {"op": "suppress"}},
             [(SUPPRESS_HOOK, lambda t, hook: torch.zeros_like(t))],
+        ),
+        "ln_final": (
+            {FINAL_HOOK: {"op": "add", "value": steer_final}},
+            [(FINAL_HOOK, lambda t, hook: t + steer_final)],
         ),
     }
 
@@ -78,7 +85,7 @@ def _hf_generate(hf, tokens, fwd_hooks, **kwargs):
         )
 
 
-@pytest.mark.parametrize("run", ["clean", "add", "suppress"])
+@pytest.mark.parametrize("run", ["clean", "add", "suppress", "ln_final"])
 def test_steered_tokens_match_transformers(bridges, runs, run):
     hf, vllm_bridge = bridges
     spec, fwd_hooks = runs[run]

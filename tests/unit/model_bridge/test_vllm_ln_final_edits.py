@@ -79,7 +79,8 @@ class _Engine:
 
     def generate(self, prompts, sampling_params):
         self.norm_output = self._norm(self._norm_input)
-        return [SimpleNamespace(request_id="r0", outputs=[])]
+        completion = SimpleNamespace(token_ids=[5], logprobs=None)
+        return [SimpleNamespace(request_id="r0", outputs=[completion])]
 
 
 @pytest.fixture
@@ -149,8 +150,8 @@ def boot(monkeypatch):
     return _boot
 
 
-def _assert_same_edit(reference, driver, engine, spec, edit) -> None:
-    """The edited hook value and the norm's output (the unembedding's input) both agree."""
+def _reference_values(reference, edit) -> dict:
+    """The edited hook value and the final norm's output on the TransformerBridge."""
     seen = {}
 
     def keep(value, hook):
@@ -159,6 +160,13 @@ def _assert_same_edit(reference, driver, engine, spec, edit) -> None:
     hooks = [(HOOK, lambda value, hook: edit(value)), (HOOK, keep), ("ln_final.hook_out", keep)]
     with torch.no_grad():
         reference.run_with_hooks(TOKENS, fwd_hooks=hooks)
+    return seen
+
+
+def _assert_same_edit(reference, driver, engine, spec, edit) -> None:
+    """The edited hook value and the norm's output (the unembedding's input) both agree."""
+    seen = _reference_values(reference, edit)
+    with torch.no_grad():
         result = driver.forward(
             TOKENS, capture=(HOOK,), intervene={HOOK: spec}, return_logits=False
         )
@@ -173,6 +181,24 @@ def _assert_same_edit(reference, driver, engine, spec, edit) -> None:
 @pytest.mark.parametrize("spec,edit", EDITS)
 def test_edit_acts_on_the_value_the_hook_serves(boot, hf_config, spec, edit, enable_batching):
     _assert_same_edit(*boot(hf_config, enable_batching=enable_batching), spec, edit)
+
+
+@pytest.mark.parametrize("enable_batching", [False, True], ids=["compiled", "batched"])
+@pytest.mark.parametrize("hf_config", CONFIGS)
+def test_generation_edit_acts_on_the_value_the_hook_serves(boot, hf_config, enable_batching):
+    """A call for several tokens pushes its specs on its own path; the edit is the same."""
+    reference, driver, engine = boot(hf_config, enable_batching=enable_batching)
+    seen = _reference_values(reference, lambda x: x + 2.0)
+    with torch.no_grad():
+        driver.forward(
+            TOKENS,
+            intervene={HOOK: {"op": "add", "value": 2.0}},
+            max_new_tokens=2,
+            return_logits=False,
+        )
+    torch.testing.assert_close(
+        engine.norm_output, seen["ln_final.hook_out"][0], atol=1e-5, rtol=1e-5
+    )
 
 
 @pytest.mark.parametrize("hf_config", CONFIGS)

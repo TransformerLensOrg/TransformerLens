@@ -263,11 +263,12 @@ class VLLMDriver(DriverBase):
 
         from vllm.inputs import TokensPrompt
 
+        args = self._intervention_args(intervene_specs)
         if self._enable_batching:
             self._llm.collective_rpc("tl_reset_accumulators")
-            self._llm.collective_rpc("tl_set_batched_interventions", args=(intervene_specs,))
+            self._llm.collective_rpc("tl_set_batched_interventions", args=args)
         else:
-            self._llm.collective_rpc("tl_set_interventions", args=(intervene_specs,))
+            self._llm.collective_rpc("tl_set_interventions", args=args)
         outputs = self._llm.generate(
             prompts=[TokensPrompt(prompt_token_ids=ids_list)],
             sampling_params=self._sampling_params(max_new_tokens, None, options),
