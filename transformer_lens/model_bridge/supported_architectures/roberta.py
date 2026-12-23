@@ -3,7 +3,6 @@
 from typing import Any
 
 from transformer_lens.model_bridge.generalized_components import (
-    AttentionBridge,
     BlockBridge,
     EmbeddingBridge,
     LinearBridge,
@@ -14,6 +13,7 @@ from transformer_lens.model_bridge.generalized_components import (
 )
 from transformer_lens.model_bridge.supported_architectures.bert import (
     BertArchitectureAdapter,
+    _BertAttentionBridge,
 )
 
 
@@ -55,7 +55,7 @@ class RobertaArchitectureAdapter(BertArchitectureAdapter):
                         config=self.cfg,
                         use_native_layernorm_autograd=True,
                     ),
-                    "attn": AttentionBridge(
+                    "attn": _BertAttentionBridge(
                         name="attention",
                         config=self.cfg,
                         submodules={
