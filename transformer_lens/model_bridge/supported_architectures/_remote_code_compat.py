@@ -24,8 +24,10 @@ from types import ModuleType
 from typing import Any
 
 import torch
+import transformers
 import transformers.utils.import_utils as hf_import_utils
-from transformers import PreTrainedModel
+from packaging import version
+from transformers import CONFIG_MAPPING, PreTrainedModel
 from transformers.cache_utils import DynamicCache
 
 # Architectures whose prepare_loading force-imports the remote modeling file at
@@ -88,6 +90,22 @@ def force_import_remote_class(model_name: str, dotted_ref: str, **kwargs: Any) -
         return cls
     except Exception:
         return None
+
+
+def use_native_config(model_kwargs: dict[str, Any]) -> None:
+    """From transformers 5.25, load a remote-code checkpoint with transformers' own class.
+
+    For architectures that transformers has adopted and whose Hub code imports kernel helpers
+    that 5.25 removed or restricted (huggingface/transformers#47773). ``trust_remote_code=True``
+    gives a config of the Hub's class, whose ``auto_map`` selects the Hub's modeling code. This
+    puts the same values into transformers' config class, without the ``auto_map``.
+    """
+    config = model_kwargs.get("config")
+    if config is None or version.parse(transformers.__version__).release < (5, 25):
+        return
+    values = config.to_dict()
+    values.pop("auto_map", None)
+    model_kwargs["config"] = CONFIG_MAPPING[config.model_type].from_dict(values)
 
 
 def patch_init_weights_skip_loaded(cls: type[Any]) -> None:

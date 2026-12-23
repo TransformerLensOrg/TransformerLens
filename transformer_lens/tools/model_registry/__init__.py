@@ -16,6 +16,9 @@ Example usage:
     >>> models = api.get_architecture_models("GPT2LMHeadModel")  # doctest: +SKIP
 """
 
+import transformers
+from packaging import version
+
 from .exceptions import (
     ArchitectureNotSupportedError,
     DataNotLoadedError,
@@ -448,7 +451,6 @@ REMOTE_CODE_MODEL_PREFIXES: tuple[str, ...] = (
     "dvruette/",  # GiddForDiffusionLM — ships own modeling_gidd.py
     "inclusionAI/",  # LLaDA2MoeModelLM — ships own modeling_llada2_moe.py
     "kuleshov-group/",  # BD3LM — ships own custom modeling_d_dit.py
-    "LGAI-EXAONE/",  # ExaoneForCausalLM (EXAONE-3.x) — ships own modeling_exaone.py
     "LongSafari/",  # HyenaDNAForCausalLM — ships own modeling_hyena.py
     "microsoft/phi-2",
     "microsoft/phi-4",
@@ -457,7 +459,6 @@ REMOTE_CODE_MODEL_PREFIXES: tuple[str, ...] = (
     # MiniCPM3 is native in transformers and must not load with trust_remote_code.
     "openbmb/MiniCPM-",
     "openbmb/MiniCPM4",
-    "poolside/",  # LagunaForCausalLM — ships own modeling_laguna.py
     "Qwen/Qwen-",
     "Qwen/Qwen3-",
     "swiss-ai/Apertus-",
@@ -465,6 +466,12 @@ REMOTE_CODE_MODEL_PREFIXES: tuple[str, ...] = (
     "GSAI-ML/LLaDA",  # LLaDAModelLM — ships configuration_llada.py/modeling_llada.py
     "tomg-group-umd/huginn-",  # RavenForCausalLM — ships own raven_modeling_minimal.py
 )
+# Loaded with transformers' own classes from 5.25, where this Hub code no longer imports.
+if version.parse(transformers.__version__).release < (5, 25):
+    REMOTE_CODE_MODEL_PREFIXES += (
+        "LGAI-EXAONE/",  # ExaoneForCausalLM (EXAONE-3.x) — ships own modeling_exaone.py
+        "poolside/",  # LagunaForCausalLM — ships own modeling_laguna.py
+    )
 
 __all__ = [
     # Constants

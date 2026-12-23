@@ -94,7 +94,7 @@ Big-model adapter tests use `@pytest.mark.slow`, CI tier filters `-m "not slow"`
 | [`integration/model_bridge/test_pegasus_adapter.py`:16](integration/model_bridge/test_pegasus_adapter.py) | Pegasus-XSum 568M; distilled variants are asymmetric |
 | [`integration/model_bridge/test_ssm_real_weights.py`:27](integration/model_bridge/test_ssm_real_weights.py) | real SSM/recurrent-family checkpoints; fixture skips (never fails) when a checkpoint is unavailable |
 | [`integration/model_bridge/test_zamba2_adapter.py`:33](integration/model_bridge/test_zamba2_adapter.py) | Zamba2-1.2B |
-| [`integration/model_bridge/test_exaone_adapter.py`:18](integration/model_bridge/test_exaone_adapter.py) | EXAONE 2.4B; no working tiny mirror (hyper-accel/tiny-random-exaone ships stale remote code) |
+| [`integration/model_bridge/test_exaone_adapter.py`:21](integration/model_bridge/test_exaone_adapter.py) | EXAONE 2.4B; no working tiny mirror (hyper-accel/tiny-random-exaone ships stale remote code) |
 | [`integration/model_bridge/test_ouro_adapter.py`:35](integration/model_bridge/test_ouro_adapter.py) (skipif + `slow`) | ByteDance/Ouro-1.4B: 2.8GB download + ~11GB RAM |
 | [`integration/model_bridge/test_raven_adapter.py`:42](integration/model_bridge/test_raven_adapter.py) (skipif + `slow`) | huginn-0125: ~14GB download + ~28GB RAM |
 | [`integration/model_bridge/test_rwkv7_adapter.py`:36](integration/model_bridge/test_rwkv7_adapter.py) (skipif + `slow`; `importorskip("fla")` at :30) | rwkv7-0.1B-g1: remote code + flash-linear-attention dep |
@@ -164,6 +164,9 @@ now bound solely by the surviving
 | [`unit/model_bridge/supported_architectures/test_muse_glimmer_adapter.py`:8](unit/model_bridge/supported_architectures/test_muse_glimmer_adapter.py) (whole file) | `importorskip` | MuseGlimmer classes absent from installed transformers (needs >= 5.15; lock is 5.13) |
 | [`integration/test_weight_processing_integration.py`:279](integration/test_weight_processing_integration.py) | `skip` | Weight-processing edge case |
 | [`acceptance/model_bridge/compatibility/test_backward_hooks.py`:11](acceptance/model_bridge/compatibility/test_backward_hooks.py) | `skip` | Backward-hook compatibility |
+| [`integration/model_bridge/test_exaone_tiny.py`:48](integration/model_bridge/test_exaone_tiny.py) | `skipif` | EXAONE-3.x loaded with transformers' own class (needs >= 5.25; lock is 5.13) |
+| [`integration/model_bridge/test_laguna_adapter.py`:80](integration/model_bridge/test_laguna_adapter.py) | `skipif` | Laguna loaded with transformers' own class under `trust_remote_code` (needs >= 5.25; lock is 5.13) |
+| [`integration/model_bridge/test_exaone_adapter.py`:59](integration/model_bridge/test_exaone_adapter.py) (`TestExaoneHFDelegation`) | `skipif` | Module names of EXAONE-3.x's Hub code (transformers < 5.25 only) |
 
 **Un-skip:** debug the underlying issue and remove the marker. Each removal lands in a focused PR with a regression test.
 

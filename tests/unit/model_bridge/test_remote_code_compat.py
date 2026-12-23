@@ -13,7 +13,9 @@ from typing import Any
 import pytest
 import torch
 import torch.nn as nn
+from transformers import LlamaConfig, PretrainedConfig
 
+from transformer_lens.model_bridge.supported_architectures import _remote_code_compat
 from transformer_lens.model_bridge.supported_architectures._remote_code_compat import (
     accept_tie_weights_kwargs,
     backfill_is_torch_fx_available,
@@ -26,6 +28,7 @@ from transformer_lens.model_bridge.supported_architectures._remote_code_compat i
     patch_init_weights_skip_loaded,
     restore_default_rope_init,
     retie_weights_keys_v5,
+    use_native_config,
 )
 
 
@@ -532,3 +535,43 @@ class TestRestoreDefaultRopeInit:
             compute_default_rope_inv_freq
         )
         assert "default" not in ROPE_INIT_FUNCTIONS
+
+
+class TestUseNativeConfig:
+    @pytest.fixture
+    def model_kwargs(self) -> dict[str, Any]:
+        class HubConfig(PretrainedConfig):
+            model_type = "llama"
+
+        auto_map = {"AutoModelForCausalLM": "modeling_hub.HubForCausalLM"}
+        config = HubConfig(
+            hidden_size=48, num_attention_heads=4, output_attentions=True, auto_map=auto_map
+        )
+        return {"config": config, "revision": "abc"}
+
+    @pytest.mark.parametrize("release", ["5.25.0", "5.27.1"])
+    def test_values_move_to_the_transformers_class(
+        self, model_kwargs: dict[str, Any], monkeypatch: pytest.MonkeyPatch, release: str
+    ) -> None:
+        monkeypatch.setattr(_remote_code_compat.transformers, "__version__", release)
+        use_native_config(model_kwargs)
+        config = model_kwargs["config"]
+        assert type(config) is LlamaConfig
+        assert config.hidden_size == 48
+        assert config.output_attentions is True
+        assert not hasattr(config, "auto_map")
+        assert model_kwargs["revision"] == "abc"
+
+    def test_hub_config_is_kept_below_5_25(
+        self, model_kwargs: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(_remote_code_compat.transformers, "__version__", "5.24.1")
+        hub_config = model_kwargs["config"]
+        use_native_config(model_kwargs)
+        assert model_kwargs["config"] is hub_config
+
+    def test_missing_config_is_a_noop(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(_remote_code_compat.transformers, "__version__", "5.25.0")
+        model_kwargs: dict[str, Any] = {}
+        use_native_config(model_kwargs)
+        assert model_kwargs == {}

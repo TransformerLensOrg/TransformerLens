@@ -2,12 +2,15 @@
 
 Loads the real 2.4B checkpoint with trust_remote_code (no maintained tiny
 mirror exists — hyper-accel/tiny-random-exaone ships stale modeling code that
-crashes on current transformers). CI-gated for download cost; run locally
+crashes on current transformers). From transformers 5.25 that loads
+transformers' own class. CI-gated for download cost; run locally
 with HF_TOKEN sourced.
 """
 
 import pytest
 import torch
+import transformers
+from packaging import version
 
 from transformer_lens.model_bridge.bridge import TransformerBridge
 
@@ -53,6 +56,10 @@ class TestExaoneForwardEquivalence:
         assert max_diff < 1e-5, f"Bridge vs HF max diff = {max_diff}"
 
 
+@pytest.mark.skipif(
+    version.parse(transformers.__version__).release >= (5, 25),
+    reason="names of the Hub's modeling code, which is used below transformers 5.25",
+)
 class TestExaoneHFDelegation:
     def test_nested_attention_is_shared_wrapper(self, bridge):
         """The dotted attn.attention path replaces the outer block wrapper; the

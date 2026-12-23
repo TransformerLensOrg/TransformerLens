@@ -31,6 +31,9 @@ from transformer_lens.model_bridge.generalized_components import (
 from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
 )
+from transformer_lens.model_bridge.supported_architectures._remote_code_compat import (
+    use_native_config,
+)
 
 
 class LagunaArchitectureAdapter(ArchitectureAdapter):
@@ -99,7 +102,10 @@ class LagunaArchitectureAdapter(ArchitectureAdapter):
     def prepare_loading(self, model_name: str, model_kwargs: dict) -> None:
         """User-register Laguna's native conversion mapping so the per-expert->batched
         expert merge runs under remote code (transformers skips it for custom-code
-        modules, leaving the batched experts at random init)."""
+        modules, leaving the batched experts at random init). From transformers 5.25 the Hub's
+        modeling code raises on import, so the native class is used. It is not used earlier:
+        on 5.9 and 5.13 its rotary sizes depend on the string hash seed."""
+        use_native_config(model_kwargs)
         try:
             from transformers.conversion_mapping import (
                 USER_REGISTERED_MAPPINGS,

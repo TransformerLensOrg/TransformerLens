@@ -8,6 +8,8 @@ end-to-end parity lives in the CI-gated integration test.
 from types import SimpleNamespace
 
 import pytest
+import transformers
+from packaging import version
 
 from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.factories.architecture_adapter_factory import (
@@ -129,4 +131,5 @@ class TestExaoneRegistration:
     def test_verify_models_grants_remote_code_to_lgai(self):
         from transformer_lens.tools.model_registry import REMOTE_CODE_MODEL_PREFIXES
 
-        assert "LGAI-EXAONE/" in REMOTE_CODE_MODEL_PREFIXES
+        hub_code_imports = version.parse(transformers.__version__).release < (5, 25)
+        assert ("LGAI-EXAONE/" in REMOTE_CODE_MODEL_PREFIXES) is hub_code_imports

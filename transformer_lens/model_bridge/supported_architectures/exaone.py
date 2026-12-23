@@ -1,14 +1,17 @@
 """EXAONE architecture adapter.
 
 Supports LG AI Research's EXAONE-3.0 / 3.5 / Deep families
-(``ExaoneForCausalLM``, trust_remote_code checkpoints). Llama-style RMSNorm +
-RoPE + GQA + gated MLP under GPT-2-flavored module names: ``transformer.wte``,
-``transformer.h[i]``, ``transformer.ln_f``, and a double-nested attention
-(``attn.attention``). EXAONE-4.0 is a separate native-transformers
-architecture (Exaone4ForCausalLM) and is not covered here.
+(``ExaoneForCausalLM``). Llama-style RMSNorm + RoPE + GQA + gated MLP. The
+checkpoints' own code (``trust_remote_code``) has GPT-2-flavored module names:
+``transformer.wte``, ``transformer.h[i]``, ``transformer.ln_f``, and a
+double-nested attention (``attn.attention``). transformers 5.24 and later load
+the same checkpoints as ``LlamaForCausalLM``. EXAONE-4.0 is a separate
+native-transformers architecture (Exaone4ForCausalLM) and is not covered here.
 """
 
 from typing import Any
+
+from transformers import LlamaForCausalLM
 
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
@@ -19,6 +22,12 @@ from transformer_lens.model_bridge.generalized_components import (
     RMSNormalizationBridge,
     RotaryEmbeddingBridge,
     UnembeddingBridge,
+)
+from transformer_lens.model_bridge.supported_architectures._remote_code_compat import (
+    use_native_config,
+)
+from transformer_lens.model_bridge.supported_architectures.llama import (
+    LlamaArchitectureAdapter,
 )
 
 
@@ -76,11 +85,24 @@ class ExaoneArchitectureAdapter(ArchitectureAdapter):
             "unembed": UnembeddingBridge(name="lm_head", config=self.cfg),
         }
 
+    def prepare_loading(self, model_name: str, model_kwargs: dict) -> None:
+        """The Hub's modeling code imports ``use_kernel_func_from_hub``, which transformers 5.25
+        removed."""
+        use_native_config(model_kwargs)
+        super().prepare_loading(model_name, model_kwargs)
+
     def prepare_model(self, hf_model: Any) -> Any:
-        """Shim the EXAONE-3.x remote module for transformers >= 5.13, which renamed
+        """Map the Llama module names when transformers loaded the model as Llama. Otherwise
+        shim the EXAONE-3.x remote module for transformers >= 5.13, which renamed
         create_causal_mask's ``input_embeds`` kwarg to ``inputs_embeds``."""
         result = super().prepare_model(hf_model)
         model = result if result is not None else hf_model
+
+        if isinstance(model, LlamaForCausalLM):
+            self.component_mapping = LlamaArchitectureAdapter(self.cfg).component_mapping
+            self._testing_lm_attr = "model"
+            self._testing_rotary_attr = "rotary_emb"
+            return result
 
         import sys
 
