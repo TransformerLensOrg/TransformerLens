@@ -92,6 +92,8 @@ def _spearman_top_union(tl_logits: torch.Tensor, oracle_logits: torch.Tensor, k:
 def oracle_package():
     """Return oracle symbols; skips if the pinned package is not installed.
 
+    The test names this fixture first so that the skip comes before Gemma boots.
+
     Install out-of-band before running:
         uv pip install {ORACLE_PKG}
     Or let .github/workflows/oracle-parity.yml handle it in CI.
@@ -149,7 +151,7 @@ def oracle_lens_and_model(oracle_package, gemma_bridge):
 
 
 @pytest.mark.slow
-def test_jacobian_lens_oracle_parity(tl_lens, oracle_lens_and_model, gemma_bridge):
+def test_jacobian_lens_oracle_parity(oracle_package, tl_lens, oracle_lens_and_model, gemma_bridge):
     """TL JacobianLens readouts match the anthropics oracle within #1539 tolerances.
 
     Checks all 75 (5 prompts × 15 layers) layer x prompt cells:

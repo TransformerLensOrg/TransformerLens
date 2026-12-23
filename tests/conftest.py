@@ -32,17 +32,22 @@ def cleanup_memory():
         torch.mps.empty_cache()
 
 
-@pytest.hookimpl(trylast=True)
-def pytest_runtest_teardown(item, nextitem):
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(item, nextitem):
     """Full collection only at class and module boundaries: a class-scoped autouse
-    fixture re-runs per test for module-level functions, which is most of the suite."""
+    fixture re-runs per test for module-level functions, which is most of the suite.
+
+    Runs around the whole protocol because pytest drops ``item.funcargs`` after the
+    teardown hooks. A collection inside teardown still finds a finished module's model
+    in there, and the next module then boots its own model beside it."""
+    result = yield
     if (
-        nextitem is not None
-        and getattr(nextitem, "cls", None) is getattr(item, "cls", None)
-        and getattr(nextitem, "module", None) is getattr(item, "module", None)
+        nextitem is None
+        or getattr(nextitem, "cls", None) is not getattr(item, "cls", None)
+        or getattr(nextitem, "module", None) is not getattr(item, "module", None)
     ):
-        return
-    gc.collect()
+        gc.collect()
+    return result
 
 
 # Configure pytest to be more memory-efficient
