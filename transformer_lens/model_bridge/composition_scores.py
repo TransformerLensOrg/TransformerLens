@@ -87,6 +87,46 @@ class CompositionScores:
             return self.scores != other.scores
         return self.scores != other
 
+    # Python looks operators up on the type, so __getattr__ never sees them.
+    def __len__(self) -> int:
+        return len(self.scores)
+
+    def __neg__(self):
+        return -self.scores
+
+    def __abs__(self):
+        return abs(self.scores)
+
+    def __add__(self, other):
+        return self.scores + other
+
+    def __radd__(self, other):
+        return other + self.scores
+
+    def __sub__(self, other):
+        return self.scores - other
+
+    def __rsub__(self, other):
+        return other - self.scores
+
+    def __mul__(self, other):
+        return self.scores * other
+
+    def __rmul__(self, other):
+        return other * self.scores
+
+    def __truediv__(self, other):
+        return self.scores / other
+
+    def __rtruediv__(self, other):
+        return other / self.scores
+
+    def __pow__(self, other):
+        return self.scores**other
+
+    def __rpow__(self, other):
+        return other**self.scores
+
     def __repr__(self) -> str:
         return (
             f"CompositionScores(shape={self.shape}, "

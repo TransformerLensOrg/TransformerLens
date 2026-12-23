@@ -15,8 +15,14 @@ from jaxtyping import Float, Int
 
 def to_numpy(tensor):
     """
-    Helper function to convert a tensor to a numpy array. Also works on lists, tuples, and numpy arrays.
+    Helper function to convert a tensor to a numpy array. Also works on lists, tuples, numpy arrays,
+    and ``CompositionScores``.
     """
+    # Imported here because model_bridge imports the utilities package.
+    from transformer_lens.model_bridge.composition_scores import CompositionScores
+
+    if isinstance(tensor, CompositionScores):
+        tensor = tensor.scores
     if isinstance(tensor, np.ndarray):
         return tensor
     elif isinstance(tensor, (list, tuple)):
