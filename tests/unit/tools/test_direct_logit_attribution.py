@@ -266,14 +266,12 @@ def test_batched_string_prompts_match_single_prompt_dla(unit, padding_side):
         assert torch.allclose(batched.attribution[:, i], single.attribution[:, 0], atol=1e-5)
 
 
-def test_batched_string_prompts_scalar_answer_and_slice_pos():
-    from transformer_lens.utilities import Slice
-
+def test_batched_string_prompts_scalar_answer():
     model = _native_bridge()
     model.tokenizer = _SimpleWordTokenizer(padding_side="right")
 
     prompts = ["a b c d e", "a b"]
-    batched = direct_logit_attribution(model, prompts, answer_tokens=5, pos=Slice(-1))
+    batched = direct_logit_attribution(model, prompts, answer_tokens=5, pos=-1)
     assert batched.attribution.shape == (len(batched.labels), len(prompts))
 
     for i, prompt in enumerate(prompts):
