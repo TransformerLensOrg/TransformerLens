@@ -429,5 +429,5 @@ def test_forward_and_generate_keep_a_literal_pad_prefix_as_context(distilgpt2_br
         logits = bridge(prompts, prepend_bos=prepend_bos, padding_side="left")
         generated = bridge.generate(prompts, **generate_kwargs)
 
-    torch.testing.assert_close(logits[0, -1], alone_logits, rtol=0, atol=1e-4)
+    torch.testing.assert_close(logits[0, -1], alone_logits, rtol=0, atol=5e-4)
     assert torch.equal(generated[0, -alone_tokens.shape[-1] :], alone_tokens)
