@@ -107,12 +107,13 @@ class TestFlorence2Generation:
         img = Image.new("RGB", (256, 256), "white")
         ImageDraw.Draw(img).rectangle([60, 60, 200, 200], fill="red")
         inputs = proc(text="<CAPTION>", images=img, return_tensors="pt")
-        with torch.no_grad():
-            out = florence2_bridge.original_model.generate(
-                input_ids=inputs["input_ids"],
-                pixel_values=inputs["pixel_values"],
-                max_new_tokens=20,
-                do_sample=False,
-            )
+        out = florence2_bridge.generate(
+            inputs["input_ids"],
+            pixel_values=inputs["pixel_values"],
+            max_new_tokens=20,
+            do_sample=False,
+            return_type="tokens",
+            verbose=False,
+        )
         caption = proc.batch_decode(out, skip_special_tokens=True)[0]
         assert "red" in caption.lower(), caption
