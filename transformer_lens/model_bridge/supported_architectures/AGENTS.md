@@ -68,6 +68,7 @@ Optional overrides on the class:
 - `preprocess_weights()` — pre-load weight transforms (e.g. Gemma embedding scaling, Cohere `logit_scale` fold). See [When to override `preprocess_weights`](#when-to-override-preprocess_weights).
 - `applicable_phases` — subset of `[1, 2, 3, 4, 7, 8]` (default `[1, 2, 3, 4]`); see [tools/model_registry/AGENTS.md](../../tools/model_registry/AGENTS.md) for what each phase tests
 - `supports_generation` — set `False` for encoder-only models (BERT, HuBERT)
+- `supports_fold_final_ln` — with `supports_fold_ln = False`, set `True` if nothing but the unembedding reads `ln_final`'s output (OLMo 2, GLM, Nemotron). `fold_ln` then still folds `ln_final` into `W_U`, which `direct_logit_attribution` needs; without it, DLA refuses the model. Keep it `False` if the model reads `ln_final` anywhere else (Ouro and Raven feed it back into their recurrence).
 
 ---
 
@@ -187,6 +188,8 @@ def postprocess_weights(self, bridge: Any) -> None:
 - `value_output_pairs`: each attention's value and output linears.
 
 It is exact only when every read of a residual stream goes through a LayerNorm, so post-LN members (BART, Marian) must not declare one. [`whisper.py`](whisper.py) is the reference implementation; pin it with a tiny `from_config` test asserting logits match HF up to a per-position constant after `enable_compatibility_mode()`.
+
+Vision encoders declare one too ([`vit.py`](vit.py)): the walk centers a token table (`embed.weight`) and folds `ln_final` into `unembed`, but a patch embedding has no table and a bare encoder no unembedding. Their attentions are the `blocks.{i}.attn` that `refactor_factored_attn_matrices` walks, so the layout sets `refactor_attention=True`; the embeddings are not in the state dict, so `postprocess_weights()` centers them on the module.
 
 ---
 

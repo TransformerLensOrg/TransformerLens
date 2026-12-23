@@ -6,7 +6,11 @@ from torch import nn
 
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.HookedRootModule import HookedRootModule
-from transformer_lens.utilities import ActivationQuantiles, band_ablation_hook
+from transformer_lens.utilities import (
+    ActivationQuantiles,
+    activation_quantiles,
+    band_ablation_hook,
+)
 from transformer_lens.utilities.activation_quantiles import _comparison_dtype
 
 
@@ -50,6 +54,43 @@ def test_sampling_bounds_memory_keeps_real_rows_and_an_exact_mean():
     matches = (sample[:, None, :] == rows[None, :, :]).all(-1)
     assert (matches.sum(1) == 1).all() and matches.any(0).sum() == 500
     torch.testing.assert_close(stats.mean, rows.mean(0), rtol=1e-5, atol=1e-6)
+
+
+def test_mean_matches_wide_reduction_across_batch_partitions():
+    rows = torch.tensor([[16777216.0], [1.0], [-16777216.0]], dtype=torch.float32)
+    expected = rows.mean(0, dtype=torch.float64).float()
+    for batch_size in (1, len(rows)):
+        stats = ActivationQuantiles(max_samples=1)
+        for batch in rows.split(batch_size):
+            stats.update(batch)
+        torch.testing.assert_close(stats.mean, expected)
+
+
+def test_mean_stays_finite_when_the_batch_sum_exceeds_float32():
+    stats = ActivationQuantiles(max_samples=1)
+    rows = torch.full((2, 1), 2e38, dtype=torch.float32)
+    stats.update(rows)
+    torch.testing.assert_close(stats.mean, rows[0])
+
+
+def test_mean_bounds_float64_reductions(monkeypatch):
+    rows = torch.tensor([[16777216.0, 2e38], [1.0, 2e38], [-16777216.0, 2e38]])
+    expected = rows.mean(dim=0, dtype=torch.float64).float()
+    monkeypatch.setattr(activation_quantiles, "_SUM_CHUNK_ELEMENTS", 4)
+    sizes = []
+    original_sum = torch.Tensor.sum
+
+    def record_sum(tensor, *args, **kwargs):
+        if kwargs.get("dtype") == torch.float64:
+            sizes.append(tensor.numel())
+        return original_sum(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "sum", record_sum)
+    stats = ActivationQuantiles(max_samples=1)
+    stats.update(rows)
+
+    assert sizes == [4, 2]
+    torch.testing.assert_close(stats.mean, expected)
 
 
 def test_sample_is_uniform_over_the_stream():

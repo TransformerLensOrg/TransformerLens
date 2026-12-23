@@ -53,12 +53,15 @@ class ResidualLayout:
         residual_writers: Linears whose output is added to a residual stream.
         embedding_writers: Embedding tables whose rows are added to a residual stream.
         value_output_pairs: ``(value, output)`` linears of each attention.
+        refactor_attention: Whether ``refactor_factored_attn_matrices`` runs. It walks
+            ``blocks.{i}.attn.{q,k,v,o}``, so set it only when those are every attention.
     """
 
     norm_readers: Dict[str, list[str]]
     residual_writers: list[str] = field(default_factory=list)
     embedding_writers: list[str] = field(default_factory=list)
     value_output_pairs: list[tuple[str, str]] = field(default_factory=list)
+    refactor_attention: bool = False
 
 
 class ArchitectureAdapter:
@@ -127,6 +130,11 @@ class ArchitectureAdapter:
     # name within a block -> reason. Weight processing warns about each one.
     fold_ln_unfolded_norms: Dict[str, str] = {}
 
+    # With supports_fold_ln = False, whether fold_ln still folds ln_final into the
+    # unembedding. Only safe if nothing but the unembedding reads ln_final's output
+    # (Ouro and Raven also feed it back into their recurrence).
+    supports_fold_final_ln: bool = False
+
     # Whether run_with_cache should request attention tensors from Hugging Face.
     # Set False when an adapter reconstructs those tensors but the HF wrapper
     # rejects output_attentions=True.
@@ -160,7 +168,9 @@ class ArchitectureAdapter:
         self.component_mapping: ComponentMapping | None = None
         self.weight_processing_conversions: Dict[str, ParamProcessingConversion | str] | None = None
         self.uses_split_attention: bool = getattr(cfg, "uses_split_attention", False)
+        self._center_unembed_requested: bool = True
         self._fold_ln_requested: bool = True
+        self._center_writing_weights_requested: bool = True
         # State-dict keys of weights stored [in, out] (Conv1D), set before weight processing.
         self._in_out_weight_keys: set[str] = set()
         self._merge_default_config()

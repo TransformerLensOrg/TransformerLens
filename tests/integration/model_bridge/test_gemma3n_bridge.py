@@ -73,8 +73,10 @@ def test_svd_w_in_uses_hf_ln2_scale(bridge):
     interpreter = SVDInterpreter(bridge)
     for layer in range(bridge.cfg.n_layers):
         hf_ln2 = bridge.blocks[layer].ln2.original_component
+        # huggingface/transformers#50523 renamed Gemma3nRMSNorm.eps to variance_epsilon.
+        eps = hf_ln2.variance_epsilon if hasattr(hf_ln2, "variance_epsilon") else hf_ln2.eps
         x = torch.randn(8, bridge.cfg.d_model)
-        x_hat = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + hf_ln2.eps)
+        x_hat = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
         with torch.no_grad():
             scale = (hf_ln2(x) / x_hat).mean(0)
         expected = interpreter.params[f"blocks.{layer}.mlp.W_in"].T * scale

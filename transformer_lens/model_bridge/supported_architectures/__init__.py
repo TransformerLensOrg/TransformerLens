@@ -36,6 +36,9 @@ from transformer_lens.model_bridge.supported_architectures.deepseek_v3 import (
 from transformer_lens.model_bridge.supported_architectures.deepseek_v4 import (
     DeepSeekV4ArchitectureAdapter,
 )
+from transformer_lens.model_bridge.supported_architectures.dinov2 import (
+    Dinov2ArchitectureAdapter,
+)
 from transformer_lens.model_bridge.supported_architectures.dream import DreamArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.emu3 import Emu3ArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.ernie4_5 import (
@@ -303,6 +306,9 @@ from transformer_lens.model_bridge.supported_architectures.rwkv7 import RWKV7Arc
 from transformer_lens.model_bridge.supported_architectures.seed_oss import (
     SeedOssArchitectureAdapter,
 )
+from transformer_lens.model_bridge.supported_architectures.siglip import (
+    SiglipArchitectureAdapter,
+)
 from transformer_lens.model_bridge.supported_architectures.smollm3 import SmolLM3ArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.stablelm import (
     StableLmArchitectureAdapter,
@@ -351,6 +357,7 @@ __all__ = [
     "DeepSeekV2ArchitectureAdapter",
     "DeepSeekV3ArchitectureAdapter",
     "DeepSeekV4ArchitectureAdapter",
+    "Dinov2ArchitectureAdapter",
     "DreamArchitectureAdapter",
     "Emu3ArchitectureAdapter",
     "Ernie4_5ArchitectureAdapter",
@@ -466,6 +473,7 @@ __all__ = [
     "RobertaArchitectureAdapter",
     "RWKV7ArchitectureAdapter",
     "SeedOssArchitectureAdapter",
+    "SiglipArchitectureAdapter",
     "SmolLM3ArchitectureAdapter",
     "StableLmArchitectureAdapter",
     "SwitchTransformersArchitectureAdapter",

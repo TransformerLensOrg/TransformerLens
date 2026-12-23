@@ -21,6 +21,10 @@ from transformer_lens.model_bridge.generalized_components.ssm_mixer import (
 # Large enough that RMS applied twice is far from RMS applied once.
 RMS_EPS = 0.5
 
+# transformers 5.15 dropped the module-level ``rms_forward``; from then on the installed
+# mixer applies the RMS through its ``dt_layernorm`` / ``b_layernorm`` / ``c_layernorm``.
+_HAS_RMS_FORWARD = hasattr(modeling_falcon_mamba, "rms_forward")
+
 
 class _WeightlessRMSNorm(torch.nn.Module):
     """Copy of transformers 5.15's ``FalconMambaWeightlessRMSNorm``."""
@@ -76,14 +80,18 @@ def test_eager_scan_matches_the_fused_path_with_norm_modules(monkeypatch) -> Non
     with torch.no_grad():
         eager = bridge(x)
         once = reference(x)
-        rms_forward = modeling_falcon_mamba.rms_forward
-        monkeypatch.setattr(
-            modeling_falcon_mamba,
-            "rms_forward",
-            lambda h, variance_epsilon: rms_forward(
-                rms_forward(h, variance_epsilon), variance_epsilon
-            ),
-        )
+        if _HAS_RMS_FORWARD:
+            rms_forward = modeling_falcon_mamba.rms_forward
+            monkeypatch.setattr(
+                modeling_falcon_mamba,
+                "rms_forward",
+                lambda h, variance_epsilon: rms_forward(
+                    rms_forward(h, variance_epsilon), variance_epsilon
+                ),
+            )
+        else:
+            for norm in (reference.dt_layernorm, reference.b_layernorm, reference.c_layernorm):
+                monkeypatch.setattr(norm, "forward", lambda h, f=norm.forward: f(f(h)))
         twice = reference(x)
 
     assert _rel(twice, once) > 1e-3

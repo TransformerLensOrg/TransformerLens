@@ -100,7 +100,10 @@ Big-model adapter tests use `@pytest.mark.slow`, CI tier filters `-m "not slow"`
 | [`integration/model_bridge/test_raven_adapter.py`:42](integration/model_bridge/test_raven_adapter.py) (skipif + `slow`) | huginn-0125: ~14GB download + ~28GB RAM |
 | [`integration/model_bridge/test_rwkv7_adapter.py`:36](integration/model_bridge/test_rwkv7_adapter.py) (skipif + `slow`; `importorskip("fla")` at :30) | rwkv7-0.1B-g1: remote code + flash-linear-attention dep |
 | [`integration/model_bridge/test_bridge_vs_hf_roberta_parity.py`:23](integration/model_bridge/test_bridge_vs_hf_roberta_parity.py) | distilroberta-base 82M; not in the CI cache allowlist (test_roberta_tiny.py keeps the same surfaces in CI on random weights) |
+| [`integration/model_bridge/test_vit_adapter.py`:341](integration/model_bridge/test_vit_adapter.py) (`TestDeiTWithTeacherBridge` only) | deit-small-distilled-patch16-224 22M; not in the CI cache allowlist (`TestDeiTWithTeacherTiny` in the same file keeps the same surfaces in CI on random weights) |
 | [`integration/model_bridge/test_whisper_adapter.py`:18](integration/model_bridge/test_whisper_adapter.py) | whisper-tiny 39M; not in the CI cache allowlist (test_whisper_tiny.py keeps the same surfaces in CI on random weights) |
+| [`integration/model_bridge/test_dinov2_adapter.py`:13](integration/model_bridge/test_dinov2_adapter.py) | dinov2-small and dinov2-with-registers-small, 22M each; not in the CI cache allowlist (test_dinov2_tiny.py keeps the same surfaces in CI on random weights) |
+| [`integration/model_bridge/test_siglip_adapter.py`:9](integration/model_bridge/test_siglip_adapter.py) | Gender-Classifier-Mini and siglip-base-patch16-224 (as SiglipVisionModel), 93M each; not in the CI cache allowlist (test_siglip_tiny.py keeps the same surfaces in CI on random weights) |
 | [`integration/test_jacobian_lens_kurtosis.py`](integration/test_jacobian_lens_kurtosis.py) | Qwen3.5-0.8B (~1.6GB) + lens artifacts + wikitext validation split; CPU-feasible (#1539 Tier-1) |
 
 **Un-skip:** locally with `HF_TOKEN` sourced (slow-marked files: run the file directly or `-m slow`).
@@ -159,8 +162,6 @@ now bound solely by the surviving
 | [`unit/model_bridge/test_architecture_adapter.py`:453](unit/model_bridge/test_architecture_adapter.py) | `skip` | SoLU-style weight-processing paths (adapter under test is Gemma3, which has no `mlp.ln`) |
 | [`unit/model_bridge/test_bridge_cross_run_qkv_patching.py`:138,142](unit/model_bridge/test_bridge_cross_run_qkv_patching.py) | `skipif`/`xfail` | Bridge↔HT patching parity |
 | [`unit/model_bridge/test_hook_alias_resolution.py`:90](unit/model_bridge/test_hook_alias_resolution.py) | `xfail(strict=True)` per-arch | Hook-alias gaps |
-| [`unit/model_bridge/supported_architectures/test_qwen3_5_adapter.py`:448,464,494,514,605,700,805,947,1133](unit/model_bridge/supported_architectures/test_qwen3_5_adapter.py) | `skipif` ×9 | Qwen3_5 classes absent from installed transformers |
-| [`unit/model_bridge/supported_architectures/test_qwen3_next_adapter.py`:397](unit/model_bridge/supported_architectures/test_qwen3_next_adapter.py) | `skipif` | Qwen3NextForCausalLM absent from installed transformers |
 | [`unit/model_bridge/supported_architectures/test_muse_glimmer_adapter.py`:8](unit/model_bridge/supported_architectures/test_muse_glimmer_adapter.py) (whole file) | `importorskip` | MuseGlimmer classes absent from installed transformers (needs >= 5.15; lock is 5.13) |
 | [`integration/test_weight_processing_integration.py`:279](integration/test_weight_processing_integration.py) | `skip` | Weight-processing edge case |
 | [`acceptance/model_bridge/compatibility/test_backward_hooks.py`:11](acceptance/model_bridge/compatibility/test_backward_hooks.py) | `skip` | Backward-hook compatibility |

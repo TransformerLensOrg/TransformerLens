@@ -352,7 +352,7 @@ class TestFalconALiBiCachedGeneration:
 
         from transformer_lens.model_bridge.sources import build_bridge_from_module
 
-        torch.manual_seed(4)
+        torch.manual_seed(0)
         # falcon-rw layout: ALiBi + sequential block; eager to match the
         # bridge's reimplemented attention path.
         hf_config = FalconConfig(
@@ -368,22 +368,40 @@ class TestFalconALiBiCachedGeneration:
         )
         hf_model = FalconForCausalLM(hf_config).eval()
         with torch.no_grad():
-            # Wide weights so that ignoring the cached tokens changes the generated ids.
+            # Wide weights so that the prompt moves every later logit far beyond rounding.
             for param in hf_model.parameters():
                 param.add_(0.3 * torch.randn_like(param))
         # The bridge wraps the modules of the model it is given, so keep an untouched reference.
         reference = copy.deepcopy(hf_model)
         tokens = torch.randint(3, 60, (2, 5))
-        with torch.no_grad():
-            expected = reference.generate(tokens, max_new_tokens=6, do_sample=False, pad_token_id=0)
-            bridge = build_bridge_from_module(
-                hf_model, architecture="FalconForCausalLM", hf_config=hf_config
+        prompt_len = tokens.shape[1]
+        bridge = build_bridge_from_module(
+            hf_model, architecture="FalconForCausalLM", hf_config=hf_config
+        )
+
+        def step_logits(fed: torch.Tensor) -> torch.Tensor:
+            """HF's logits for each generated token, from one uncached pass over ``fed``."""
+            with torch.no_grad():
+                return reference(fed, use_cache=False).logits[:, prompt_len - 1 :]
+
+        for use_past_kv_cache in (True, False):
+            out = bridge.generate(
+                tokens,
+                max_new_tokens=6,
+                do_sample=False,
+                stop_at_eos=False,
+                use_past_kv_cache=use_past_kv_cache,
+                output_logits=True,
+                verbose=False,
             )
-            kwargs = dict(max_new_tokens=6, do_sample=False, stop_at_eos=False, verbose=False)
-            cached = bridge.generate(tokens, use_past_kv_cache=True, **kwargs)
-            uncached = bridge.generate(tokens, use_past_kv_cache=False, **kwargs)
-        # A degenerate single-token continuation could match by accident.
-        continuation = expected[:, tokens.shape[1] :]
-        assert all(len(set(row.tolist())) > 1 for row in continuation)
-        assert torch.equal(torch.as_tensor(uncached), expected)
-        assert torch.equal(torch.as_tensor(cached), expected)
+            fed = out.sequences[:, :-1]
+            expected = step_logits(fed)
+            # Logits, unlike a short greedy continuation, cannot match by accident: another
+            # prompt before the same continuation moves them at every step, whatever the seed.
+            other_prompt = fed.clone()
+            other_prompt[:, :prompt_len] = (fed[:, :prompt_len] + 29) % 64
+            moved = (step_logits(other_prompt) - expected).abs().amax(dim=-1)
+            assert moved.min() > 0.1
+            torch.testing.assert_close(
+                torch.stack(out.logits, dim=1), expected, atol=1e-3, rtol=0.0
+            )

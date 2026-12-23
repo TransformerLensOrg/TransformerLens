@@ -6,7 +6,7 @@ organized into a single ProcessWeights class with static methods. These function
 to modify transformer model weights for better interpretability and analysis.
 """
 import re
-from typing import Any, Dict, Optional, Union, overload
+from typing import Any, Dict, Optional, Union, cast, overload
 
 import einops
 import torch
@@ -397,18 +397,9 @@ class ProcessWeights:
             )
 
             # Auto-reshape 1D biases for 3D weights (e.g., OPT)
-            def _reshape_bias_if_needed(bias, weight):
-                if bias is not None and weight is not None:
-                    if len(weight.shape) == 3 and len(bias.shape) == 1:
-                        n_heads = weight.shape[0]
-                        d_head = weight.shape[2]
-                        if bias.shape[0] == n_heads * d_head:
-                            return bias.reshape(n_heads, d_head)
-                return bias
-
-            bq_tensor = _reshape_bias_if_needed(bq_tensor, wq_tensor)
-            bk_tensor = _reshape_bias_if_needed(bk_tensor, wk_tensor)
-            bv_tensor = _reshape_bias_if_needed(bv_tensor, wv_tensor)
+            bq_tensor = ProcessWeights._reshape_bias_per_head(bq_tensor, wq_tensor)
+            bk_tensor = ProcessWeights._reshape_bias_per_head(bk_tensor, wk_tensor)
+            bv_tensor = ProcessWeights._reshape_bias_per_head(bv_tensor, wv_tensor)
 
         return {
             "wq": wq_tensor,
@@ -1232,6 +1223,22 @@ class ProcessWeights:
         return state_dict
 
     @staticmethod
+    def fold_final_layer_norm(
+        state_dict: Dict[str, torch.Tensor], cfg, adapter=None
+    ) -> Dict[str, torch.Tensor]:
+        """Fold ``ln_final`` into the unembedding and leave every block norm as it is.
+
+        For architectures whose block norms cannot be folded (post-norm blocks, joint
+        projections) but whose ``ln_final`` is read only by the unembedding.
+        """
+        is_layer_norm = getattr(cfg, "normalization_type", "LN") in ["LN", "LNPre"]
+        state_dict = dict(state_dict)
+        state_dict = ProcessWeights._fold_final_rms_bias(state_dict, cfg, is_layer_norm, adapter)
+        return ProcessWeights._fold_unembed_layer_norm(
+            state_dict, cfg, is_layer_norm, is_layer_norm, adapter
+        )
+
+    @staticmethod
     def fold_layer_norm_with_layout(
         state_dict: Dict[str, torch.Tensor], layout: ResidualLayout, center_weights: bool = True
     ) -> Dict[str, torch.Tensor]:
@@ -1680,10 +1687,11 @@ class ProcessWeights:
                         b_V_key, new_b_V, cfg, adapter, layer
                     )
                 elif is_split_format and len(b_V.shape) == 1 and len(W_O.shape) == 3:
-                    # Split bias [n_heads * d_head] with W_O already in TL format [n_heads, d_head, d_model]
+                    # Split bias [n_kv_heads * d_head] with W_O already in TL format [n_heads, d_head, d_model]
                     n_heads = cfg.n_heads
                     d_head = cfg.d_head
-                    b_V_reshaped = b_V.reshape(n_heads, d_head)
+                    # One row per KV head; repeated across the query heads below.
+                    b_V_reshaped = b_V.reshape(-1, d_head)
                     if getattr(cfg, "n_key_value_heads", None) is not None:
                         b_V_reshaped = torch.repeat_interleave(
                             b_V_reshaped, dim=0, repeats=cfg.n_heads // cfg.n_key_value_heads
@@ -1794,11 +1802,19 @@ class ProcessWeights:
         if fold_ln and adapter and not getattr(adapter, "supports_fold_ln", True):
             import warnings
 
-            warnings.warn(
-                f"{type(adapter).__name__} does not support fold_ln; norm weights "
-                "stay unfolded and analyses assuming folded LN will be off.",
-                UserWarning,
-            )
+            if getattr(adapter, "supports_fold_final_ln", False):
+                warnings.warn(
+                    f"{type(adapter).__name__} folds only ln_final; block norm weights "
+                    "stay unfolded and analyses assuming folded block LN will be off.",
+                    UserWarning,
+                )
+                state_dict = ProcessWeights.fold_final_layer_norm(state_dict, cfg, adapter=adapter)
+            else:
+                warnings.warn(
+                    f"{type(adapter).__name__} does not support fold_ln; norm weights "
+                    "stay unfolded and analyses assuming folded LN will be off.",
+                    UserWarning,
+                )
             fold_ln = False
         unfolded_norms = getattr(adapter, "fold_ln_unfolded_norms", None) if adapter else None
         if fold_ln and unfolded_norms:
@@ -1887,7 +1903,7 @@ class ProcessWeights:
                         state_dict[b_O_key] = ProcessWeights.convert_tensor_to_hf_format(
                             b_O_key, b_O, cfg, adapter, layer_idx
                         )
-        if refactor_factored_attn_matrices and layout is not None:
+        if refactor_factored_attn_matrices and layout is not None and not layout.refactor_attention:
             import warnings
 
             warnings.warn(
@@ -1910,6 +1926,28 @@ class ProcessWeights:
                 state_dict[k] = state_dict[k].to(orig_dtype)
 
         return state_dict
+
+    @staticmethod
+    def _reshape_bias_per_head(
+        bias: Optional[torch.Tensor], weight: Optional[torch.Tensor]
+    ) -> Optional[torch.Tensor]:
+        """Reshape a flat [n_heads * d_head] bias to [n_heads, d_head] to match a 3D weight.
+
+        Any other bias (None, already per-head, or a weight that isn't 3D) is returned as is.
+        """
+        if bias is not None and weight is not None and weight.dim() == 3 and bias.dim() == 1:
+            n_heads, d_head = weight.shape[0], weight.shape[2]
+            if bias.shape[0] == n_heads * d_head:
+                return bias.reshape(n_heads, d_head)
+        return bias
+
+    @staticmethod
+    def _per_head_bias(bias: Optional[torch.Tensor], weight: torch.Tensor) -> torch.Tensor:
+        """Return ``bias`` as [n_heads, d_head], zeros if the projection has none."""
+        if bias is None:
+            n_heads, d_head = weight.shape[0], weight.shape[-1]
+            return torch.zeros(n_heads, d_head, dtype=weight.dtype, device=weight.device)
+        return cast(torch.Tensor, ProcessWeights._reshape_bias_per_head(bias, weight))
 
     @staticmethod
     def refactor_factored_attn_matrices(
@@ -2004,9 +2042,17 @@ class ProcessWeights:
                 b_K_key, state_dict, state_dict.get(b_K_key), cfg, adapter, l
             )
             assert W_Q is not None, f"W_Q not found at key {W_Q_key}"
-            assert b_Q is not None, f"b_Q not found at key {b_Q_key}"
             assert W_K is not None, f"W_K not found at key {W_K_key}"
-            assert b_K is not None, f"b_K not found at key {b_K_key}"
+            # Only fold_ln creates missing biases and reshapes flat ones, and it may be off.
+            b_Q = ProcessWeights._per_head_bias(b_Q, W_Q)
+            b_K = ProcessWeights._per_head_bias(b_K, W_K)
+
+            # Adapters without a bias conversion (e.g. OPT, Bloom) keep HF's flat
+            # [n_heads * d_head] layout; the refactor works per head.
+            if b_Q.ndim == 1:
+                b_Q = b_Q.reshape(W_Q.shape[0], W_Q.shape[2])
+            if b_K.ndim == 1:
+                b_K = b_K.reshape(W_K.shape[0], W_K.shape[2])
 
             W_Q_eff = torch.cat([W_Q, b_Q[:, None, :]], dim=1)
             W_K_eff = torch.cat([W_K, b_K[:, None, :]], dim=1)
@@ -2046,11 +2092,13 @@ class ProcessWeights:
             )
             assert W_V is not None, f"W_V not found at key {W_V_key}"
             assert W_O is not None, f"W_O not found at key {W_O_key}"
-            assert b_V is not None, f"b_V not found at key {b_V_key}"
-            assert b_O is not None, f"b_O not found at key {b_O_key}"
+            b_V = ProcessWeights._per_head_bias(b_V, W_V)
+            if b_O is None:
+                b_O = torch.zeros(W_O.shape[-1], dtype=W_O.dtype, device=W_O.device)
 
+            b_V_heads = b_V.reshape(W_V.shape[0], W_V.shape[2]) if b_V.ndim == 1 else b_V
             # Add singleton dimension for broadcasting
-            b_V_expanded = einops.rearrange(b_V, "head_index d_head -> head_index d_head 1")
+            b_V_expanded = einops.rearrange(b_V_heads, "head_index d_head -> head_index d_head 1")
 
             b_V_times_W_O = b_V_expanded * W_O
 

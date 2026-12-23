@@ -15,7 +15,11 @@ from transformer_lens.utilities import (
     statistics,
     success_rate_ci,
 )
-from transformer_lens.utilities.statistics import _binomial_cdf, _count_hits
+from transformer_lens.utilities.statistics import (
+    _binomial_cdf,
+    _count_hits,
+    _sample_median,
+)
 
 
 def test_derive_generator_is_keyed_and_stable():
@@ -80,6 +84,41 @@ def test_bootstrap_ci_matches_per_cell_loop_and_median():
         bootstrap_ci(x, confidence=1.0)
 
 
+def test_bootstrap_ci_median_averages_the_two_middle_values():
+    # Every resample of [0, 1] has median 0, 0.5 or 1 with probabilities 1/4, 1/2, 1/4
+    # (the mean of the two middle values); torch.median would give 0 three times out of four.
+    x = torch.tensor([0.0, 1.0])
+    low, high = bootstrap_ci(x, statistic="median", confidence=0.4, n_resamples=4000)
+    assert low.item() == high.item() == 0.5
+    # The interval of the median is equivariant under negation; with the lower middle value
+    # (torch.median) this resample distribution of [0, 1, 2, 3] gives (0, 2) and (-3, -1) instead.
+    x = torch.tensor([0.0, 1.0, 2.0, 3.0])
+    lo, hi = bootstrap_ci(x, statistic="median", confidence=0.8, n_resamples=4000)
+    lo_neg, hi_neg = bootstrap_ci(-x, statistic="median", confidence=0.8, n_resamples=4000)
+    assert (lo.item(), hi.item()) == (0.5, 2.5)
+    assert (lo_neg.item(), hi_neg.item()) == (-2.5, -0.5)
+
+
+def test_sample_median_midpoint_is_finite_or_infinite_as_its_middle_values():
+    inf = float("inf")
+    big = torch.finfo(torch.float32).max
+    cases = [
+        ([-big, -big, big, big], 0.0),  # finite but far apart: no overflow
+        ([big, big, big, big], big),
+        ([0.0, inf], inf),  # one middle value infinite
+        ([-inf, 0.0], -inf),
+        ([1.0, inf, inf, 2.0], inf),  # both middle values infinite: no inf - inf
+        ([-inf, -inf, 0.0, 1.0], -inf),
+        ([1.0, 2.0, 3.0], 2.0),
+        ([3.0, 0.0, 1.0, 2.0], 1.5),
+    ]
+    for values, expected in cases:
+        assert _sample_median(torch.tensor(values), dim=0).item() == expected, values
+    rows = torch.tensor([[1.0, inf, 2.0, 3.0], [big, -big, 0.0, 1.0]])
+    assert torch.equal(_sample_median(rows, dim=-1), torch.tensor([2.5, 0.5]))
+    assert torch.equal(_sample_median(rows.T, dim=0), torch.tensor([2.5, 0.5]))
+
+
 @pytest.mark.parametrize("statistic", ["mean", "median"])
 def test_bootstrap_ci_preserves_float64_values(statistic: str):
     x = torch.full((2, 8), 1.00000001, dtype=torch.float64)
@@ -106,6 +145,25 @@ def test_sign_flip_float64_is_invariant_to_positive_scale(exact_max_n: int):
     actual = sign_flip_permutation_pvalue(effects * 1e-50, exact_max_n=exact_max_n)
     assert expected.item() < 1.0
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("exact_max_n", [0, 12])
+@pytest.mark.parametrize("alternative", ["two-sided", "greater", "less"])
+def test_sign_flip_avoids_overflow_in_means(
+    dtype: torch.dtype, exact_max_n: int, alternative: str
+) -> None:
+    ordinary = torch.ones(6, dtype=dtype)
+    large = ordinary * (0.75 * torch.finfo(dtype).max)
+    expected = sign_flip_permutation_pvalue(
+        ordinary, exact_max_n=exact_max_n, alternative=alternative
+    )
+    actual = sign_flip_permutation_pvalue(
+        torch.stack((ordinary, large)), exact_max_n=exact_max_n, alternative=alternative
+    )
+    if exact_max_n:
+        assert expected.item() == {"two-sided": 2, "greater": 1, "less": 64}[alternative] / 64
+    torch.testing.assert_close(actual, expected.expand_as(actual), rtol=0, atol=0)
 
 
 def test_sign_flip_preserves_small_float64_effects():
@@ -357,6 +415,41 @@ def test_success_rate_ci_is_deterministic():
 def test_success_rate_ci_rejects_empty_input():
     with pytest.raises(ValueError, match="empty"):
         success_rate_ci([])
+
+
+@pytest.mark.parametrize("confidence", [0.0, 1.0, -0.2, 1.5, math.nan])
+def test_success_rate_ci_rejects_confidence_outside_the_open_unit_interval(confidence: float):
+    # Without a check these return an inverted interval (nan), a narrow interval that
+    # does not mean what the caller asked for (0 and negative values) or [0, 1] (1 and above).
+    with pytest.raises(ValueError, match="confidence"):
+        success_rate_ci([True, False, True, False], confidence=confidence)
+
+
+@pytest.mark.parametrize("confidence", [0.5, 0.9, 0.99])
+def test_success_rate_ci_accepts_confidence_inside_the_open_unit_interval(confidence: float):
+    result = success_rate_ci([True, False, True, False], confidence=confidence)
+    assert result.confidence == confidence
+    assert 0.0 <= result.ci_low <= result.point_estimate <= result.ci_high <= 1.0
+
+
+def test_success_rate_ci_intervals_nest_strictly_as_confidence_rises():
+    # If confidence were ignored, all three levels would return the same interval.
+    successes = [True, False, True, False]
+    narrow, middle, wide = (
+        success_rate_ci(successes, confidence=confidence) for confidence in (0.5, 0.9, 0.99)
+    )
+    assert wide.ci_low < middle.ci_low < narrow.ci_low
+    assert narrow.ci_high < middle.ci_high < wide.ci_high
+
+
+@pytest.mark.parametrize("confidence", [0.5, 0.9, 0.99])
+def test_success_rate_ci_all_failure_upper_bound_matches_closed_form(confidence: float):
+    # With zero successes, P(X <= 0) = (1 - p) ** n, so the upper bound solves
+    # (1 - p) ** n = (1 - confidence) / 2 exactly.
+    n = 10
+    result = success_rate_ci([False] * n, confidence=confidence)
+    assert result.ci_low == 0.0
+    assert result.ci_high == pytest.approx(1 - ((1 - confidence) / 2) ** (1 / n))
 
 
 def test_success_rate_ci_old_analysis_path_forwards_with_a_deprecation_warning():

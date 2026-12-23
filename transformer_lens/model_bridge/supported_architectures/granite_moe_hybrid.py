@@ -46,7 +46,8 @@ class GraniteMoeHybridArchitectureAdapter(GraniteArchitectureAdapter):
         ArchitectureAdapter.__init__(self, cfg)
         self._setup_common_config(cfg)
 
-        pos_emb_type = getattr(cfg, "position_embedding_type", "rope")
+        # Absent means HF's default None (the builder skips None), and HF has no RoPE then.
+        pos_emb_type = getattr(cfg, "position_embedding_type", None)
         if pos_emb_type != "rope":
             self.cfg.positional_embedding_type = "none"
 

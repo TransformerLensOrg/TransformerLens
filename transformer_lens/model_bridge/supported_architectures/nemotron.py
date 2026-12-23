@@ -39,8 +39,10 @@ class NemotronArchitectureAdapter(ArchitectureAdapter):
         self.cfg.attn_only = False
 
         offset = self._layernorm_weight_offset
-        # Standard LN folding would fold the stored weight without the offset. Keep raw weights.
+        # Block folding would fold the stored weight without the offset, so block norms stay raw;
+        # the ln_final fold applies rmsnorm_uses_offset.
         self.supports_fold_ln = not offset
+        self.supports_fold_final_ln = True
         self.supports_center_writing_weights = not offset
         # Read by analysis tools (DLA, path patching, SVD); the bridge's own norm paths
         # use the per-norm uses_weight_offset below.
