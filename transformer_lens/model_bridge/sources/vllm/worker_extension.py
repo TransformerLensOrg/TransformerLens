@@ -106,6 +106,7 @@ class TLWorkerExtension:
     # Batched-mode state (eager).
     _tl_accum: Dict[tuple, List[torch.Tensor]]
     _tl_intervention_specs: Dict[str, Dict[str, Any]]
+    _tl_output_affines: Dict[str, Dict[str, Any]]
     # Specs whose module doesn't exist on this rank (PP layer shards).
     _tl_absent_hooks: set
 
@@ -141,13 +142,20 @@ class TLWorkerExtension:
             if name not in flags or bool(flags[name].item())
         }
 
-    def tl_set_interventions(self, specs: Dict[str, Dict[str, Any]]) -> None:
+    def tl_set_interventions(
+        self,
+        specs: Dict[str, Dict[str, Any]],
+        output_affines: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> None:
         """Reset all affine buffers to identity, then apply each spec.
 
         Driver pushes the full spec set every forward (or ``{}`` to reset).
         Spec format: ``{hook_name: {"op": <op>, ...op-specific params>}}``.
         Supported ops: suppress, scale (``factor``: float), add and set
         (``value``: scalar broadcast across width, or 1-D shape ``(width,)``).
+
+        ``output_affines`` names the hooks that serve the value before their module's
+        ``* weight + bias``; see :func:`_edit_before_affine`.
         """
         scale_bufs: Dict[str, torch.Tensor] = getattr(self, "_tl_scale_buffers", {})
         bias_bufs: Dict[str, torch.Tensor] = getattr(self, "_tl_bias_buffers", {})
@@ -168,6 +176,9 @@ class TLWorkerExtension:
             # vLLM provider pushes specs over this same RPC) get identical rejection.
             validate_spec(hook_name, spec, width=scale_bufs[hook_name].shape[-1])
             _apply_intervention(scale_bufs[hook_name], bias_bufs[hook_name], spec)
+            affine = (output_affines or {}).get(hook_name)
+            if affine is not None:
+                _edit_before_affine(scale_bufs[hook_name], bias_bufs[hook_name], affine)
 
     def tl_get_param(self, dotted_name: str) -> Optional[Dict[str, Any]]:
         """Read a named model tensor (e.g. ``model.norm.weight``) as a wire-encoded
@@ -242,11 +253,17 @@ class TLWorkerExtension:
             out.setdefault(req_id, {})[name] = encode_tensor(torch.cat(chunks, dim=0))
         return out
 
-    def tl_set_batched_interventions(self, specs: Dict[str, Dict[str, Any]]) -> None:
-        """Store the global spec dict the eager hook reads; ``{}`` clears."""
+    def tl_set_batched_interventions(
+        self,
+        specs: Dict[str, Dict[str, Any]],
+        output_affines: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> None:
+        """Store the global specs (and ``output_affines``, as in :meth:`tl_set_interventions`)
+        the eager hook reads; ``{}`` clears."""
         for hook_name, spec in specs.items():
             validate_spec(hook_name, spec)
         self._tl_intervention_specs = dict(specs)
+        self._tl_output_affines = dict(output_affines or {})
 
     def tl_remove_hooks(self) -> None:
         """Detach all capture hooks and drop buffer references. Idempotent."""
@@ -259,14 +276,36 @@ class TLWorkerExtension:
         self._tl_capture_flags = {}
         self._tl_accum = {}
         self._tl_intervention_specs = {}
+        self._tl_output_affines = {}
         self._tl_absent_hooks = set()
 
 
-def _apply_op(t: torch.Tensor, spec: Dict[str, Any]) -> torch.Tensor:
+def _edit_before_affine(scale: torch.Tensor, bias: torch.Tensor, affine: Dict[str, Any]) -> None:
+    """Rewrite, in place, an edit of ``x`` as the same edit of ``y = x * w + b``.
+
+    A final norm's module returns ``y``, but its hook serves ``x``. Editing ``x`` to
+    ``x * scale + bias`` turns ``y`` into ``y * scale + (bias * w + (1 - scale) * b)``.
+    ``affine`` holds wire-encoded ``weight`` and ``bias`` (``None`` without one).
+    """
+    offset = bias.float() * decode_tensor(affine["weight"]).to(bias.device, torch.float32)
+    if affine["bias"] is not None:
+        norm_bias = decode_tensor(affine["bias"]).to(bias.device, torch.float32)
+        offset += (1.0 - scale.float()) * norm_bias
+    bias.copy_(offset)
+
+
+def _apply_op(
+    t: torch.Tensor, spec: Dict[str, Any], output_affine: Optional[Dict[str, Any]] = None
+) -> torch.Tensor:
     """Apply a spec to a tensor in-line (eager path; no GPU buffer to swap)."""
     op = spec.get("op")
     if op not in SUPPORTED_OPS:
         raise ValueError(f"Unsupported intervention op: {op!r}. Supported: {sorted(SUPPORTED_OPS)}")
+    if output_affine is not None:
+        scale, bias = t.new_ones(t.shape[-1]), t.new_zeros(t.shape[-1])
+        _apply_intervention(scale, bias, spec)
+        _edit_before_affine(scale, bias, output_affine)
+        return t * scale + bias
     if op == "suppress":
         return torch.zeros_like(t)
     if op == "scale":

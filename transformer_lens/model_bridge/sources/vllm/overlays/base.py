@@ -14,6 +14,9 @@ class AdapterOverlay:
 
     :meth:`nonfiring_hooks` enumerates hooks that vLLM's fused kernels prevent
     from firing; surfaced as a single boot-time warning.
+
+    :meth:`unembed_paths` names the module holding the unembedding weight, which
+    logit reconstruction reads (the sampler never calls it, so it is not hooked).
     """
 
     def capture_specs(self, hf_config: Any) -> Dict[str, Tuple[str, int]]:
@@ -23,3 +26,7 @@ class AdapterOverlay:
     def nonfiring_hooks(self) -> List[str]:
         """Canonical hook names that vLLM's fused kernels cannot expose."""
         return []
+
+    def unembed_paths(self) -> Tuple[str, ...]:
+        """Paths tried in order for the unembedding weight; the first one's bias is read too."""
+        return ("lm_head", "model.embed_tokens")  # tied embeddings may have no separate lm_head
