@@ -5,7 +5,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from transformers import Mamba2Config, Mamba2ForCausalLM, MambaConfig, MambaForCausalLM
+from transformers import (
+    FalconMambaConfig,
+    FalconMambaForCausalLM,
+    Mamba2Config,
+    Mamba2ForCausalLM,
+    MambaConfig,
+    MambaForCausalLM,
+)
 
 from transformer_lens.model_bridge.driver_protocol import ForwardResult
 from transformer_lens.model_bridge.sources._bridge_builder import (
@@ -48,6 +55,21 @@ def _mamba2():
     return "Mamba2ForCausalLM", Mamba2ForCausalLM(config), config
 
 
+def _falcon_mamba():
+    config = FalconMambaConfig(
+        vocab_size=32,
+        hidden_size=16,
+        state_size=4,
+        num_hidden_layers=2,
+        expand=2,
+        time_step_rank=2,
+        conv_kernel=4,
+        bos_token_id=1,
+        eos_token_id=31,
+    )
+    return "FalconMambaForCausalLM", FalconMambaForCausalLM(config), config
+
+
 def _bridge(factory):
     torch.manual_seed(0)
     architecture, hf_model, config = factory()
@@ -62,8 +84,9 @@ def _bridge(factory):
     return bridge, reference
 
 
-@pytest.mark.parametrize("factory", [_mamba, _mamba2], ids=["mamba", "mamba2"])
-def test_ssm_manual_cached_loop_matches_hf(factory):
+@pytest.mark.parametrize("cache_name", ["cache_params", "past_key_values"])
+@pytest.mark.parametrize("factory", [_mamba, _mamba2, _falcon_mamba])
+def test_ssm_manual_cached_loop_matches_hf(factory, cache_name):
     bridge, reference = _bridge(factory)
     with torch.no_grad():
         full = reference(TOKENS).logits
@@ -74,7 +97,7 @@ def test_ssm_manual_cached_loop_matches_hf(factory):
             TOKENS[:, :-1], return_type="logits_and_cache", use_cache=True
         )
         step_logits, _ = bridge(
-            TOKENS[:, -1:], return_type="logits_and_cache", cache_params=cache, use_cache=True
+            TOKENS[:, -1:], return_type="logits_and_cache", use_cache=True, **{cache_name: cache}
         )
 
     # A stateless last-token forward differs by O(1); the cached step must not.

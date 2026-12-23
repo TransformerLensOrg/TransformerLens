@@ -1,4 +1,4 @@
-"""TransformersDriver renames `past_key_values` to `cache` only when the model can take only `cache`."""
+"""TransformersDriver renames `past_key_values` only when the model takes the cache by another name."""
 
 from types import SimpleNamespace
 
@@ -21,6 +21,14 @@ def test_model_declaring_both_names_keeps_past_key_values():
             return past_key_values
 
     _forward_past_key_values(BothNamesModel())
+
+
+def test_model_declaring_only_cache_params_gets_it():
+    class CacheParamsModel(nn.Module):
+        def forward(self, input_ids, cache_params=None, **kwargs):
+            return cache_params
+
+    _forward_past_key_values(CacheParamsModel())
 
 
 def test_positional_only_cache_keeps_past_key_values():
