@@ -222,6 +222,7 @@ def _validate_bridge_compatibility(model) -> bool:
 
     return True
 
+
 def _is_final_token_pos(pos: SliceInput) -> bool:
     """Return True when ``pos`` selects only the final sequence position (``-1``)."""
     if isinstance(pos, Slice):
