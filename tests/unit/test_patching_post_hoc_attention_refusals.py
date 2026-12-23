@@ -163,6 +163,7 @@ COMPUTES_ATTENTION_ITSELF = {
     "generalized_components.mpt_alibi_attention.MPTALiBiAttentionBridge": True,
     "generalized_components.position_embeddings_attention.PositionEmbeddingsAttentionBridge": True,
     "generalized_components.t5gemma2_merged_attention.T5Gemma2MergedAttentionBridge": False,
+    "generalized_components.vision_attention.VisionAttentionBridge": True,
     "supported_architectures.baichuan._BaichuanAttentionBridge": True,
     "supported_architectures.bitnet._BitNetAttentionBridge": True,
     "supported_architectures.cohere._Cohere2AttentionBridge": True,
