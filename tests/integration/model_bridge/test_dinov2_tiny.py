@@ -31,7 +31,7 @@ def _config(variant: str) -> PreTrainedConfig:
         patch_size=7,
     )
     if variant == "registers":
-        # At the default 0.02 a register edit moves the patches by less than ATOL.
+        # At the default 0.02 a register edit moves the patches by about ATOL or less.
         return Dinov2WithRegistersConfig(
             num_register_tokens=N_REGISTERS, initializer_range=0.2, **kwargs
         )
