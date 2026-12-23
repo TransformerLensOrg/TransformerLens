@@ -1,11 +1,14 @@
 """GLM-MoE-DSA attention bridge component."""
 from __future__ import annotations
 
+import importlib
 import inspect
 from typing import Any, Dict, Optional
 
 import torch
 import torch.nn.functional as F
+import transformers
+from packaging import version
 
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge.generalized_components.base import (
@@ -14,6 +17,11 @@ from transformer_lens.model_bridge.generalized_components.base import (
 from transformer_lens.model_bridge.generalized_components.mla_attention import (
     MLAAttentionBridge,
 )
+
+# transformers 5.26 (huggingface/transformers#51202) passes the layer cumulative valid-token
+# counts for the indexer instead of an additive mask, drops the indexer's position_ids, and
+# masks the scores by the top-k selection alone (-1 marks an unavailable selection).
+_TOPK_ONLY_MASKING = version.parse(transformers.__version__).release >= (5, 26)
 
 
 def _apply_rotary_pos_emb_single(
@@ -39,6 +47,31 @@ def _repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
         batch, num_key_value_heads, n_rep, slen, head_dim
     )
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
+
+
+def _selected_keys(topk_indices: torch.Tensor, total_len: int) -> torch.Tensor:
+    """Boolean ``[batch, query, key]`` mask of the selected keys; -1 marks an unavailable one."""
+    # A spare last column takes the -1 selections and is dropped.
+    selected = torch.zeros(
+        (*topk_indices.shape[:-1], total_len + 1), dtype=torch.bool, device=topk_indices.device
+    )
+    selected.scatter_(-1, topk_indices.masked_fill(topk_indices < 0, total_len).long(), True)
+    return selected[..., :total_len]
+
+
+def _selectable_keys(attention_mask: torch.Tensor, seq_length: int, total_len: int) -> torch.Tensor:
+    """The keys that HF's indexer could select for each query (transformers >= 5.26).
+
+    Asks HF's own selection for every key it has instead of its top k, so that padding, later
+    tokens, unwritten static cache slots and packed sequences follow its reading of the counts.
+    """
+    modeling = importlib.import_module("transformers.models.glm_moe_dsa.modeling_glm_moe_dsa")
+    counts = torch.atleast_2d(attention_mask)
+    capacity = counts.shape[-1] - 1
+    equal_scores = torch.zeros((counts.shape[0], seq_length, capacity), device=counts.device)
+    return _selected_keys(
+        modeling.select_indexer_tokens(equal_scores, attention_mask, capacity), total_len
+    )
 
 
 class GlmMoeDsaAttentionBridge(MLAAttentionBridge):
@@ -165,7 +198,10 @@ class GlmMoeDsaAttentionBridge(MLAAttentionBridge):
             )
 
         if hf_attn.indexer is not None:
-            if attention_mask is not None and attention_mask.dim() == 4:
+            if _TOPK_ONLY_MASKING:
+                # Already the indexer's own mask (valid-token counts); pass it as given.
+                indexer_mask = attention_mask
+            elif attention_mask is not None and attention_mask.dim() == 4:
                 indexer_mask = attention_mask[:, 0, :, :]
             elif attention_mask is not None:
                 indexer_mask = attention_mask.unsqueeze(1)
@@ -177,12 +213,13 @@ class GlmMoeDsaAttentionBridge(MLAAttentionBridge):
             # A signature naming neither (e.g. a *args/**kwargs wrapper) keeps the old name.
             indexer_params = inspect.signature(hf_attn.indexer.forward).parameters
             cache_kwarg = "cache" if "cache" in indexer_params else "past_key_values"
+            legacy_position_ids = () if _TOPK_ONLY_MASKING else (position_ids,)
             topk_indices = hf_attn.indexer(
                 hidden_states,
                 q_resid,
                 position_embeddings,
                 indexer_mask,
-                position_ids,
+                *legacy_position_ids,
                 **{cache_kwarg: past_key_values},
             )
         else:
@@ -201,9 +238,24 @@ class GlmMoeDsaAttentionBridge(MLAAttentionBridge):
             device=hidden_states.device,
             dtype=query_states.dtype,
         )
-        index_mask.scatter_(-1, topk_indices, 0.0)
+        index_mask.masked_fill_(_selected_keys(topk_indices, total_len), 0.0)
         index_mask = self.hook_dsa_mask(index_mask).unsqueeze(1)
-        if attention_mask is not None and attention_mask.dim() == 4:
+        if _TOPK_ONLY_MASKING:
+            # HF masks unselected keys with finfo.min, so a query with no selection stays finite.
+            masked = torch.finfo(index_mask.dtype).min
+            attn_scores_mask = index_mask.clamp_min(masked)
+            if attention_mask is not None:
+                # The selection is HF's only mask here, so an edit of it could reach later tokens
+                # and padding. A query with no selectable key (a padding token) keeps HF's row.
+                selectable = _selectable_keys(attention_mask, seq_length, total_len).unsqueeze(1)
+                outside = ~selectable & selectable.any(dim=-1, keepdim=True)
+                attn_scores_mask = attn_scores_mask.masked_fill(outside, masked)
+                # Equal values share the attention evenly. If an edit left a query no key, only
+                # -inf keeps its attention inside the keys that it could select.
+                emptied = (attn_scores_mask == masked).all(dim=-1, keepdim=True)
+                attn_scores_mask = attn_scores_mask.masked_fill(outside & emptied, float("-inf"))
+            attn_scores_mask = self._normalize_compatibility_mask_sentinel(attn_scores_mask)
+        elif attention_mask is not None and attention_mask.dim() == 4:
             # Only the score path needs the compat sentinel; the indexer mask above
             # feeds HF's own module and stays as HF built it.
             padding_mask = self._normalize_compatibility_mask_sentinel(
