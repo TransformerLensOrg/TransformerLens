@@ -31,6 +31,7 @@ def get_act_name(
          Examples:
              get_act_name('embed') = get_act_name('embed', None, None)
              get_act_name('k6') = get_act_name('k', 6, None)
+             get_act_name('resid_pre5') = get_act_name('resid_pre', 5, None)
              get_act_name('scale4ln1') = get_act_name('scale', 4, 'ln1')
 
          layer (int, optional): Takes in the layer number. Used for activations that appear in every block.
@@ -46,11 +47,13 @@ def get_act_name(
     get_act_name('k6')=='blocks.6.attn.hook_k'
     get_act_name('scale4ln1')=='blocks.4.ln1.hook_scale'
     get_act_name('pre5')=='blocks.5.mlp.hook_pre'
+    get_act_name('resid_pre5')=='blocks.5.hook_resid_pre'
     """
     if ("." in name or name.startswith("hook_")) and layer is None and layer_type is None:
         # If this was called on a full name, just return it
         return name
-    match = re.match(r"([a-z]+)(\d+)([a-z]?.*)", name)
+    # Underscore-joined words, so "resid_pre5" and "attn_scores3" carry a layer as "pre5" does.
+    match = re.match(r"([a-z]+(?:_[a-z]+)*)(\d+)([a-z]?.*)", name)
     if match is not None:
         name, layer, layer_type = match.groups(0)  # type: ignore
 
