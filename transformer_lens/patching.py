@@ -1287,6 +1287,8 @@ def get_act_patch_block_every(
 # %%
 def _check_direct_path_support(model: Any, src_layers: Sequence[int], component: str) -> int:
     """Validate the path structure and return the uniform destination head count."""
+    if component not in ("q", "k", "v"):
+        raise ValueError(f"component must be one of 'q', 'k' or 'v', got {component!r}")
     # Lazy import: the tools.analysis package imports this module, so top level would be circular.
     from transformer_lens.tools.analysis.attribution_patching import (
         _attention_write_obstruction,
@@ -1356,6 +1358,25 @@ def _split_qkv_input(model: Any) -> Iterator[None]:
             model.set_use_attn_in(True)
 
 
+def _direct_path_source_write(
+    cache: ActivationCache,
+    z_name: str,
+    src_head: int,
+    W_O: Float[torch.Tensor, "d_head d_model"],
+) -> Float[torch.Tensor, "batch pos d_model"]:
+    """Return one source head's residual write ``z @ W_O`` as ``[batch, pos, d_model]``.
+
+    ``hook_z`` is ``[batch, pos, n_heads, d_head]``, or ``[pos, n_heads, d_head]`` when the cache
+    had its batch dimension removed, so the head is selected on the second-to-last axis. A cache
+    that dropped a size-1 batch gets it back, so a batched corrupted run still broadcasts.
+    """
+    z = cache[z_name]
+    z_head = z[..., src_head, :].to(device=W_O.device, dtype=W_O.dtype)
+    if z.ndim == 3:
+        z_head = z_head.unsqueeze(0)
+    return z_head @ W_O
+
+
 def _make_direct_path_hook(
     delta: Float[torch.Tensor, "batch pos d_model"], dst_head: int, fired: List[bool]
 ) -> Callable[..., torch.Tensor]:
@@ -1366,7 +1387,7 @@ def _make_direct_path_hook(
     ) -> Float[torch.Tensor, "batch pos n_heads d_model"]:
         fired.append(True)
         patched = fork_input.clone()
-        patched[:, :, dst_head] += delta
+        patched[:, :, dst_head] += delta.to(patched)
         return patched
 
     return hook_fn
@@ -1411,7 +1432,8 @@ def get_act_patch_direct_path(
         are 0.0 placeholders, not measurements.
 
     Raises:
-        ValueError: if a block from ``src_layer`` on has no attention, if the source block
+        ValueError: if ``component`` is not ``"q"``, ``"k"`` or ``"v"``, if a block from
+            ``src_layer`` on has no attention, if the source block
             normalises, scales or joins its attention output before the residual add (post-norm,
             scaled-residual or parallel-mixer blocks), if K/V destination layers disagree on
             KV count, or if any module is in training mode.
@@ -1430,8 +1452,9 @@ def get_act_patch_direct_path(
     bridge = cast(Any, model)
     W_O = bridge.blocks[src_layer].attn.W_O[src_head]
     z_name = f"blocks.{src_layer}.attn.hook_z"
-    clean_write = clean_cache[z_name][:, :, src_head] @ W_O
-    delta = clean_write - corrupted_cache[z_name][:, :, src_head] @ W_O
+    delta = _direct_path_source_write(clean_cache, z_name, src_head, W_O) - (
+        _direct_path_source_write(corrupted_cache, z_name, src_head, W_O)
+    )
 
     with _split_qkv_input(bridge):
         for dst_layer, dst_head in tqdm(

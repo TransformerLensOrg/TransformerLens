@@ -17,6 +17,7 @@ from transformers import (
     Olmo2ForCausalLM,
 )
 
+from tests.typecheck_errors import TYPECHECK_ERRORS
 from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge import TransformerBridge
@@ -793,3 +794,175 @@ def test_old_module_star_import_binds_the_moved_names_and_warns():
         "get_act_patch_direct_path_all_sources": get_act_patch_direct_path_all_sources,
     }
     assert set(namespace) <= set(dir(direct_path_patching))
+
+
+def _copy_cache(cache, z_name=None, z_dtype=None, drop_batch_dim=False):
+    copied = type(cache)(dict(cache.cache_dict), cache.model, has_batch_dim=cache.has_batch_dim)
+    if z_dtype is not None:
+        copied.cache_dict[z_name] = copied.cache_dict[z_name].to(z_dtype)
+    if drop_batch_dim:
+        copied.remove_batch_dim()
+    return copied
+
+
+def _tiny_gpt2_equal_heads_and_d_head() -> TransformerBridge:
+    """n_heads == d_head == 4, so a wrong axis in ``[:, :, src_head]`` would not raise."""
+    torch.manual_seed(0)
+    hf_config = GPT2Config(
+        n_layer=3, n_head=4, n_embd=16, vocab_size=100, n_positions=16, initializer_range=0.3
+    )
+    hf_model = GPT2LMHeadModel(hf_config).to(torch.float64).eval()
+    model = build_bridge_from_module(
+        hf_model, "GPT2LMHeadModel", hf_config=hf_config, tokenizer=None, device="cpu"
+    )
+    model.enable_compatibility_mode()
+    return model.eval()
+
+
+class TestCacheLayoutAndDtype:
+    @pytest.mark.parametrize("component", ["q", "k", "v"])
+    def test_remove_batch_dim_caches_match_batched_caches(
+        self, tiny_model, tokens_and_caches, component
+    ):
+        _, corrupted_tokens, clean_cache, corrupted_cache = tokens_and_caches
+        assert tiny_model.cfg.n_heads != tiny_model.cfg.d_head
+        expected = _direct_path(
+            tiny_model, corrupted_tokens, clean_cache, corrupted_cache, component=component
+        )
+        actual = _direct_path(
+            tiny_model,
+            corrupted_tokens,
+            _copy_cache(clean_cache, drop_batch_dim=True),
+            _copy_cache(corrupted_cache, drop_batch_dim=True),
+            component=component,
+        )
+        assert expected[1:].abs().max() > _EXACT_ATOL
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    def test_remove_batch_dim_caches_match_when_n_heads_equals_d_head(self):
+        model = _tiny_gpt2_equal_heads_and_d_head()
+        assert model.cfg.n_heads == model.cfg.d_head
+        _, corrupted_tokens, clean_cache, corrupted_cache = _tokens_and_caches(model)
+        expected = _direct_path(model, corrupted_tokens, clean_cache, corrupted_cache, src_head=1)
+        actual = _direct_path(
+            model,
+            corrupted_tokens,
+            _copy_cache(clean_cache, drop_batch_dim=True),
+            _copy_cache(corrupted_cache, drop_batch_dim=True),
+            src_head=1,
+        )
+        assert expected[1:].abs().max() > _EXACT_ATOL
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    def test_remove_batch_dim_all_sources_matches_batched_caches(
+        self, tiny_model, tokens_and_caches
+    ):
+        _, corrupted_tokens, clean_cache, corrupted_cache = tokens_and_caches
+        with torch.no_grad():
+            expected = get_act_patch_direct_path_all_sources(
+                tiny_model,
+                corrupted_tokens,
+                clean_cache,
+                corrupted_cache,
+                logit_diff,
+                verbose=False,
+            )
+            actual = get_act_patch_direct_path_all_sources(
+                tiny_model,
+                corrupted_tokens,
+                _copy_cache(clean_cache, drop_batch_dim=True),
+                _copy_cache(corrupted_cache, drop_batch_dim=True),
+                logit_diff,
+                verbose=False,
+            )
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("cache_dtype", [torch.float32, torch.float64])
+    def test_cached_hook_z_dtype_may_differ_from_w_o(
+        self, tiny_model, tokens_and_caches, cache_dtype
+    ):
+        _, corrupted_tokens, clean_cache, corrupted_cache = tokens_and_caches
+        z_name = "blocks.0.attn.hook_z"
+        w_o_dtype = tiny_model.blocks[0].attn.W_O.dtype
+        expected = _direct_path(tiny_model, corrupted_tokens, clean_cache, corrupted_cache)
+        actual = _direct_path(
+            tiny_model,
+            corrupted_tokens,
+            _copy_cache(clean_cache, z_name, cache_dtype),
+            _copy_cache(corrupted_cache, z_name, cache_dtype),
+        )
+        if cache_dtype == w_o_dtype:
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        else:
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=0)
+
+    def test_float32_model_accepts_float64_cached_hook_z(self):
+        model = _tiny_gpt2().to(torch.float32)
+        assert model.blocks[0].attn.W_O.dtype == torch.float32
+        _, corrupted_tokens, clean_cache, corrupted_cache = _tokens_and_caches(model)
+        z_name = "blocks.0.attn.hook_z"
+        expected = _direct_path(model, corrupted_tokens, clean_cache, corrupted_cache)
+        actual = _direct_path(
+            model,
+            corrupted_tokens,
+            _copy_cache(clean_cache, z_name, torch.float64),
+            _copy_cache(corrupted_cache, z_name, torch.float64),
+        )
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=0)
+
+
+class TestComponentValidation:
+    @pytest.mark.parametrize("component", ["z", "Q", "resid", ""])
+    def test_invalid_component_raises_value_error(self, tiny_model, tokens_and_caches, component):
+        _, corrupted_tokens, clean_cache, corrupted_cache = tokens_and_caches
+        with pytest.raises((ValueError, *TYPECHECK_ERRORS)):
+            _direct_path(
+                tiny_model, corrupted_tokens, clean_cache, corrupted_cache, component=component
+            )
+
+    def test_invalid_component_raises_for_last_layer_source(self, tiny_model, tokens_and_caches):
+        _, corrupted_tokens, clean_cache, corrupted_cache = tokens_and_caches
+        with pytest.raises((ValueError, *TYPECHECK_ERRORS)):
+            _direct_path(
+                tiny_model,
+                corrupted_tokens,
+                clean_cache,
+                corrupted_cache,
+                src_layer=2,
+                component="z",
+            )
+
+    def test_invalid_component_raises_for_all_sources(self, tiny_model, tokens_and_caches):
+        _, corrupted_tokens, clean_cache, corrupted_cache = tokens_and_caches
+        with torch.no_grad(), pytest.raises((ValueError, *TYPECHECK_ERRORS)):
+            get_act_patch_direct_path_all_sources(
+                tiny_model,
+                corrupted_tokens,
+                clean_cache,
+                corrupted_cache,
+                logit_diff,
+                component="z",
+                verbose=False,
+            )
+
+    @pytest.mark.parametrize("component", ["z", "Q", "resid", ""])
+    def test_invalid_component_raises_value_error_without_runtime_type_checks(
+        self, tiny_model, tokens_and_caches, component
+    ):
+        """Without pytest's jaxtyping hook, callers reach the explicit ValueError."""
+        _, corrupted_tokens, clean_cache, corrupted_cache = tokens_and_caches
+        unchecked = getattr(get_act_patch_direct_path, "__wrapped__", get_act_patch_direct_path)
+        with torch.no_grad(), pytest.raises(
+            ValueError, match="component must be one of 'q', 'k' or 'v'"
+        ):
+            unchecked(
+                tiny_model,
+                corrupted_tokens,
+                clean_cache,
+                corrupted_cache,
+                logit_diff,
+                0,
+                0,
+                component=component,
+                verbose=False,
+            )
