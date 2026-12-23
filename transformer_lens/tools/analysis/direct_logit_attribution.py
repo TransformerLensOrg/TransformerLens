@@ -223,6 +223,44 @@ def _validate_bridge_compatibility(model) -> bool:
     return True
 
 
+def _is_final_token_pos(pos: SliceInput) -> bool:
+    """Return True when ``pos`` selects only the final sequence position (``-1``)."""
+    if isinstance(pos, Slice):
+        return pos.mode == "int" and isinstance(pos.slice, int) and pos.slice == -1
+    return isinstance(pos, int) and not isinstance(pos, bool) and pos == -1
+
+
+def _last_token_positions(model: Any, input: Any, pos: SliceInput) -> Optional[torch.Tensor]:
+    """Return per-row last real token indices for a right-padded batch of strings, or ``None``.
+
+    When ``pos`` selects the final token (``-1``) on a multi-prompt list of strings, a
+    right-padding tokenizer places pad tokens at column ``-1`` for every prompt shorter than
+    the longest one. Reading the tokenizer's attention mask lets DLA attribute each row at
+    its own final real token instead. Returns ``None`` when every row already ends at the
+    last column (single prompt, equal lengths, or left-padded).
+    """
+    if not (
+        _is_final_token_pos(pos)
+        and isinstance(input, list)
+        and len(input) > 1
+        and all(isinstance(s, str) for s in input)
+    ):
+        return None
+    to_tokens_and_mask = getattr(model, "_to_tokens_and_mask", None)
+    if not callable(to_tokens_and_mask):
+        return None
+    _, attention_mask = to_tokens_and_mask(input)
+    if not isinstance(attention_mask, torch.Tensor) or attention_mask.ndim != 2:
+        return None
+    seq_len = attention_mask.shape[1]
+    if seq_len == 0:
+        return None
+    last_positions = seq_len - 1 - attention_mask.bool().flip(dims=[1]).int().argmax(dim=1)
+    if bool((last_positions == seq_len - 1).all()):
+        return None
+    return last_positions
+
+
 def direct_logit_attribution(
     model,
     input: Union[str, List[str], torch.Tensor, None] = None,
@@ -323,18 +361,24 @@ def direct_logit_attribution(
     elif unit == "component":
         _require_every_writer_decomposed(model)
 
+    last_positions: Optional[torch.Tensor] = None
     if cache is None:
         if input is None:
             raise ValueError("provide either `input` to run the model, or a precomputed `cache`")
         require_eval_mode(model, operation="direct_logit_attribution()")
+        last_positions = _last_token_positions(model, input, pos)
         logits, cache = model.run_with_cache(input)
         if is_bridge:
-            positions = pos if isinstance(pos, Slice) else Slice(pos)
+            if last_positions is not None:
+                positions = Slice(None)
+            else:
+                positions = pos if isinstance(pos, Slice) else Slice(pos)
             _require_readout_identity(
                 model, cache, logits, _final_norm(model), positions, operation="DLA"
             )
 
-    residual_stack, labels = _residual_stack_and_labels(cache, unit, pos)
+    effective_pos: SliceInput = None if last_positions is not None else pos
+    residual_stack, labels = _residual_stack_and_labels(cache, unit, effective_pos)
 
     # logit_attrs applies the final LayerNorm scaling (with the same pos slice)
     # and dots each component against the (correct - incorrect) unembed direction.
@@ -342,8 +386,10 @@ def direct_logit_attribution(
         residual_stack,
         tokens=answer_tokens,
         incorrect_tokens=incorrect_tokens,
-        pos_slice=pos,
+        pos_slice=effective_pos,
         has_batch_dim=cache.has_batch_dim,
     )
-
+    if last_positions is not None:
+        batch_idx = torch.arange(attribution.shape[1], device=attribution.device)
+        attribution = attribution[:, batch_idx, last_positions.to(attribution.device)]
     return DirectLogitAttribution(attribution=attribution, labels=labels, unit=unit)
