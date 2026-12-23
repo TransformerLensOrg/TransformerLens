@@ -165,16 +165,17 @@ def _extend_prompt_position_ids(
     positions: torch.Tensor, tokens: torch.Tensor, prompt_mask: Optional[torch.Tensor] = None
 ) -> torch.Tensor:
     """Keep prompt coordinates and advance from each row's last attended position."""
-    n_generated = tokens.shape[1] - positions.shape[1]
+    n_generated = tokens.shape[1] - positions.shape[-1]
     offsets = torch.arange(1, n_generated + 1, dtype=positions.dtype, device=tokens.device)
     positions = positions.to(tokens.device)
-    start = positions[:, -1:]
+    start = positions[..., -1:]
     if prompt_mask is not None:
         # Trailing pad columns may hold any position; generation follows the last attended one.
-        positions = positions.expand(tokens.shape[0], -1)
+        # mRoPE positions have a leading axis dimension.
+        positions = positions.expand(*positions.shape[:-2], tokens.shape[0], -1)
         columns = torch.arange(prompt_mask.shape[1], device=tokens.device)
         last = columns.masked_fill(prompt_mask.to(tokens.device) == 0, 0).amax(dim=-1, keepdim=True)
-        start = positions.gather(1, last)
+        start = positions.gather(-1, last.expand(*positions.shape[:-1], 1))
     return torch.cat([positions, start + offsets], dim=-1)
 
 
@@ -3295,7 +3296,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         # Slice explicit positions too; only derived positions use the
         # model-compatibility gate.
         if "position_ids" in forward_kwargs:
-            forward_kwargs["position_ids"] = forward_kwargs["position_ids"][:, -1:]
+            forward_kwargs["position_ids"] = forward_kwargs["position_ids"][..., -1:]
         # Both the mask-derived position and the last-index fallback sit behind the
         # gate: a model that refuses derived positions would otherwise be handed
         # pad-counting positions.
@@ -3410,6 +3411,23 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 if module is not None and hasattr(module, "rope_deltas"):
                     module.rope_deltas = None
 
+        # An mRoPE model derives image and video coordinates only while it sees the whole
+        # prompt. Take them once here, as HF's generate does; later steps count on from them.
+        if (
+            not is_encoder_decoder
+            and prompt_position_ids is None
+            and multimodal_kwargs.get("mm_token_type_ids") is not None
+            and not self._accepts_derived_position_ids()
+        ):
+            prompt_mask = (
+                initial_attention_mask
+                if initial_attention_mask is not None
+                else batched_prompt_mask
+            )
+            prompt_position_ids = getattr(
+                self.original_model, "_prepare_position_ids_for_generation"
+            )(current_tokens, {"attention_mask": prompt_mask, **multimodal_kwargs})
+
         # Pure-SSM models (Mamba-1/2) take the stateful cache as `cache_params`;
         # modern hybrids (Bamba, NemotronH, FalconH1) take `past_key_values` and
         # would receive a duplicate cache_params via **kwargs cascade otherwise.
@@ -3470,7 +3488,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                             position_ids = attn_mask.long().cumsum(-1) - 1
                             position_ids.masked_fill_(attn_mask == 0, 1)
                             forward_kwargs["position_ids"] = position_ids
-                    if gen_step_idx == 0:
+                    # Without a KV cache every step reruns the prompt, so it needs the image or
+                    # audio again, as in HF's generate. inputs_embeds already contain them.
+                    if gen_step_idx == 0 or not (use_past_kv_cache or _generate_from_embeds):
                         if pixel_values is not None:
                             forward_kwargs["pixel_values"] = pixel_values
                         if multimodal_kwargs:
@@ -3923,9 +3943,11 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 which activations are cached (str, list of str, or callable).
             device: Passed through when ``return_cache=True`` to offload the cached tensors
                 to this device (e.g. "cpu") to save accelerator memory.
-            pixel_values: Optional image tensor for multimodal models. Only passed on the
-                first generation step (the vision encoder processes the image once, then
-                embeddings are part of the token sequence for subsequent steps).
+            pixel_values: Optional image tensor for multimodal models. With a KV cache it is
+                passed on the first generation step only (the vision encoder processes the
+                image once, then the cache holds it). With ``use_past_kv_cache=False`` every
+                step reruns the whole sequence, image included, so vision hooks fire on
+                every step.
             stop_strings: Optional string or list of strings. A sequence stops once its
                 generated text ends with one of these strings, using HuggingFace's
                 StopStringCriteria (partial-token-aware, end-anchored) matching.
