@@ -6,9 +6,14 @@ real-model exactness lives in ``tests/integration/test_logit_lens.py``.
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
-from transformers import GPT2Config, GPT2LMHeadModel
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from tokenizers.processors import TemplateProcessing
+from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
 
 from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.model_bridge import TransformerBridge
@@ -30,14 +35,18 @@ class _Tok:
         return "".join(f"<{i}>" for i in ids)
 
 
-@pytest.fixture(scope="module")
-def tiny():
+def _tiny_gpt2():
     torch.manual_seed(0)
     cfg = GPT2Config(vocab_size=D_VOCAB, n_positions=32, n_embd=D_MODEL, n_layer=2, n_head=4)
     hf = GPT2LMHeadModel(cfg).eval()
-    model = build_bridge_from_module(
+    return build_bridge_from_module(
         hf, "GPT2LMHeadModel", hf_config=cfg, dtype=torch.float32, device="cpu"
     )
+
+
+@pytest.fixture(scope="module")
+def tiny():
+    model = _tiny_gpt2()
     with torch.no_grad():
         ref = model(TOKENS)
     _, cache = model.run_with_cache(TOKENS)
@@ -464,8 +473,9 @@ def test_empty_vectors_raise(tiny):
         logit_readout(model, torch.zeros(0, D_MODEL))
 
 
-def _native_bridge():
+def _native_bridge(attention_dir="causal"):
     cfg = TransformerBridgeConfig(
+        attention_dir=attention_dir,
         n_layers=2,
         d_model=D_MODEL,
         d_head=8,
@@ -534,3 +544,110 @@ def test_prompt_path_refuses_logits_narrower_than_w_u():
     model.unembed.register_forward_hook(lambda module, args, output: output[..., :-1])
     with pytest.raises(ValueError, match=r"returned logits of shape \(2, 5, 63\)"):
         logit_lens(model, TOKENS)
+
+
+RAGGED_PROMPTS = ["a b c d e", "f g h", "i j"]
+
+
+def _set_tokenizer(model, side, append_eos=False):
+    words = ["<pad>", "<eos>", *"abcdefghij"]
+    vocab = {word: i for i, word in enumerate(words)}
+    backend = Tokenizer(WordLevel(vocab, unk_token="<pad>"))
+    backend.pre_tokenizer = Whitespace()
+    if append_eos:
+        backend.post_processor = TemplateProcessing(
+            single="$A <eos>", special_tokens=[("<eos>", vocab["<eos>"])]
+        )
+    model.tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, pad_token="<pad>", eos_token="<eos>", padding_side=side
+    )
+    model.cfg.default_prepend_bos = False
+    model.cfg.tokenizer_prepends_bos = False
+    model.cfg.tokenizer_appends_eos = append_eos
+
+
+@pytest.fixture(params=["right", "left"])
+def tokenized(request):
+    model = _tiny_gpt2()
+    _set_tokenizer(model, request.param)
+    return model
+
+
+@pytest.mark.parametrize("position", [-1, -2, 0, 1, np.int64(-1), torch.tensor(-1)])
+def test_int_position_on_a_padded_batch_of_strings_matches_each_prompt_alone(tokenized, position):
+    batched = logit_lens(tokenized, RAGGED_PROMPTS, positions=position)
+    assert batched.values.shape == (3, len(RAGGED_PROMPTS), D_VOCAB)
+    for row, prompt in enumerate(RAGGED_PROMPTS):
+        alone = logit_lens(tokenized, prompt, positions=position)
+        torch.testing.assert_close(batched.values[:, row], alone.values[:, 0], atol=1e-5, rtol=1e-5)
+
+
+def test_per_row_targets_follow_each_prompts_own_last_token(tokenized):
+    targets = torch.tensor([3, 5, 9])
+    batched = logit_lens(tokenized, RAGGED_PROMPTS, targets=targets)
+    for row, prompt in enumerate(RAGGED_PROMPTS):
+        alone = logit_lens(tokenized, prompt, targets=targets[row : row + 1])
+        torch.testing.assert_close(batched.values[:, row], alone.values[:, 0], atol=1e-5, rtol=1e-5)
+        ranks, alone_ranks = batched.readout.target_ranks, alone.readout.target_ranks
+        assert ranks is not None and alone_ranks is not None
+        assert torch.equal(ranks[:, row], alone_ranks[:, 0])
+
+
+def test_batch_slice_picks_one_prompt_at_its_own_position(tokenized):
+    one = logit_lens(tokenized, RAGGED_PROMPTS, batch_slice=2)
+    assert not one.has_batch_dim
+    alone = logit_lens(tokenized, RAGGED_PROMPTS[2])
+    torch.testing.assert_close(one.values, alone.values[:, 0], atol=1e-5, rtol=1e-5)
+
+
+def test_literal_pad_token_is_part_of_the_prompt(tokenized):
+    prompts = ["a b c d", "a <pad>"]
+    batched = logit_lens(tokenized, prompts)
+    alone = logit_lens(tokenized, prompts[1])
+    torch.testing.assert_close(batched.values[:, 1], alone.values[:, 0], atol=1e-5, rtol=1e-5)
+
+
+def test_only_integer_positions_on_strings_are_prompt_relative(tokenized):
+    _, cache = tokenized.run_with_cache(RAGGED_PROMPTS)
+    shared = logit_lens(cache, positions=-1)
+    listed = logit_lens(tokenized, RAGGED_PROMPTS, positions=[-1])
+    torch.testing.assert_close(listed.values[:, :, 0], shared.values, atol=1e-5, rtol=1e-5)
+    tokens = tokenized.to_tokens(RAGGED_PROMPTS)
+    raw = logit_lens(tokenized, tokens)
+    all_positions = logit_lens(tokenized, tokens, positions=None)
+    torch.testing.assert_close(raw.values, all_positions.values[:, :, -1], atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("position", [-3, 2])
+def test_int_position_past_a_short_prompt_raises_before_forward(tokenized, position, monkeypatch):
+    _forbid_forward(tokenized, monkeypatch)
+    with pytest.raises(ValueError, match="prompt 2, which has 2 tokens"):
+        logit_lens(tokenized, RAGGED_PROMPTS, positions=position)
+
+
+@pytest.mark.parametrize("batch_slice", [0, [1, 0, 1]])
+def test_position_is_checked_only_against_the_selected_prompts(tokenized, batch_slice):
+    picked = logit_lens(tokenized, RAGGED_PROMPTS, positions=-3, batch_slice=batch_slice)
+    rows = [batch_slice] if isinstance(batch_slice, int) else batch_slice
+    values = picked.values if picked.has_batch_dim else picked.values.unsqueeze(1)
+    for out_row, row in enumerate(rows):
+        alone = logit_lens(tokenized, RAGGED_PROMPTS[row], positions=-3)
+        torch.testing.assert_close(values[:, out_row], alone.values[:, 0], atol=1e-5, rtol=1e-5)
+    with pytest.raises(ValueError, match="prompt 2, which has 2 tokens"):
+        logit_lens(tokenized, RAGGED_PROMPTS, positions=-3, batch_slice=[0, 2])
+
+
+@pytest.mark.parametrize("side", ["right", "left"])
+@pytest.mark.parametrize("attention_dir", ["causal", "bidirectional"])
+def test_appended_eos_is_neither_read_nor_attended_to(side, attention_dir):
+    model = _native_bridge(attention_dir=attention_dir)
+    _set_tokenizer(model, side, append_eos=True)
+    batched = logit_lens(model, RAGGED_PROMPTS)
+    for row, prompt in enumerate(RAGGED_PROMPTS):
+        alone = logit_lens(model, prompt)
+        torch.testing.assert_close(batched.values[:, row], alone.values[:, 0], atol=1e-5, rtol=1e-5)
+
+
+def test_empty_batch_without_bos_has_no_position_to_read(tokenized):
+    with pytest.raises(ValueError, match="0 tokens"):
+        logit_lens(tokenized, ["", ""])

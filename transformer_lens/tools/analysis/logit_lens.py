@@ -36,6 +36,7 @@ import itertools
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 from jaxtyping import Float, Int
 
@@ -644,6 +645,70 @@ def _resolve_layers(layers: Optional[Sequence[int]], labels: List[str]) -> List[
     return resolved
 
 
+class _PromptPositions(Slice):
+    """Cache one position per selected prompt, keeping the position axis for accumulated_resid.
+
+    A ``Slice`` so ``run_with_cache(pos_slice=...)`` cuts each activation as it is stored;
+    only ``apply`` is meaningful, since no single index set describes every row.
+    """
+
+    def __init__(self, rows: torch.Tensor, columns: torch.Tensor):
+        super().__init__(None)
+        self._pairs = torch.stack((rows, columns)).reshape(2, -1, 1)
+        self._by_device: Dict[torch.device, Tuple[torch.Tensor, ...]] = {}
+
+    def apply(self, tensor: torch.Tensor, dim: int = 1) -> torch.Tensor:
+        if dim not in (1, 1 - tensor.ndim):
+            raise ValueError("per-prompt positions require a [batch, position, ...] tensor")
+        # Transfer both indices once per device, even when layers live on different devices.
+        if tensor.device not in self._by_device:
+            self._by_device[tensor.device] = self._pairs.to(tensor.device).unbind()
+        rows, columns = self._by_device[tensor.device]
+        return tensor[rows, columns]
+
+    def indices(self, max_ctx: Optional[int] = None) -> np.ndarray:
+        raise NotImplementedError("per-prompt positions differ by row; use apply")
+
+
+def _prompt_positions(
+    model: Any, prompts: List[str], index: int, batch: Slice
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], _PromptPositions]:
+    """Resolve an integer position relative to each prompt before padding."""
+    tokens, mask = model._to_tokens_and_mask(prompts, move_to_device=False)
+    if tokens.shape[1] == 0:
+        raise ValueError(f"positions={index} is out of range: all prompts have 0 tokens")
+
+    # Tokenizer padding is contiguous. Use the mask because a real token can share the pad id.
+    starts = mask.argmax(dim=1)
+    lengths = mask.sum(dim=1)
+    eos = getattr(model.tokenizer, "eos_token_id", None)
+    if getattr(model.cfg, "tokenizer_appends_eos", False) and eos is not None:
+        # Right padding can block the bridge's trailing EOS strip. Match a solo run,
+        # including hiding the stripped tokens from bidirectional attention.
+        column = torch.arange(tokens.shape[1], device=mask.device)
+        content = mask.bool() & (tokens != eos)
+        ends = torch.where(content, column, -1).amax(dim=1)
+        lengths = (ends - starts + 1).clamp_min(1)
+        mask = mask * (column < (starts + lengths).unsqueeze(1))
+
+    rows = batch.apply(torch.arange(tokens.shape[0], device=mask.device)).reshape(-1)
+    selected_lengths = lengths[rows]
+    invalid = (index < -selected_lengths) | (index >= selected_lengths)
+    if bool(invalid.any()):
+        row = int(rows[invalid][0])
+        raise ValueError(
+            f"positions={index} is out of range for prompt {row}, which has "
+            f"{int(lengths[row])} tokens; an int position on a batch of strings is "
+            "read relative to each prompt"
+        )
+    columns = starts + index if index >= 0 else starts + lengths + index
+    device = model.cfg.device
+    # Causal models cannot attend to right padding. Keep the bridge's unmasked path.
+    needs_mask = model._padding_needs_mask(left_padded=bool(starts.any()))
+    run_mask = mask.to(device) if needs_mask and not bool(mask.all()) else None
+    return tokens.to(device), run_mask, _PromptPositions(rows, columns[rows])
+
+
 def logit_lens(
     model: Union[Any, ActivationCache],
     input: Union[str, List[str], torch.Tensor, None] = None,
@@ -679,10 +744,13 @@ def logit_lens(
         model: A ``TransformerBridge``, or an :class:`ActivationCache` (then
             ``input`` must be omitted).
         input: Prompt(s) or token tensor to run when no ``cache`` is given. Only
-            the residual-stream hooks are cached. A batch of strings is padded
-            by the tokenizer, so with the default ``positions=-1`` the shorter
-            prompts are read at a pad position; pass a token tensor (or
-            per-prompt positions) when prompts differ in length.
+            the residual-stream hooks are cached. A batch of strings is padded by
+            the tokenizer; an int ``positions`` then reads each prompt at its own
+            position (``-1`` is every prompt's last real token), using the
+            tokenizer's attention mask. A padded token tensor or a supplied
+            ``cache`` carries no mask, so a position there is one column shared by
+            every row: build such a cache with
+            ``run_with_cache(prompts, padding_side="left")`` to read the last token.
         cache: An existing cache to read instead of running the model.
         layers: Indices into the accumulated stack (negative allowed); ``None``
             keeps every entry.
@@ -690,6 +758,9 @@ def logit_lens(
             no ``resid_mid`` (Mamba and other mixer-only blocks); parallel blocks are
             skipped.
         positions: Position selection (``Slice`` semantics); default last token.
+            An int on a batch of strings is resolved per prompt and raises
+            ``ValueError`` if any selected prompt lacks that position. Lists and
+            slices select shared columns of the padded batch.
         batch_slice: Batch selection (``Slice`` semantics).
         lens: Optional ``f(entry, index) -> entry`` applied to each stack entry
             before the norm, e.g. a tuned-lens translator. Combine with
@@ -726,12 +797,28 @@ def logit_lens(
             model, operation="logit_lens(incl_mid=True)", alternative="use incl_mid=False"
         )
     pos_slice = positions if isinstance(positions, Slice) else Slice(positions)
+    batch = batch_slice if isinstance(batch_slice, Slice) else Slice(batch_slice)
     if cache is None:
         if input is None:
             raise ValueError("logit_lens needs an input to run or a cache to read")
+        prompt_positions = None
+        run_kwargs: Dict[str, Any] = {}
+        if isinstance(input, list) and len(input) > 1 and isinstance(pos_slice.slice, int):
+            input, mask, prompt_positions = _prompt_positions(model, input, pos_slice.slice, batch)
+            run_kwargs["pos_slice"] = prompt_positions
+            if mask is not None:
+                run_kwargs["attention_mask"] = mask
         logits, cache = model.run_with_cache(
-            input, names_filter=_residual_hook_names(int(model.cfg.n_layers), incl_mid)
+            input,
+            names_filter=_residual_hook_names(int(model.cfg.n_layers), incl_mid),
+            **run_kwargs,
         )
+        if prompt_positions is not None:
+            # The cache already holds just the selected rows, each at its own position.
+            if apply_ln and isinstance(logits, torch.Tensor):
+                logits = prompt_positions.apply(logits)
+            pos_slice = Slice(0)
+            batch = Slice(0) if batch.mode == "int" else Slice(None)
         if apply_ln:
             _require_readout_identity(
                 model,
@@ -744,7 +831,6 @@ def logit_lens(
             )
     assert cache is not None
 
-    batch = batch_slice if isinstance(batch_slice, Slice) else Slice(batch_slice)
     stack, labels = cache.accumulated_resid(
         layer=None, incl_mid=incl_mid, apply_ln=False, pos_slice=pos_slice, return_labels=True
     )
