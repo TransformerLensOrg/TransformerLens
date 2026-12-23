@@ -17,6 +17,7 @@ from transformer_lens.model_bridge.sources import build_bridge_from_module
 N_LAYERS = 2
 # The checkpoints use 4; another ratio shows mlp_ratio reaches the adapter.
 MLP_RATIO = 3
+N_REGISTERS = 2
 ATOL = 1e-5
 
 
@@ -30,7 +31,10 @@ def _config(variant: str) -> PreTrainedConfig:
         patch_size=7,
     )
     if variant == "registers":
-        return Dinov2WithRegistersConfig(num_register_tokens=2, **kwargs)
+        # At the default 0.02 a register edit moves the patches by less than ATOL.
+        return Dinov2WithRegistersConfig(
+            num_register_tokens=N_REGISTERS, initializer_range=0.2, **kwargs
+        )
     return Dinov2Config(use_swiglu_ffn=variant == "swiglu", **kwargs)
 
 
@@ -39,12 +43,13 @@ def reference(request):
     torch.manual_seed(0)
     model = AutoModel.from_config(_config(request.param), attn_implementation="eager").eval()
     # HF initializes biases to zero and each layer scale to a constant, which would hide
-    # a misplaced hook or fold.
+    # a misplaced hook or fold. It also zeroes the registers, which get no position
+    # embedding, so they would stay equal to each other in every layer.
     with torch.no_grad():
         for name, param in model.named_parameters():
             if name.endswith("lambda1"):
                 param.uniform_(0.5, 1.5)
-            elif name.endswith("bias"):
+            elif name.endswith(("bias", "register_tokens")):
                 param.uniform_(-0.5, 0.5)
     return model
 
@@ -236,3 +241,64 @@ class TestDinov2TinyAttentionPattern:
         )
         out.sum().backward()
         assert sorted(grads) == ["blocks.0.attn.hook_attn_scores", "blocks.0.attn.hook_pattern"]
+
+
+# HF inserts the registers between CLS and the patches.
+REGISTERS = slice(1, 1 + N_REGISTERS)
+PATCHES = slice(1 + N_REGISTERS, None)
+
+# Bridge hook -> (HF module, whether its input or output is the tensor the hook names).
+# Every site is after block 0's attention: until then the registers are the same for each
+# image, and swapping them between images changes nothing.
+REGISTER_SWAP_SITES = {
+    "blocks.0.hook_attn_out": ("encoder.layer.0.layer_scale1", "output"),
+    "blocks.0.hook_resid_mid": ("encoder.layer.0.norm2", "input"),
+    "blocks.0.hook_mlp_out": ("encoder.layer.0.layer_scale2", "output"),
+    "blocks.0.hook_resid_post": ("encoder.layer.1", "input"),
+    "blocks.1.hook_resid_pre": ("encoder.layer.1", "input"),
+}
+
+
+def _swap_registers(act, hook):
+    edited = act.clone()
+    edited[:, REGISTERS] = act[:, REGISTERS].flip(0)
+    return edited
+
+
+def _hf_with_swapped_registers(reference, pixel_values, path, side):
+    """The same swap from a plain PyTorch hook. It writes in place, so at norm2 it also
+    reaches the residual HF adds the MLP output to."""
+
+    def swap(module, args, output=None):
+        act = args[0] if side == "input" else output
+        act[:, REGISTERS] = act[:, REGISTERS].flip(0)
+
+    module = reference.get_submodule(path)
+    register = module.register_forward_pre_hook if side == "input" else module.register_forward_hook
+    handle = register(swap)
+    try:
+        return reference(pixel_values=pixel_values).last_hidden_state
+    finally:
+        handle.remove()
+
+
+@pytest.mark.parametrize("reference", ["registers"], indirect=True)
+class TestDinov2TinyRegisterInterventions:
+    def test_registers_follow_cls_and_enter_block_0_image_independent(self, reference, run):
+        _, cache = run
+        registers = cache["blocks.0.hook_resid_pre"][:, REGISTERS]
+        assert torch.equal(registers, reference.embeddings.register_tokens.expand_as(registers))
+
+    @pytest.mark.parametrize("hook_name", REGISTER_SWAP_SITES)
+    def test_swap_between_images_matches_a_pytorch_hook_on_hf(
+        self, reference, bridge, pixel_values, run, hook_name
+    ):
+        clean, _ = run
+        with torch.no_grad():
+            expected = _hf_with_swapped_registers(
+                reference, pixel_values, *REGISTER_SWAP_SITES[hook_name]
+            )
+            out = bridge.run_with_hooks(pixel_values, fwd_hooks=[(hook_name, _swap_registers)])
+        torch.testing.assert_close(out, expected, rtol=0, atol=ATOL)
+        # Block 1's attention carries the swap from the registers to the patches.
+        assert (out - clean)[:, PATCHES].abs().max() > 100 * ATOL
