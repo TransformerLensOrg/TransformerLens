@@ -191,3 +191,91 @@ def test_supplied_cache_is_accepted_after_the_model_enters_training_mode(monkeyp
     result = direct_logit_attribution(model, answer_tokens=5, incorrect_tokens=6, cache=cache)
     assert torch.equal(result.attribution, expected.attribution)
     assert result.labels == expected.labels
+
+
+class _SimpleWordTokenizer:
+    """Minimal whitespace tokenizer supporting right or left padding for unit tests."""
+
+    def __init__(self, padding_side: str = "right"):
+        self.padding_side = padding_side
+        self.pad_token_id = 0
+        self.bos_token = None
+        self.eos_token_id = None
+        self._vocab = {chr(ord("a") + i): i + 1 for i in range(15)}
+
+    def __call__(
+        self,
+        texts,
+        return_tensors="pt",
+        padding=True,
+        padding_side=None,
+        truncation=True,
+        max_length=None,
+        return_attention_mask=True,
+    ):
+        if isinstance(texts, str):
+            texts = [texts]
+        side = padding_side or self.padding_side
+        encoded = [[self._vocab[w] for w in t.split()] for t in texts]
+        if max_length is not None:
+            encoded = [seq[:max_length] for seq in encoded]
+        max_len = max(len(seq) for seq in encoded)
+        input_ids = []
+        attention_mask = []
+        for seq in encoded:
+            pad_len = max_len - len(seq)
+            if side == "right":
+                input_ids.append(seq + [self.pad_token_id] * pad_len)
+                attention_mask.append([1] * len(seq) + [0] * pad_len)
+            else:
+                input_ids.append([self.pad_token_id] * pad_len + seq)
+                attention_mask.append([0] * pad_len + [1] * len(seq))
+        return {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
+        }
+
+
+@pytest.mark.parametrize("unit", ["component", "layer", "head"])
+@pytest.mark.parametrize("padding_side", ["right", "left"])
+def test_batched_string_prompts_match_single_prompt_dla(unit, padding_side):
+    model = _native_bridge()
+    model.tokenizer = _SimpleWordTokenizer(padding_side=padding_side)
+
+    prompts = ["a b c d e", "a b c", "a b"]
+    answers = torch.tensor([5, 7, 9])
+    incorrect = torch.tensor([6, 8, 10])
+
+    batched = direct_logit_attribution(
+        model,
+        prompts,
+        answer_tokens=answers,
+        incorrect_tokens=incorrect,
+        unit=unit,
+    )
+    assert batched.attribution.shape == (len(batched.labels), len(prompts))
+
+    for i, prompt in enumerate(prompts):
+        single = direct_logit_attribution(
+            model,
+            prompt,
+            answer_tokens=int(answers[i].item()),
+            incorrect_tokens=int(incorrect[i].item()),
+            unit=unit,
+        )
+        assert torch.allclose(batched.attribution[:, i], single.attribution[:, 0], atol=1e-5)
+
+
+def test_batched_string_prompts_scalar_answer_and_slice_pos():
+    from transformer_lens.utilities import Slice
+
+    model = _native_bridge()
+    model.tokenizer = _SimpleWordTokenizer(padding_side="right")
+
+    prompts = ["a b c d e", "a b"]
+    batched = direct_logit_attribution(model, prompts, answer_tokens=5, pos=Slice(-1))
+    assert batched.attribution.shape == (len(batched.labels), len(prompts))
+
+    for i, prompt in enumerate(prompts):
+        single = direct_logit_attribution(model, prompt, answer_tokens=5, pos=-1)
+        assert torch.allclose(batched.attribution[:, i], single.attribution[:, 0], atol=1e-5)
