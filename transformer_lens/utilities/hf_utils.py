@@ -155,6 +155,45 @@ def get_rotary_pct_from_config(config: Any) -> float:
     return 1.0
 
 
+def get_rotary_base_from_config(config: Any) -> float | None:
+    """Get the RoPE base (theta) from a config object, or None if it declares none.
+
+    In transformers v5, rope_theta was moved to rope_parameters['rope_theta'].
+    This function handles both the old and new config formats.
+
+    Models with one RoPE per layer type (e.g. Gemma 3) nest a dict per type. The scalar
+    is then the full-attention value, which is what transformers v4 called rope_theta.
+
+    Args:
+        config: Config object (HuggingFace or custom)
+
+    Returns:
+        The RoPE base, or None
+    """
+    if config is None:
+        return None
+
+    # het view: hasattr does NOT suppress the per-layer-registered raise.
+    from transformer_lens.utilities.heterogeneous_config import het_safe_view
+
+    config = het_safe_view(config)
+
+    # Try the old attribute first (transformers v4)
+    rope_theta = getattr(config, "rope_theta", None)
+    if rope_theta is not None:
+        return float(rope_theta)
+
+    # Try the new rope_parameters format (transformers v5)
+    rope_params = getattr(config, "rope_parameters", None)
+    if not isinstance(rope_params, dict):
+        return None
+    # DeepSeek V4 names its primary RoPE "main" rather than "full_attention".
+    for params in (rope_params, rope_params.get("full_attention"), rope_params.get("main")):
+        if isinstance(params, dict) and params.get("rope_theta") is not None:
+            return float(params["rope_theta"])
+    return None
+
+
 def select_compatible_kwargs(kwargs_dict: Dict[str, Any], callable: Callable) -> Dict[str, Any]:
     """Return a dict with the elements kwargs_dict that are parameters of callable"""
     parameters = inspect.signature(callable).parameters
