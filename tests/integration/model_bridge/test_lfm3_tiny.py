@@ -349,3 +349,13 @@ class TestLfm3TinySplitInputGate:
         )
         assert not torch.allclose(gate_clean[..., head], gate_patched[..., head])
         torch.testing.assert_close(gate_patched[..., others], gate_clean[..., others])
+
+    @pytest.mark.parametrize("flag", ["use_attn_in", "use_split_qkv_input"])
+    def test_gate_projection_hook_keeps_its_shape(self, flag, tokens):
+        bridge = _make_bridge(True, True)
+        name = f"blocks.{ATTN_LAYERS[0]}.attn.gate.hook_out"
+        with torch.no_grad():
+            _, default = bridge.run_with_cache(tokens, names_filter=name)
+            setattr(bridge.cfg, flag, True)
+            _, split = bridge.run_with_cache(tokens, names_filter=name)
+        torch.testing.assert_close(split[name], default[name], rtol=1e-5, atol=1e-5)

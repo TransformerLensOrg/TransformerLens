@@ -841,8 +841,11 @@ class AttentionBridge(GeneralizedComponent):
             assert isinstance(b3d, torch.Tensor)
             out = out + b3d
         out = out.flatten(2, 3)
-        # hook_conversion flattens an edited [B, S, n_heads, d_head] back to 3D.
-        return linear_bridge.hook_out(out).reshape(out.shape)
+        # hook_conversion flattens an edited [B, S, n_heads, d_head] back to 3D. A projection
+        # without one (an attention gate) shows its hook the flat shape of the default path.
+        hook_out = linear_bridge.hook_out
+        hook_input = out if hook_out.hook_conversion is not None else out.flatten(2)
+        return hook_out(hook_input).reshape(out.shape)
 
     @staticmethod
     def _expand_kv_to_query_heads(
