@@ -181,7 +181,11 @@ class ActivationCache:
         The batched activations vastly outnumber both, so the mode is the
         reliable signal where max/min are not.
         """
-        counts = Counter(v.size(0) for v in self.cache_dict.values() if v.ndim > 0)
+        counts = Counter(
+            v.size(0)
+            for v in self.cache_dict.values()
+            if isinstance(v, torch.Tensor) and v.ndim > 0
+        )
         return counts.most_common(1)[0][0] if counts else 1
 
     def remove_batch_dim(self, batch_size: Optional[int] = None) -> ActivationCache:
@@ -202,9 +206,9 @@ class ActivationCache:
             assert (
                 batch_size == 1
             ), f"Cannot remove batch dimension from cache with batch size {batch_size}"
-            for key in self.cache_dict:
-                if self.cache_dict[key].ndim > 0 and self.cache_dict[key].size(0) == 1:
-                    self.cache_dict[key] = self.cache_dict[key][0]
+            for key, value in self.cache_dict.items():
+                if isinstance(value, torch.Tensor) and value.ndim > 0 and value.size(0) == 1:
+                    self.cache_dict[key] = value[0]
             self.has_batch_dim = False
         else:
             logging.warning("Tried removing batch dimension after already having removed it.")
@@ -269,7 +273,10 @@ class ActivationCache:
 
         """
         warn_if_mps(device)
-        self.cache_dict = {key: value.to(device) for key, value in self.cache_dict.items()}
+        self.cache_dict = {
+            key: value.to(device) if isinstance(value, torch.Tensor) else value
+            for key, value in self.cache_dict.items()
+        }
         return self
 
     def toggle_autodiff(self, mode: bool = False):
@@ -384,7 +391,9 @@ class ActivationCache:
         new_cache_dict = {
             name: (
                 batch_slice.apply(param, dim=0)
-                if param.ndim > 0 and param.size(0) == batch_size
+                if isinstance(param, torch.Tensor)
+                and param.ndim > 0
+                and param.size(0) == batch_size
                 else param
             )
             for name, param in self.cache_dict.items()
