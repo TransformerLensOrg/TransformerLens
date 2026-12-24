@@ -20,6 +20,7 @@ from transformer_lens.tools.analysis.attribution_patching import (
     _ablate_edges,
     _edge_hook_flags,
     _edge_hook_names,
+    _EdgeGraph,
     _mean_writer_contributions,
     attribution_patch,
     capture_writer_outputs,
@@ -75,7 +76,7 @@ def gpt2_edge_endpoints(gpt2_bridge):
         clean_logits, clean_values = _capture_gpt2_forward(gpt2_bridge, clean)
         _, corrupt_values = _capture_gpt2_forward(gpt2_bridge, corrupt)
     cache = GradientCache(clean_values, {}, torch.tensor(0.0))
-    edges = enumerate_edges(gpt2_bridge, cache)
+    edges = _EdgeGraph.from_cache(gpt2_bridge, cache)
     return clean, clean_logits, clean_values, corrupt_values, edges
 
 
@@ -92,7 +93,7 @@ def _override_reader(index: tuple[int, ...], value: torch.Tensor) -> Callable[..
 def _capture_gpt2_ablation(
     model: TransformerBridge,
     tokens: torch.Tensor,
-    edges: list[tuple[Node, Node]],
+    edges: _EdgeGraph,
     circuit: list[tuple[Node, Node]],
     replacements: dict[str, torch.Tensor],
     monkeypatch: pytest.MonkeyPatch,
@@ -336,12 +337,14 @@ def test_forward_only_faithfulness_restores_gpt2_hooks_after_metric_error(
                 with torch.no_grad():
                     if fail_at is None:
                         report = faithfulness(
-                            gpt2_bridge, clean, corrupt, checked_metric, edges[:-1]
+                            gpt2_bridge, clean, corrupt, checked_metric, list(edges)[:-1]
                         )
                         assert math.isfinite(report.recovered)
                     else:
                         with pytest.raises(RuntimeError, match="metric failed"):
-                            faithfulness(gpt2_bridge, clean, corrupt, checked_metric, edges[:-1])
+                            faithfulness(
+                                gpt2_bridge, clean, corrupt, checked_metric, list(edges)[:-1]
+                            )
                 assert _bridge_hook_state(gpt2_bridge) == before
         finally:
             gpt2_bridge.set_use_attn_in(False)

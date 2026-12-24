@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import itertools
 import math
+import re
+from collections import Counter
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
@@ -29,8 +32,8 @@ from transformer_lens.tools.analysis.attribution_patching import (
     _edge_effects,
     _edge_hook_flags,
     _edge_hook_names,
+    _EdgeGraph,
     _ensure_edge_hook_flags,
-    _excluded_writers_by_reader,
     _mean_writer_contributions,
     _node_effects,
     _normalize_circuit,
@@ -1287,6 +1290,31 @@ def test_enumerate_edges_drops_same_layer_heads_from_mlp_reader_on_parallel_attn
     assert (head0, Node(kind="mlp_in", layer=0, position=0)) not in edges
 
 
+@pytest.mark.parametrize("parallel", [False, True])
+def test_edge_graph_is_the_collection_of_its_edges(parallel: bool) -> None:
+    stub = SimpleNamespace(cfg=SimpleNamespace(n_layers=N_LAYERS, parallel_attn_mlp=parallel))
+    graph = _EdgeGraph.from_cache(stub, _synthetic_edge_cache())
+    expected = _toy_ablation_edges(parallel)
+
+    assert list(graph) == expected
+    assert len(graph) == len(expected)
+    class_counts = Counter(_edge_class(edge) for edge in expected)
+    assert list(graph.class_counts().items()) == list(class_counts.items())
+
+    # Every pair of nodes, with one position, layer and head beyond the graph on each side.
+    nodes = [
+        Node(kind, position, layer=layer, head=head)
+        for kinds, layers, heads in (
+            (["embed"], [None], [None]),
+            (["attn_head_out", "q_input", "k_input", "v_input"], range(3), range(-1, 3)),
+            (["mlp_out", "mlp_in", "logits"], range(3), [None]),
+        )
+        for kind, layer, head in itertools.product(kinds, layers, heads)
+        for position in range(-1, SEQ_LEN + 1)
+    ]
+    assert {edge for edge in itertools.product(nodes, nodes) if edge in graph} == set(expected)
+
+
 # ---------------------------------------------------------------------------
 # Edge attribution scoring
 # ---------------------------------------------------------------------------
@@ -1346,6 +1374,7 @@ class _EdgeScoringBlock(nn.Module):
 
     def forward(self, residual: torch.Tensor) -> torch.Tensor:
         batch, seq, d_model = residual.shape
+        layer_input = residual
         per_head_residual = residual.unsqueeze(-2).expand(batch, seq, self.n_heads, d_model)
         if self.cfg.use_split_qkv_input:
             q_input = self.hook_q_input(per_head_residual)
@@ -1371,7 +1400,8 @@ class _EdgeScoringBlock(nn.Module):
             per_head_out = per_head_out_raw
         residual = residual + self._attention_write(per_head_out.sum(dim=-2))
 
-        mlp_in = self.hook_mlp_in(residual) if self.cfg.use_hook_mlp_in else residual
+        mlp_in = layer_input if self.cfg.parallel_attn_mlp else residual
+        mlp_in = self.hook_mlp_in(mlp_in) if self.cfg.use_hook_mlp_in else mlp_in
         mlp_out = self.hook_mlp_out(self.w_mlp(mlp_in))
         return self.hook_resid_post(residual + mlp_out)
 
@@ -1417,6 +1447,7 @@ class _EdgeScoringToyBridge(_LinearToyBridge):
             model_name="edge-scoring-toy-bridge",
             dtype=dtype,
             device="cpu",
+            parallel_attn_mlp=False,
             use_attn_result=False,
             use_split_qkv_input=False,
             use_hook_mlp_in=False,
@@ -2100,38 +2131,6 @@ def _ablation_replacement(
         return capture_writer_outputs(model, tokens)
 
 
-def test_excluded_writers_by_reader_groups_only_out_of_circuit_edges() -> None:
-    model = _EdgeScoringToyBridge()
-    _ensure_edge_hook_flags(model)
-    tokens = model.to_tokens("prompt")
-    metric = _metric_fn(answer=1, wrong=2)
-    edge_hook_names = _edge_hook_names(N_LAYERS)
-
-    corrupt_cache = cache_activation_and_gradient(
-        model, tokens, metric, names_filter=edge_hook_names
-    )
-    edges = enumerate_edges(model, corrupt_cache)
-
-    assert _excluded_writers_by_reader(edges, edges) == {}
-
-    excluded = _excluded_writers_by_reader(edges, [])
-    readers = {reader for _writer, reader in edges}
-    assert set(excluded) == readers
-    for reader, writers in excluded.items():
-        expected = [writer for writer, edge_reader in edges if edge_reader == reader]
-        assert writers == expected
-
-    # A reader with several incoming edges keeps the single exclusion observable.
-    kept_edge = next(
-        edge for edge in edges if len([writer for writer, reader in edges if reader == edge[1]]) > 1
-    )
-    excluded = _excluded_writers_by_reader(edges, [kept_edge])
-    kept_writer, kept_reader = kept_edge
-    incoming = [writer for writer, reader in edges if reader == kept_reader]
-    assert kept_writer not in excluded[kept_reader]
-    assert len(excluded[kept_reader]) == len(incoming) - 1
-
-
 def test_ablating_the_full_circuit_reproduces_the_clean_metric() -> None:
     """Keeping every edge leaves each reader's input untouched."""
     model = _EdgeScoringToyBridge()
@@ -2147,7 +2146,7 @@ def test_ablating_the_full_circuit_reproduces_the_clean_metric() -> None:
     clean_cache = cache_activation_and_gradient(
         model, clean, metric, names_filter=edge_hook_names, compute_gradient=False
     )
-    edges = enumerate_edges(model, corrupt_cache)
+    edges = _EdgeGraph.from_cache(model, corrupt_cache)
     replacements = _ablation_replacement(model, corrupt)
 
     with _edge_hook_flags(model):
@@ -2159,7 +2158,7 @@ def test_ablating_the_full_circuit_reproduces_the_clean_metric() -> None:
     assert ablated != pytest.approx(float(corrupt_cache.metric), abs=1e-6)
 
 
-def test_ablation_installs_one_hook_per_reader_node() -> None:
+def test_ablation_installs_one_hook_per_reader_hook_point() -> None:
     """Each reader node is corrected once, not once per incoming edge (which would overshoot)."""
     model = _EdgeScoringToyBridge()
     _ensure_edge_hook_flags(model)
@@ -2170,7 +2169,7 @@ def test_ablation_installs_one_hook_per_reader_node() -> None:
     corrupt_cache = cache_activation_and_gradient(
         model, tokens, metric, names_filter=edge_hook_names
     )
-    edges = enumerate_edges(model, corrupt_cache)
+    edges = _EdgeGraph.from_cache(model, corrupt_cache)
     replacements = _ablation_replacement(model, tokens)
 
     readers = {reader for _writer, reader in edges}
@@ -2197,17 +2196,13 @@ def test_ablation_installs_one_hook_per_reader_node() -> None:
     finally:
         handle.remove()
 
-    expected = {
-        name: len([reader for reader in readers if reader.hook_name == name])
-        for name in {reader.hook_name for reader in readers}
-    }
-    assert counts == expected
-    # Fewer hooks than edges: the grouping collapsed the per-edge corrections.
-    assert sum(counts.values()) < len(edges)
+    # The one hook corrects every reader node at its hook point, whatever their number of edges.
+    assert counts == {reader.hook_name: 1 for reader in readers}
+    assert sum(counts.values()) < len(readers) < len(edges)
 
 
-def _toy_ablation_edges() -> list[tuple[Node, Node]]:
-    """Explicit topology for the two-layer, two-head sequential toy."""
+def _toy_ablation_edges(parallel: bool = False) -> list[tuple[Node, Node]]:
+    """Explicit topology for the two-layer, two-head toy, sequential unless ``parallel``."""
     edges: list[tuple[Node, Node]] = []
     for position in range(SEQ_LEN):
         writers = [
@@ -2226,7 +2221,8 @@ def _toy_ablation_edges() -> list[tuple[Node, Node]]:
                     reader = Node(kind, position, layer=layer, head=head)
                     edges.extend((writer, reader) for writer in writers[:upstream])
             reader = Node("mlp_in", position, layer=layer)
-            edges.extend((writer, reader) for writer in writers[:post_attention])
+            seen_by_mlp = upstream if parallel else post_attention
+            edges.extend((writer, reader) for writer in writers[:seen_by_mlp])
         reader = Node("logits", position, layer=1)
         edges.extend((writer, reader) for writer in writers)
     return edges
@@ -2333,7 +2329,8 @@ def _observed_toy_ablation(
 
     with monkeypatch.context() as patch, _edge_hook_flags(model):
         patch.setattr(model, "hooks", hooks)
-        logits = _ablate_edges(model, clean, edges, circuit, _toy_replacement_tensors(replacements))
+        graph = _EdgeGraph.from_cache(model, _synthetic_edge_cache())
+        logits = _ablate_edges(model, clean, graph, circuit, _toy_replacement_tensors(replacements))
     return logits, observed
 
 
@@ -2452,6 +2449,85 @@ def test_ablation_replacement_mutation_isolates_direct_reader_slices(
             )
 
 
+def _node_slice(node: Node, tensor: torch.Tensor) -> torch.Tensor:
+    return tensor[0, node.position] if node.head is None else tensor[0, node.position, node.head]
+
+
+def _per_edge_ablation(
+    model: _EdgeScoringToyBridge,
+    tokens: torch.Tensor,
+    excluded: list[tuple[Node, Node]],
+    replacements: dict[str, torch.Tensor],
+) -> torch.Tensor:
+    """The plain form of the ablation: one update of the reader's own slice per excluded edge."""
+    live: dict[str, torch.Tensor] = {}
+
+    def capture(tensor: torch.Tensor, *, hook: Any) -> None:
+        live[hook.name] = tensor.clone()
+
+    def rebuild(tensor: torch.Tensor, *, hook: Any) -> torch.Tensor:
+        rebuilt = tensor.clone()
+        for writer, reader in excluded:
+            if reader.hook_name == hook.name:
+                name = _writer_hook_name(writer)
+                value = _node_slice(reader, rebuilt)
+                value -= _node_slice(writer, live[name])
+                value += _node_slice(writer, replacements[name])
+        return rebuilt
+
+    fwd_hooks = [(name, capture) for name in _writer_hook_names(N_LAYERS)]
+    fwd_hooks += [(name, rebuild) for name in {reader.hook_name for _, reader in excluded}]
+    with torch.no_grad(), _edge_hook_flags(model), model.hooks(fwd_hooks=fwd_hooks):
+        return model(tokens)
+
+
+@pytest.mark.parametrize("parallel", [False, True])
+@pytest.mark.parametrize("kept", ["nothing", "random", "one class", "everything"])
+def test_ablation_equals_one_update_per_edge_to_the_last_bit(parallel: bool, kept: str) -> None:
+    model = _EdgeScoringToyBridge()
+    model.cfg.parallel_attn_mlp = parallel
+    clean, corrupt = torch.tensor([[1, 2, 3]]), torch.tensor([[3, 2, 1]])
+    replacements = _ablation_replacement(model, corrupt)
+    edges = _toy_ablation_edges(parallel)
+    circuit = {
+        "nothing": [],
+        "random": _random_edge_sets(edges, len(edges) // 3, draws=1, seed=0)[0],
+        "one class": [edge for edge in edges if _edge_class(edge) == "into_v"],
+        "everything": edges,
+    }[kept]
+    excluded = [edge for edge in edges if edge not in circuit]
+    graph = _EdgeGraph.from_cache(model, _synthetic_edge_cache())
+
+    expected = _per_edge_ablation(model, clean, excluded, replacements)
+    with _edge_hook_flags(model):
+        assert torch.equal(_ablate_edges(model, clean, graph, circuit, replacements), expected)
+    assert torch.equal(expected, model(clean)) == (kept == "everything")
+
+
+def test_ablation_refuses_a_circuit_edge_outside_the_graph() -> None:
+    model = _EdgeScoringToyBridge()
+    tokens = torch.tensor([[1, 2, 3]])
+    graph = _EdgeGraph.from_cache(model, _synthetic_edge_cache())
+    edge = (Node("embed", 1), Node("mlp_in", 0, layer=0))
+
+    with _edge_hook_flags(model), pytest.raises(ValueError, match="not in the graph"):
+        _ablate_edges(model, tokens, graph, [edge], _ablation_replacement(model, tokens))
+
+
+def test_ablation_names_the_edge_whose_writer_was_not_captured() -> None:
+    model = _EdgeScoringToyBridge()
+    tokens = torch.tensor([[1, 2, 3]])
+    replacements = _ablation_replacement(model, tokens)
+    del replacements["blocks.0.hook_mlp_out"]
+    graph = _EdgeGraph.from_cache(model, _synthetic_edge_cache())
+    writer, reader = Node("mlp_out", 2, layer=0), Node("k_input", 2, layer=1, head=1)
+    circuit = [edge for edge in graph if edge != (writer, reader)]
+
+    message = re.escape(f"cannot ablate the edge from {writer} into {reader}: no contribution")
+    with _edge_hook_flags(model), pytest.raises(ValueError, match=message):
+        _ablate_edges(model, tokens, graph, circuit, replacements)
+
+
 def test_ablation_raises_when_a_writer_contribution_was_not_captured() -> None:
     """An uncaptured writer raises rather than silently skipping the correction."""
     model = _EdgeScoringToyBridge()
@@ -2463,7 +2539,7 @@ def test_ablation_raises_when_a_writer_contribution_was_not_captured() -> None:
     corrupt_cache = cache_activation_and_gradient(
         model, tokens, metric, names_filter=edge_hook_names
     )
-    edges = enumerate_edges(model, corrupt_cache)
+    edges = _EdgeGraph.from_cache(model, corrupt_cache)
 
     with _edge_hook_flags(model), pytest.raises(ValueError, match="no contribution captured"):
         _ablate_edges(model, tokens, edges, [], {})
@@ -2934,6 +3010,26 @@ def test_faithfulness_raises_on_an_edge_outside_the_graph() -> None:
         faithfulness(model, clean, corrupt, metric, [bogus])
 
 
+@pytest.mark.parametrize(
+    "unknown",
+    [
+        pytest.param((Node("embed", 1), Node("logits", 0, layer=1)), id="across-positions"),
+        pytest.param(
+            (Node("mlp_out", 0, layer=1), Node("q_input", 0, layer=1, head=0)), id="later-layer"
+        ),
+        pytest.param((Node("embed", SEQ_LEN), Node("logits", SEQ_LEN, layer=1)), id="past-the-end"),
+    ],
+)
+def test_faithfulness_names_the_first_edge_outside_the_graph(unknown: tuple[Node, Node]) -> None:
+    model, clean, corrupt, metric = _faithfulness_toy()
+    known = _toy_ablation_edges()[0]
+    reversed_edge = (known[1], known[0])
+
+    message = re.escape(f"2 edge(s) that are not in the graph, starting with {unknown};")
+    with pytest.raises(ValueError, match=message):
+        faithfulness(model, clean, corrupt, metric, [known, unknown, reversed_edge])
+
+
 def test_faithfulness_raises_when_the_metric_gap_is_zero() -> None:
     model, clean, _, metric = _faithfulness_toy()
 
@@ -3178,9 +3274,11 @@ def test_edge_class_absent_from_candidate_reuses_aggregate(
     calibration = _toy_mean_calibration() if config.ablation == "mean" else None
     calls: list[list[tuple[Node, Node]]] = []
 
-    def ablate(model: Any, tokens: torch.Tensor, edges: list, kept: list, replacements: dict):
+    def ablate(
+        model: Any, tokens: torch.Tensor, graph: _EdgeGraph, kept: list, replacements: dict
+    ) -> torch.Tensor:
         calls.append(list(kept))
-        return _ablate_edges(model, tokens, edges, kept, replacements)
+        return _ablate_edges(model, tokens, graph, kept, replacements)
 
     monkeypatch.setattr(
         "transformer_lens.tools.analysis.attribution_patching._ablate_edges", ablate
