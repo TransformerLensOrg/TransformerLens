@@ -1284,3 +1284,19 @@ class AttentionBridge(GeneralizedComponent):
     def b_O(self) -> Optional[torch.Tensor]:
         """Get b_O bias from linear bridge."""
         return self.o.bias
+
+
+def needs_hf_attentions(hf_model: torch.nn.Module) -> bool:
+    """Whether the bridge's attention hooks rely on asking HF for ``output_attentions``.
+
+    They don't where the bridge computes attention itself. Asking anyway makes HF hold every
+    layer's pattern until the forward ends, so only ask if a module the bridge wraps in the same
+    model returns its weights on request. Models with no such bridge are always asked.
+    """
+    bridges = [module for module in hf_model.modules() if isinstance(module, AttentionBridge)]
+    if not any(bridge.computes_attention_itself for bridge in bridges):
+        return True
+    return any(
+        not bridge.computes_attention_itself and bridge._output_attentions_is_optional()
+        for bridge in bridges
+    )

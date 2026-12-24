@@ -31,6 +31,9 @@ from transformer_lens.hook_points import HookPoint, LensHandle, _mark_caching_ho
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.driver_protocol import to_torch
 from transformer_lens.model_bridge.exceptions import StopAtLayerException
+from transformer_lens.model_bridge.generalized_components.attention import (
+    needs_hf_attentions,
+)
 from transformer_lens.model_bridge.generalized_components.base import alias_generation
 from transformer_lens.utilities.aliases import resolve_alias
 from transformer_lens.utilities.lm_utils import lm_cross_entropy_loss
@@ -1961,7 +1964,7 @@ class BridgeCore:
                 underlying = getattr(self._driver, "underlying_model", None)
                 if underlying is None:
                     filtered_kwargs["output_attentions"] = True
-                else:
+                elif needs_hf_attentions(underlying):
                     fwd_params = inspect.signature(underlying.forward).parameters
                     if "output_attentions" in fwd_params or any(
                         p.kind is inspect.Parameter.VAR_KEYWORD for p in fwd_params.values()

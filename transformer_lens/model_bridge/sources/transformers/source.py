@@ -20,6 +20,9 @@ from transformers.utils.output_capturing import maybe_install_capturing_hooks
 # which imports this module, so its names may not be defined yet at this point.
 from transformer_lens.factories import architecture_adapter_factory
 from transformer_lens.model_bridge.bridge import TransformerBridge
+from transformer_lens.model_bridge.generalized_components.attention import (
+    needs_hf_attentions,
+)
 from transformer_lens.model_bridge.sources._bridge_builder import (
     build_bridge_config_from_hf,
     configure_tokenizer,
@@ -239,6 +242,7 @@ def boot(
     )
 
     _hf_token = get_hf_token()
+    preloaded = hf_model is not None
     if hf_model is not None:
         # Reuse the pre-loaded model's config to avoid a Hub call when model_name
         # is a Hub repo ID but the model is already loaded locally.
@@ -597,6 +601,10 @@ def boot(
 
     driver = TransformersDriver(hf_model, adapter, tokenizer)
     bridge = TransformerBridge(hf_model, adapter, tokenizer, driver=driver)
+    # The config was loaded with output_attentions on, before the bridge could say if it needs them.
+    asked_for_attentions = preloaded or (hf_config_overrides or {}).get("output_attentions")
+    if not asked_for_attentions and not needs_hf_attentions(hf_model):
+        hf_model.config.output_attentions = False
     if no_weights_device is not None:
         bridge.to(no_weights_device, print_details=False)
     load_modality_processor(bridge, adapter.cfg, model_name, trust_remote_code, _hf_token)
