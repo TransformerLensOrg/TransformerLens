@@ -791,8 +791,8 @@ def cache_activation_and_gradient(
     conversion and delivers the real gradient in canonical shape. Driving the
     backward with :func:`torch.autograd.grad` instead of ``metric.backward()``
     keeps it off every parameter's ``.grad`` buffer — no caller grads clobbered, no
-    model-sized buffer allocated. It runs down to the tensors that enter the cached
-    hook points, which the forward does consume, so every point's hook fires.
+    model-sized buffer allocated. It runs down to the tensors that leave the cached
+    hook points, which the forward does consume.
 
     With ``compute_gradient=False`` the backward is skipped entirely: only forward
     hooks are registered, no backward is driven, and every cached point's gradient
@@ -839,9 +839,9 @@ def cache_activation_and_gradient(
     if not names:
         raise ValueError("names_filter matched no hook points")
 
-    inputs: dict[str, torch.Tensor] = {}
+    live: dict[str, torch.Tensor] = {}
     activations: dict[str, torch.Tensor] = {}
-    gradients: dict[str, torch.Tensor] = {}
+    gradients: dict[str, Optional[torch.Tensor]] = {}
 
     def make_fwd_hook(name: str) -> Callable[..., None]:
         def hook(tensor: torch.Tensor, *, hook: Any) -> None:
@@ -861,11 +861,12 @@ def cache_activation_and_gradient(
 
         return hook
 
-    def make_input_hook(name: str) -> Callable[..., None]:
-        def hook(module: torch.nn.Module, args: tuple[Any, ...]) -> None:
-            del module
-            if isinstance(args[0], torch.Tensor):
-                inputs[name] = args[0]
+    def make_live_hook(name: str) -> Callable[..., None]:
+        # A plain torch hook: it sees the tensor the forward goes on with, not a reshaped view.
+        def hook(module: torch.nn.Module, args: Any, output: Any) -> None:
+            del module, args
+            if isinstance(output, torch.Tensor):
+                live[name] = output
 
         return hook
 
@@ -887,7 +888,7 @@ def cache_activation_and_gradient(
 
     bwd_hooks = [(name, make_bwd_hook(name)) for name in names]
 
-    handles = [hook_dict[name].register_forward_pre_hook(make_input_hook(name)) for name in names]
+    handles = [hook_dict[name].register_forward_hook(make_live_hook(name)) for name in names]
     try:
         with model.hooks(fwd_hooks=fwd_hooks, bwd_hooks=bwd_hooks):
             logits = model(tokens)
@@ -896,21 +897,36 @@ def cache_activation_and_gradient(
                 raise ValueError(
                     f"metric_fn must return a scalar tensor, got shape {tuple(metric.shape)}"
                 )
+            captured_names = [name for name in names if name in live]
             # torch.autograd.grad only *drives* the backward; the gradients we keep are
             # the converted-shape ones the backward hooks write into `gradients`. Unlike
             # metric.backward() it touches no parameter `.grad` buffer.
-            if inputs:
-                torch.autograd.grad(metric, inputs=list(inputs.values()), allow_unused=True)
+            returned = (
+                torch.autograd.grad(
+                    metric,
+                    inputs=[live[name] for name in captured_names],
+                    allow_unused=True,
+                    retain_graph=False,
+                )
+                if captured_names
+                else ()
+            )
     finally:
         for handle in handles:
             handle.remove()
 
-    return GradientCache(
-        activations=activations,
-        # None where the metric does not depend on the point: its backward hook never fires.
-        gradients={name: gradients.get(name) for name in activations},
-        metric=metric.detach(),
-    )
+    # A point's own backward hook never fires where the backward stops at it: nothing
+    # requested is upstream of it, or another hook replaced its tensor. But
+    # torch.autograd.grad returns that gradient, in the shape the forward uses. Backfill
+    # any point the hooks missed from that return, converted as the hooks convert theirs.
+    for name, grad in zip(captured_names, returned):
+        if gradients.get(name) is None:
+            conversion = hook_dict[name].hook_conversion
+            if grad is not None and conversion is not None:
+                grad = conversion.convert(grad)
+            gradients[name] = None if grad is None else grad.detach().clone()
+
+    return GradientCache(activations=activations, gradients=gradients, metric=metric.detach())
 
 
 def capture_writer_outputs(

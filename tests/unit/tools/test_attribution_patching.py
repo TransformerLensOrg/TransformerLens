@@ -217,16 +217,20 @@ def test_gradient_cache_matches_closed_form_linear_gradient() -> None:
     torch.testing.assert_close(grad, expected)
 
 
-@pytest.mark.parametrize("hook", ["attn.hook_q", "attn.hook_k", "attn.hook_v", "attn.hook_z"])
-def test_gradient_cache_of_per_head_points_alone(hook: str) -> None:
-    """A real bridge hands per-head hooks a reshaped view that its forward never consumes."""
+def _tiny_gpt2_bridge() -> TransformerBridge:
     torch.manual_seed(0)
     config = GPT2Config(
         vocab_size=D_VOCAB, n_positions=8, n_embd=8, n_layer=2, n_head=2, initializer_range=0.5
     )
-    model = build_bridge_from_module(
+    return build_bridge_from_module(
         GPT2LMHeadModel(config), "GPT2LMHeadModel", hf_config=config
     ).eval()
+
+
+@pytest.mark.parametrize("hook", ["attn.hook_q", "attn.hook_k", "attn.hook_v", "attn.hook_z"])
+def test_gradient_cache_of_per_head_points_alone(hook: str) -> None:
+    """A real bridge hands per-head hooks a reshaped view that its forward never consumes."""
+    model = _tiny_gpt2_bridge()
     names = [f"blocks.{layer}.{hook}" for layer in range(2)]
     tokens = torch.tensor([[1, 2, 3]])
     metric = _metric_fn(answer=1, wrong=2)
@@ -243,6 +247,26 @@ def test_gradient_cache_of_per_head_points_alone(hook: str) -> None:
     assert set(result.gradients) == set(names)
     for name in names:
         torch.testing.assert_close(result.gradients[name], offsets[name].grad, rtol=1e-4, atol=1e-6)
+
+
+@pytest.mark.parametrize("hook", ["hook_embed", "blocks.1.hook_resid_pre", "blocks.1.attn.hook_z"])
+def test_gradient_cache_of_a_point_whose_tensor_another_hook_replaces(hook: str) -> None:
+    """Integrated gradients put a tensor of their own at the point they differentiate."""
+    model = _tiny_gpt2_bridge()
+    tokens = torch.tensor([[1, 2, 3]])
+    metric = _metric_fn(answer=1, wrong=2)
+    replacements = []
+
+    def replace(value: torch.Tensor, hook: HookPoint) -> torch.Tensor:
+        replacements.append((0.5 * value.detach()).requires_grad_())
+        return replacements[-1]
+
+    with model.hooks(fwd_hooks=[(hook, replace)]):
+        result = cache_activation_and_gradient(model, tokens, metric, names_filter=[hook])
+        metric(model(tokens)).backward()
+
+    torch.testing.assert_close(result.activations[hook], replacements[0].detach())
+    torch.testing.assert_close(result.gradients[hook], replacements[1].grad)
 
 
 def test_gradient_cache_holds_none_where_the_metric_does_not_depend_on_the_point() -> None:
@@ -262,7 +286,7 @@ def test_gradient_cache_removes_its_hooks_when_the_metric_is_not_scalar() -> Non
         cache_activation_and_gradient(model, model.to_tokens("prompt"), lambda logits: logits)
     for hook_point in model.hook_dict.values():
         assert not hook_point.has_hooks()
-        assert not hook_point._forward_pre_hooks
+        assert not hook_point._forward_hooks
 
 
 def test_gradient_cache_activation_only_skips_gradients() -> None:
