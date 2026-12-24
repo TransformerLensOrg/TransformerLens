@@ -4,11 +4,12 @@ Supports XGLMForCausalLM (facebook/xglm-*).
 Assumes add_cross_attention=False (all published XGLM checkpoints).
 """
 
-from typing import Any
+from typing import Any, Optional
+
+import torch
 
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
-    AttentionBridge,
     BlockBridge,
     EmbeddingBridge,
     LinearBridge,
@@ -17,6 +18,26 @@ from transformer_lens.model_bridge.generalized_components import (
     PosEmbedBridge,
     UnembeddingBridge,
 )
+from transformer_lens.model_bridge.supported_architectures.opt import (
+    _OptAttentionBridge,
+)
+
+
+class _XGLMAttentionBridge(_OptAttentionBridge):
+    """XGLM's attention is OPT's, except in how HF masks and softmaxes the scores."""
+
+    def _mask_scores(
+        self, scores: torch.Tensor, attention_mask: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        scores = super()._mask_scores(scores, attention_mask)
+        if self.compatibility_mode:
+            return scores
+        # A negative score plus HF's finite mask value overflows to -inf in float16.
+        return scores.clamp(min=torch.finfo(scores.dtype).min)
+
+    def _softmax(self, scores: torch.Tensor) -> torch.Tensor:
+        dtype = torch.float32 if scores.dtype == torch.float16 else None
+        return self._masked_softmax(scores, dtype=dtype).to(scores.dtype)
 
 
 class XGLMArchitectureAdapter(ArchitectureAdapter):
@@ -75,12 +96,11 @@ class XGLMArchitectureAdapter(ArchitectureAdapter):
                         config=self.cfg,
                         use_native_layernorm_autograd=True,
                     ),
-                    "attn": AttentionBridge(
+                    "attn": _XGLMAttentionBridge(
                         name="self_attn",
                         config=self.cfg,
                         requires_attention_mask=True,
                         attention_mask_4d=True,  # (batch, 1, tgt_len, src_len)
-                        reconstructs_attn_scores=True,
                         submodules={
                             "q": LinearBridge(name="q_proj"),
                             "k": LinearBridge(name="k_proj"),

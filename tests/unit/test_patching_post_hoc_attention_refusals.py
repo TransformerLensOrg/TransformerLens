@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict, List, Type
 
 import pytest
 import torch
-from transformers import AutoModelForCausalLM, GPT2Config, GPTNeoConfig
+from transformers import AutoModelForCausalLM, GPT2Config, NanoChatConfig
 
 from transformer_lens import patching
 from transformer_lens.config import TransformerBridgeConfig
@@ -59,19 +59,22 @@ def _hf_bridge(architecture: str, config):
 
 
 @pytest.fixture(scope="module")
-def gpt_neo():
+def nanochat():
     # initializer_range widened so the attention is far from uniform and patches move the metric.
-    config = GPTNeoConfig(
+    config = NanoChatConfig(
         hidden_size=16,
-        num_layers=2,
-        num_heads=4,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
         intermediate_size=32,
-        attention_types=[[["global", "local"], 1]],
         max_position_embeddings=32,
         vocab_size=32,
         initializer_range=0.5,
+        bos_token_id=0,
+        eos_token_id=1,
+        pad_token_id=1,
     )
-    return _hf_bridge("GPTNeoForCausalLM", config)
+    return _hf_bridge("NanoChatForCausalLM", config)
 
 
 @pytest.fixture(scope="module")
@@ -100,25 +103,25 @@ def _count_forwards(model) -> list:
 
 @pytest.mark.parametrize("entry", list(PATTERN_ENTRY_POINTS))
 @torch.no_grad()
-def test_pattern_patching_refuses_delegating_attention(gpt_neo, entry):
-    _, cache = gpt_neo.run_with_cache(CLEAN)
-    calls = _count_forwards(gpt_neo)
+def test_pattern_patching_refuses_delegating_attention(nanochat, entry):
+    _, cache = nanochat.run_with_cache(CLEAN)
+    calls = _count_forwards(nanochat)
     try:
         with pytest.raises(
             ValueError,
             match=r"blocks\.0\.attn\.hook_pattern.*attention pattern cannot be patched",
         ):
-            PATTERN_ENTRY_POINTS[entry](gpt_neo, CORRUPT, cache, _metric)
+            PATTERN_ENTRY_POINTS[entry](nanochat, CORRUPT, cache, _metric)
     finally:
-        gpt_neo._forward_pre_hooks.clear()
+        nanochat._forward_pre_hooks.clear()
     assert calls == []
 
 
 @torch.no_grad()
-def test_attn_scores_patching_refuses_delegating_attention(gpt_neo):
-    _, cache = gpt_neo.run_with_cache(CLEAN)
+def test_attn_scores_patching_refuses_delegating_attention(nanochat):
+    _, cache = nanochat.run_with_cache(CLEAN)
     with pytest.raises(ValueError, match=r"hook_attn_scores.*attention scores cannot be patched"):
-        ATTN_SCORES(gpt_neo, CORRUPT, cache, _metric)
+        ATTN_SCORES(nanochat, CORRUPT, cache, _metric)
 
 
 @pytest.mark.parametrize("entry", list(PATTERN_ENTRY_POINTS))
@@ -173,9 +176,12 @@ COMPUTES_ATTENTION_ITSELF = {
     "supported_architectures.llada._LLaDAAttentionBridge": True,
     "supported_architectures.llada2_moe._LLaDA2FusedAttentionBridge": False,
     "supported_architectures.minicpm._MiniCPMAttentionBridge": True,
+    "supported_architectures.neo._GPTNeoAttentionBridge": True,
     "supported_architectures.openai_gpt._OpenAIGPTJointQKVAttentionBridge": True,
+    "supported_architectures.opt._OptAttentionBridge": True,
     "supported_architectures.pretrain.NativeForwardAttentionBridge": False,
     "supported_architectures.smollm3._SmolLM3AttentionBridge": True,
+    "supported_architectures.xglm._XGLMAttentionBridge": True,
 }
 
 _PREFIX = "transformer_lens.model_bridge."

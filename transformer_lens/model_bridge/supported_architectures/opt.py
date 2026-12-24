@@ -1,7 +1,7 @@
 """OPT architecture adapter."""
 
 import weakref
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 
 import torch
 
@@ -23,6 +23,66 @@ from transformer_lens.model_bridge.generalized_components import (
     PosEmbedBridge,
     UnembeddingBridge,
 )
+
+
+class _OptAttentionBridge(AttentionBridge):
+    """Runs the eager steps of HF's OPTAttention itself, so edits to hook_attn_scores or
+    hook_pattern reach the output."""
+
+    computes_attention_itself: bool = True
+
+    def set_original_component(self, original_component: torch.nn.Module) -> None:
+        """Set the HF module and replace its forward.
+
+        Running the attention as the module's own forward keeps the forward hooks on it
+        firing, which HF records output_attentions with.
+        """
+        # Under sdpa HF passes a causal decoder no mask and relies on this flag. Set it before
+        # wrapping: afterwards the assignment would go to the HF module.
+        self.is_causal = getattr(original_component, "is_causal", False)
+        super().set_original_component(original_component)
+        setattr(original_component, "forward", self._attend)
+
+    def forward(self, hidden_states: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        attention: Any = self.original_component
+        output, pattern = attention(self.hook_in(hidden_states), *args, **kwargs)
+        return self.hook_out(output), pattern
+
+    def _attend(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        attention_mask: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """HF's eager attention, returning the projected output and the pattern."""
+        attention: Any = self.original_component
+        heads = (*hidden_states.shape[:-1], self._get_n_heads(), -1)
+        # HF scales the queries rather than the scores, which rounds differently.
+        q = (self.q(hidden_states) * attention.scaling).reshape(heads).transpose(1, 2)
+        k = self.k(hidden_states).reshape(heads).transpose(1, 2)
+        v = self.v(hidden_states).reshape(heads).transpose(1, 2)
+        k, v = self._update_kv_cache(k, v, **kwargs)
+        scores = self._mask_scores(torch.matmul(q, k.transpose(2, 3)), attention_mask)
+        scores = self.hook_attn_scores(scores)
+        pattern = torch.nn.functional.dropout(
+            self._softmax(scores), p=attention.dropout, training=attention.training
+        )
+        pattern = self.hook_pattern(pattern)
+        z = torch.matmul(pattern, v).transpose(1, 2).contiguous()
+        return self.o(z.reshape(*hidden_states.shape[:-1], -1)), pattern
+
+    def _mask_scores(
+        self, scores: torch.Tensor, attention_mask: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        q_len, kv_len = scores.shape[-2:]
+        return self._apply_reconstruct_attention_mask(
+            scores, attention_mask, seq_len=kv_len, q_seq_len=q_len
+        )
+
+    def _softmax(self, scores: torch.Tensor) -> torch.Tensor:
+        return self._masked_softmax(scores, dtype=torch.float32).to(scores.dtype)
+
 
 # NormalizationBridge fires hook_scale and hook_normalized inside the flattened region too.
 _FLATTENED_HOOKS = ("hook_in", "hook_out", "hook_scale", "hook_normalized")
@@ -186,12 +246,11 @@ class OptArchitectureAdapter(ArchitectureAdapter):
                         config=self.cfg,
                         use_native_layernorm_autograd=True,
                     ),
-                    "attn": AttentionBridge(
+                    "attn": _OptAttentionBridge(
                         name="self_attn",
                         config=self.cfg,
                         requires_attention_mask=True,  # OPT requires attention_mask
                         attention_mask_4d=True,  # OPT expects 4D mask [batch, 1, tgt_len, src_len]
-                        reconstructs_attn_scores=True,
                         submodules={
                             "q": LinearBridge(name="q_proj"),
                             "k": LinearBridge(name="k_proj"),

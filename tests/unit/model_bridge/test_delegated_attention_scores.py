@@ -1,7 +1,7 @@
-"""hook_attn_scores carries what HF softmaxes on bridges that run OPT, XGLM and GPT-Neo attention.
+"""hook_attn_scores carries what is softmaxed on the OPT, XGLM and GPT-Neo bridges.
 
-HF returns only the post-softmax weights, so the bridge reconstructs the scores from the Q and K it
-already sees. Expected values are the tensors HF hands to softmax during the same forward.
+Expected values are the tensors handed to softmax during the same forward, which
+test_opt_xglm_neo_attention_tiny.py checks against HF's own.
 """
 
 import copy
@@ -147,8 +147,7 @@ class _IdentityQuantizedLayer(QuantizedLayer):
         return q_tensor
 
 
-def test_hook_stays_silent_when_the_cache_hides_its_keys(bridge: Any) -> None:
-    """Firing nothing beats firing a tensor that is not the scores, and must not raise."""
+def test_hook_fires_on_every_step_when_the_cache_hides_its_keys(bridge: Any) -> None:
     hf, fired = bridge.original_model, []
 
     def decode_logits() -> torch.Tensor:
@@ -163,7 +162,7 @@ def test_hook_stays_silent_when_the_cache_hides_its_keys(bridge: Any) -> None:
     fired.clear()
     with bridge.hooks(fwd_hooks=[(SCORES.format(0), lambda t, hook: fired.append("hook"))]):
         torch.testing.assert_close(decode_logits(), expected)
-    assert fired == ["hook", "prefill done"]
+    assert fired == ["hook", "prefill done", "hook", "hook"]
 
 
 def test_scores_follow_an_edit_to_the_queries(bridge: Any) -> None:
@@ -221,24 +220,6 @@ def test_gpt_neo_scores_keep_hf_float32_precision() -> None:
     (_, cache), expected = _run_recording_softmax(lambda: bridge.run_with_cache(TOKENS))
     assert cache[SCORES.format(0)].dtype == torch.float32
     _assert_same_scores(cache[SCORES.format(0)], expected[0])
-
-
-def test_nothing_is_reconstructed_unless_the_hook_is_used(bridge: Any) -> None:
-    attention = type(bridge.blocks[0].attn)
-    reconstruct = attention._reconstruct_attn_scores
-    calls: List[int] = []
-
-    def counted(self: Any, *args: Any) -> Any:
-        calls.append(1)
-        return reconstruct(self, *args)
-
-    with pytest.MonkeyPatch.context() as patch, torch.no_grad():
-        patch.setattr(attention, "_reconstruct_attn_scores", counted)
-        bridge(TOKENS)
-        bridge.run_with_cache(TOKENS, names_filter="blocks.0.attn.hook_pattern")
-        assert calls == []
-        bridge.run_with_cache(TOKENS, names_filter=SCORES.format(0))
-    assert calls == [1]
 
 
 def test_other_bridges_that_run_hf_attention_are_unchanged() -> None:
