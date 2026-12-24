@@ -83,3 +83,61 @@ def test_apply_slice_to_batch_dim_identity_on_batchless_cache_is_noop() -> None:
     assert torch.equal(sliced["blocks.0.hook_resid_post"], resid_before)
     with pytest.raises(AssertionError, match="without a batch dim"):
         cache.apply_slice_to_batch_dim(0)
+
+
+def test_batch_size_ignores_none_entries() -> None:
+    cache = ActivationCache(
+        {
+            "blocks.0.hook_resid_pre": torch.randn(2, 5, 4),
+            "blocks.0.hook_optional": None,  # type: ignore[dict-item]
+        },
+        model=None,
+        has_batch_dim=True,
+    )
+    assert cache._batch_size() == 2
+
+
+def test_remove_batch_dim_preserves_none_entries() -> None:
+    cache = ActivationCache(
+        {
+            "blocks.0.hook_resid_pre": torch.randn(1, 5, 4),
+            "blocks.0.hook_optional": None,  # type: ignore[dict-item]
+        },
+        model=None,
+        has_batch_dim=True,
+    )
+    cache.remove_batch_dim()
+
+    assert not cache.has_batch_dim
+    assert cache["blocks.0.hook_resid_pre"].shape == (5, 4)
+    assert cache.cache_dict["blocks.0.hook_optional"] is None
+
+
+def test_apply_slice_to_batch_dim_preserves_none_entries() -> None:
+    cache = ActivationCache(
+        {
+            "blocks.0.hook_resid_pre": torch.randn(3, 5, 4),
+            "blocks.0.hook_optional": None,  # type: ignore[dict-item]
+        },
+        model=None,
+        has_batch_dim=True,
+    )
+    sliced = cache.apply_slice_to_batch_dim((1, 3))
+
+    assert sliced["blocks.0.hook_resid_pre"].shape == (2, 5, 4)
+    assert sliced.cache_dict["blocks.0.hook_optional"] is None
+
+
+def test_to_preserves_none_entries() -> None:
+    cache = ActivationCache(
+        {
+            "blocks.0.hook_resid_pre": torch.randn(1, 5, 4),
+            "blocks.0.hook_optional": None,  # type: ignore[dict-item]
+        },
+        model=None,
+        has_batch_dim=True,
+    )
+    moved = cache.to("cpu")
+
+    assert moved["blocks.0.hook_resid_pre"].device.type == "cpu"
+    assert moved.cache_dict["blocks.0.hook_optional"] is None
