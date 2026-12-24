@@ -133,6 +133,22 @@ class TestVisionAttentionForwardEquivalence:
     def test_output_is_exactly_hfs_eager_output(self, reference, pixel_values, dtype):
         _assert_output_is_exactly_hfs(copy.deepcopy(reference).to(dtype), pixel_values.to(dtype))
 
+    @pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+    def test_padding_masks_are_applied(self, reference, pixel_values, attn_implementation):
+        """HF passes additive masks to an eager module and boolean ones to an sdpa module."""
+        if isinstance(reference.config, SiglipVisionConfig):
+            pytest.skip("HF's SigLIP vision model takes no attention mask")
+        reference = copy.deepcopy(reference)
+        reference.set_attn_implementation(attn_implementation)
+        with torch.no_grad():
+            unmasked = reference(pixel_values).last_hidden_state
+            mask = torch.ones(unmasked.shape[:2], dtype=torch.long)
+            mask[:, -3:] = 0
+            expected = reference(pixel_values, attention_mask=mask).last_hidden_state
+            output = _bridge(reference)(pixel_values, attention_mask=mask)
+        assert (expected - unmasked).abs().max() > 1e-2
+        torch.testing.assert_close(output, expected)
+
     def test_dinov2_softmaxes_in_the_models_dtype(self, pixel_values):
         torch.manual_seed(0)
         config = Dinov2Config(**{k: v for k, v in SHAPE.items() if k != "intermediate_size"})
