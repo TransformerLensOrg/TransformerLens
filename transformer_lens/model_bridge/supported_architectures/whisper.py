@@ -61,6 +61,7 @@ class WhisperArchitectureAdapter(BartFamilyArchitectureAdapter):
     force_scale_embedding = False
     has_final_stack_norm = True
     unembed_name = "proj_out"
+    attention_scales_queries = True
     audio_input_name = "input_features"
     # P1 (component + forward parity vs HF) only: P2-P4 drive the model with text prompts.
     applicable_phases = [1]

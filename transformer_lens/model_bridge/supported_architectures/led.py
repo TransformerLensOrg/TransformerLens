@@ -16,6 +16,8 @@ q_global/k_global/v_global when global attention is requested.
 
 from typing import Any
 
+import torch
+
 from transformer_lens.model_bridge.generalized_components import (
     AttentionBridge,
     LinearBridge,
@@ -25,6 +27,7 @@ from transformer_lens.model_bridge.generalized_components.base import (
 )
 from transformer_lens.model_bridge.supported_architectures.bart import (
     BartArchitectureAdapter,
+    _BartAttentionBridge,
 )
 
 
@@ -33,8 +36,23 @@ class _LEDEncoderQueryBridge(CloneOutputUnderGradMixin, LinearBridge):
     ``/=``; clone under grad (see mixin)."""
 
 
+class _LEDDecoderAttentionBridge(_BartAttentionBridge):
+    """LED's decoder layer unpacks the cache as a third value."""
+
+    def forward(
+        self, hidden_states: torch.Tensor, *args: Any, past_key_values: Any = None, **kwargs: Any
+    ) -> Any:
+        output, pattern = super().forward(
+            hidden_states, *args, past_key_values=past_key_values, **kwargs
+        )
+        return output, pattern, past_key_values
+
+
 class LEDArchitectureAdapter(BartArchitectureAdapter):
     """Architecture adapter for LEDForConditionalGeneration models."""
+
+    attention_scales_queries = True
+    attention_bridge_cls = _LEDDecoderAttentionBridge
 
     def __init__(self, cfg: Any) -> None:
         """Initialize the LED architecture adapter."""
