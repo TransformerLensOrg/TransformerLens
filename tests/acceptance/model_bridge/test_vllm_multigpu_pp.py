@@ -1,4 +1,4 @@
-"""PP=2 validation for the vLLM driver — real engine, real model, >= 2 GPUs.
+"""PP=2 validation for the vLLM driver — real engine, real model, >= 2 GPUs or CPU ranks.
 
 Run on a multi-GPU box with the ``vllm`` extra installed (own process — the
 sibling TP suite boots its own engines):

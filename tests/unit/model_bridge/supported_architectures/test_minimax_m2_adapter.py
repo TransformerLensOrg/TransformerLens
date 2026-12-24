@@ -6,6 +6,8 @@ Download-free: tiny synthetic configs plus an in-memory tiny HF model.
 from types import SimpleNamespace
 
 import pytest
+from transformers import MiniMaxM2Config
+from transformers import MiniMaxM2ForCausalLM as _MiniMaxM2ForCausalLM
 
 from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.factories.architecture_adapter_factory import (
@@ -23,14 +25,6 @@ from transformer_lens.model_bridge.generalized_components import (
 from transformer_lens.model_bridge.supported_architectures.minimax_m2 import (
     MiniMaxM2ArchitectureAdapter,
 )
-
-try:
-    from transformers import MiniMaxM2Config
-    from transformers import MiniMaxM2ForCausalLM as _MiniMaxM2ForCausalLM
-
-    _MINIMAX_M2_AVAILABLE = True
-except ImportError:
-    _MINIMAX_M2_AVAILABLE = False
 
 
 def _make_cfg(**overrides) -> TransformerBridgeConfig:
@@ -152,10 +146,6 @@ def _make_tiny_hf_model():
     return model
 
 
-@pytest.mark.skipif(
-    not _MINIMAX_M2_AVAILABLE,
-    reason="MiniMaxM2Config / MiniMaxM2ForCausalLM not available in installed transformers",
-)
 class TestMiniMaxM2Integration:
     @pytest.fixture(scope="class")
     def bridge_and_model(self):

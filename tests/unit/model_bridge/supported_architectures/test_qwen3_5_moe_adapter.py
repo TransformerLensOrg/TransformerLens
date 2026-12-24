@@ -7,20 +7,14 @@ GatedDeltaNet machinery is exercised by test_qwen3_5_adapter.py.
 from types import SimpleNamespace
 
 import pytest
+from transformers import Qwen3_5MoeForCausalLM as _Qwen3_5MoeForCausalLM
+from transformers import Qwen3_5MoeTextConfig
 
 from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.factories.architecture_adapter_factory import (
     SUPPORTED_ARCHITECTURES,
 )
 from transformer_lens.tools.model_registry import HF_SUPPORTED_ARCHITECTURES
-
-try:
-    from transformers import Qwen3_5MoeForCausalLM as _Qwen3_5MoeForCausalLM
-    from transformers import Qwen3_5MoeTextConfig
-
-    _QWEN3_5_MOE_AVAILABLE = True
-except ImportError:
-    _QWEN3_5_MOE_AVAILABLE = False
 
 
 def _make_bridge_cfg(**overrides):
@@ -269,10 +263,6 @@ def _make_tiny_bridge():
     return TransformerBridge(hf_model, adapter, tokenizer=MagicMock()), hf_model
 
 
-@pytest.mark.skipif(
-    not _QWEN3_5_MOE_AVAILABLE,
-    reason="Qwen3_5MoeTextConfig / Qwen3_5MoeForCausalLM not available in installed transformers",
-)
 class TestQwen3_5MoeIntegration:
     @pytest.fixture(scope="class")
     def bridge_and_model(self):

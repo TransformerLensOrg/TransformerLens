@@ -53,6 +53,8 @@ class Olmo2ArchitectureAdapter(ArchitectureAdapter):
         # folding into QKV/MLP weights is incorrect — the norms apply to the
         # output, not the input. Same pattern as BERT and Phi-3.
         self.supports_fold_ln = False
+        # ln_final is a pre-norm of the unembedding, so it still folds.
+        self.supports_fold_final_ln = True
         # Force eager attention for numerical consistency with benchmark reference.
         # PositionEmbeddingsAttentionBridge delegates to native HF attention, so
         # both bridge and reference must use the same implementation.

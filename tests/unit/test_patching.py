@@ -4,6 +4,7 @@ Runs on a tiny random native bridge: the assertions are structural
 (shape/finiteness/variation), so learned weights are unnecessary.
 """
 
+import numpy as np
 import pytest
 import torch
 
@@ -208,6 +209,96 @@ def test_baseline_effect_and_normalization(batched):
     assert reduced.reduced and reduced.baseline.shape == ()
     with pytest.raises(ValueError, match="reduce='none'"):
         reduced.stderr()
+
+
+def test_patching_preserves_float64_effect_with_metric_offset(batched):
+    from transformer_lens.patching import get_act_patch_resid_pre
+
+    model, _, corrupt, _ = batched
+    clean = corrupt.clone()
+    clean[:, -1] = (corrupt[:, -1] + 1) % model.cfg.d_vocab
+    with torch.no_grad():
+        clean_logits, cache = model.run_with_cache(clean)
+        corrupted_logits = model(corrupt)
+
+    def small_metric(logits):
+        return logits[:, -1, 3].double() * 1e-8
+
+    def shifted_metric(logits):
+        return 1 + small_metric(logits)
+
+    result = get_act_patch_resid_pre(
+        model,
+        corrupt,
+        cache,
+        {"ordinary": _per_example, "small": small_metric, "shifted": shifted_metric},
+        reduce="none",
+        baseline=True,
+    )
+    for name, metric in (("shifted", shifted_metric), ("small", small_metric)):
+        selected = result[name]
+        expected = metric(clean_logits) - metric(corrupted_logits)
+        assert (expected != 0).all()
+        torch.testing.assert_close(
+            selected.effect()[0, -1], expected, atol=1e-15, rtol=1e-5, check_dtype=False
+        )
+        assert selected.values.dtype == torch.float64
+        recovery = selected.normalized(metric(clean_logits))[0, -1]
+        torch.testing.assert_close(recovery, torch.ones_like(expected))
+        python_recovery = selected.normalized(metric(clean_logits).tolist())[0, -1]
+        torch.testing.assert_close(python_recovery, recovery, rtol=0, atol=0)
+
+
+def test_normalized_preserves_python_float_for_scalar_result(batched):
+    from transformer_lens.patching import get_act_patch_resid_pre
+
+    model, _, corrupt, cache = batched
+    calls = 0
+    clean = 1.0 + 1e-9
+
+    def metric(logits):
+        nonlocal calls
+        calls += 1
+        return logits.new_tensor(1.0 if calls == 1 else clean, dtype=torch.float64)
+
+    result = get_act_patch_resid_pre(model, corrupt, cache, metric, baseline=True)
+    torch.testing.assert_close(result.normalized(clean), torch.ones_like(result.values))
+
+
+def test_normalized_keeps_a_wider_clean_baseline(batched):
+    from transformer_lens.patching import get_act_patch_resid_pre
+
+    model, _, corrupt, cache = batched
+    result = get_act_patch_resid_pre(
+        model, corrupt, cache, _per_example, reduce="none", baseline=True
+    )
+    assert result.baseline is not None
+    corrupted = result.baseline
+    clean = corrupted.double() + 1e-10
+    expected = result.effect().double() / (clean - corrupted)
+    recovery = result.normalized(clean)
+    assert torch.isfinite(recovery).all()
+    torch.testing.assert_close(recovery, expected)
+    assert not torch.isfinite(result.normalized(corrupted)).any()
+
+
+def test_patching_promotes_storage_when_a_later_metric_is_wider(batched):
+    from transformer_lens.patching import get_act_patch_resid_pre
+
+    model, _, corrupt, cache = batched
+    calls = 0
+
+    def metric(logits):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return logits.new_tensor(0.5, dtype=torch.float32)
+        return np.float64(1 + 1e-12)
+
+    values = get_act_patch_resid_pre(model, corrupt, cache, metric).flatten()
+    expected = torch.full_like(values, 1 + 1e-12, dtype=torch.float64)
+    expected[0] = 0.5
+    torch.testing.assert_close(values, expected, atol=0, rtol=0)
 
 
 def test_statistics_on_patching_result(batched):

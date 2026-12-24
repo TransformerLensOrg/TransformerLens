@@ -57,7 +57,7 @@ def _position_embeddings_adapters() -> list[str]:
 
 
 class _FakeHFAttn(nn.Module):
-    """Synthetic HF attention module with q/k/v/o + optional QK-norms."""
+    """Synthetic HF attention module with q/k/v/o + optional QK-norms and gate."""
 
     def __init__(
         self,
@@ -67,6 +67,7 @@ class _FakeHFAttn(nn.Module):
         n_kv_heads: int,
         with_q_norm: bool,
         with_k_norm: bool,
+        with_gate: bool = False,
     ) -> None:
         super().__init__()
         self.head_dim = head_dim
@@ -82,6 +83,9 @@ class _FakeHFAttn(nn.Module):
             self.q_norm = nn.LayerNorm(head_dim, elementwise_affine=True)
         if with_k_norm:
             self.k_norm = nn.LayerNorm(head_dim, elementwise_affine=True)
+        if with_gate:
+            # Per-head output gate (LFM3 g_proj): one logit per head.
+            self.gate_proj = nn.Linear(d_model, n_heads, bias=False)
 
 
 def _make_fake_hf_attn(
@@ -98,6 +102,7 @@ def _make_fake_hf_attn(
         n_kv_heads=n_kv_heads,
         with_q_norm="q_norm" in attn_bridge.submodules,
         with_k_norm="k_norm" in attn_bridge.submodules,
+        with_gate="gate" in attn_bridge.submodules,
     )
 
 
