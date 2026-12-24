@@ -168,6 +168,7 @@ COMPUTES_ATTENTION_ITSELF = {
     "supported_architectures.cohere._Cohere2AttentionBridge": True,
     "supported_architectures.dinov2._Dinov2AttentionBridge": True,
     "supported_architectures.exaone4._Exaone4AttentionBridge": True,
+    "supported_architectures.gptj._GPTJAttentionBridge": True,
     "supported_architectures.internlm2._InternLM2AttentionBridge": True,
     "supported_architectures.jetmoe._JetMoeAttentionBridge": False,
     "supported_architectures.llada._LLaDAAttentionBridge": True,
