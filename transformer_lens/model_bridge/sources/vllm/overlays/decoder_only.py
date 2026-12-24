@@ -7,7 +7,9 @@ shared abstraction, so one file works for Llama, Qwen, Mistral, Gemma, Phi3,
 Qwen3, Kimi, GLM, and every other model that inherits the standard shape.
 
 Non-decoder-only architectures (Mamba SSM, T5 encoder-decoder, BERT, MoE
-per-expert) break the convention and would need their own overlays.
+per-expert) break the convention and would need their own overlays. GPT-2 and
+GPT-NeoX keep the shape under other module names: their overlays subclass this
+one and override the paths below.
 
 Two hooks capture different points than HF/HookedTransformer:
 
@@ -17,9 +19,10 @@ Two hooks capture different points than HF/HookedTransformer:
 - ``ln_final.hook_normalized``: vLLM exposes ``x * rsqrt(var+eps) * weight``;
   HF/HT exposes the pre-weight value. The driver un-folds the user-facing
   capture (÷ weight, or ÷ (1 + weight) for Gemma) so the cache matches
-  ``boot_transformers``; logit reconstruction consumes the raw post-weight
-  value internally. If the norm weight is unreachable the driver warns and
-  serves the raw post-weight value.
+  ``boot_transformers``, and edits act on that same pre-weight value; logit
+  reconstruction consumes the raw post-weight value internally. If the norm
+  weight is unreachable the driver warns, serves the raw post-weight value and
+  edits that.
 """
 from __future__ import annotations
 
@@ -31,6 +34,12 @@ from .base import AdapterOverlay
 class DecoderOnlyOverlay(AdapterOverlay):
     """Default overlay for vLLM decoder-only models."""
 
+    embed_path = "model.embed_tokens"
+    layers_path = "model.layers"
+    attn_name = "self_attn"
+    mlp_name = "mlp"
+    final_norm_path = "model.norm"
+
     def capture_specs(self, hf_config: Any) -> Dict[str, Tuple[str, int]]:
         d_model = hf_config.hidden_size
         n_layers = hf_config.num_hidden_layers
@@ -40,13 +49,14 @@ class DecoderOnlyOverlay(AdapterOverlay):
         # would install but never fire. See nonfiring_hooks() below; the
         # driver synthesizes the next-token logits from vLLM's sampler output.
         specs: Dict[str, Tuple[str, int]] = {
-            "embed.hook_out": ("model.embed_tokens", d_model),
-            "ln_final.hook_normalized": ("model.norm", d_model),
+            "embed.hook_out": (self.embed_path, d_model),
+            "ln_final.hook_normalized": (self.final_norm_path, d_model),
         }
         for i in range(n_layers):
-            specs[f"blocks.{i}.hook_out"] = (f"model.layers.{i}", d_model)
-            specs[f"blocks.{i}.attn.hook_out"] = (f"model.layers.{i}.self_attn", d_model)
-            specs[f"blocks.{i}.mlp.hook_out"] = (f"model.layers.{i}.mlp", d_model)
+            layer = f"{self.layers_path}.{i}"
+            specs[f"blocks.{i}.hook_out"] = (layer, d_model)
+            specs[f"blocks.{i}.attn.hook_out"] = (f"{layer}.{self.attn_name}", d_model)
+            specs[f"blocks.{i}.mlp.hook_out"] = (f"{layer}.{self.mlp_name}", d_model)
         return specs
 
     def nonfiring_hooks(self) -> List[str]:

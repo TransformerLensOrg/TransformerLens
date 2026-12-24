@@ -66,6 +66,7 @@ def test_reconstruction_matches_hf_logits_probabilities_and_loss(family, scale):
     overlay = SimpleNamespace(
         capture_specs=lambda _: {"ln_final.hook_normalized": ("model.norm", 16)},
         nonfiring_hooks=lambda: [],
+        unembed_paths=lambda: ("lm_head", "model.embed_tokens"),
     )
     driver = VLLMDriver(engine, adapter, None, overlay, config, max_num_batched_tokens=16)
     captures = {}

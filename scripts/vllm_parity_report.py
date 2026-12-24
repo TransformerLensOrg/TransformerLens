@@ -5,18 +5,23 @@ activations are numerically unverified. For each model this boots both backends 
 fp32 (isolating the boundary mapping from dtype/kernel-precision differences) and diffs
 the fireable capture points the vLLM driver OFFERS (``driver.supported_hook_points``):
 
-- ``embed.hook_out`` and per-layer ``blocks.{i}.hook_out`` / ``attn.hook_out`` /
-  ``mlp.hook_out`` are semantically identical to boot_transformers and compared directly.
+- ``embed.hook_out`` (and GPT-2's ``pos_embed.hook_out``) and per-layer
+  ``blocks.{i}.hook_out`` / ``attn.hook_out`` / ``mlp.hook_out`` are semantically
+  identical to boot_transformers and compared directly.
 - ``ln_final.hook_normalized`` is un-folded to the pre-weight convention by the driver
-  itself (÷ weight, or ÷ (1+weight) for Gemma), so it is compared directly too; a
-  driver-side un-fold regression shows up as an O(1) mismatch on this hook. The
-  re-folded diff is also reported so a wrong un-fold direction is distinguishable.
+  itself (minus a LayerNorm's bias, then ÷ weight, or ÷ (1+weight) for Gemma), so it is
+  compared directly too; a driver-side un-fold regression shows up as an O(1) mismatch
+  on this hook. The re-folded diff is also reported so a wrong un-fold direction is
+  distinguishable.
 
-Non-fireable points (fused attention pattern/scores/rope, unembed) are withheld and
-reported, not compared. A final-position argmax agreement check sanity-checks logits.
+Edits at ``ln_final.hook_normalized`` must act on that same pre-weight value, so the logits
+after a scale and an add there are compared as well. Non-fireable points (fused attention
+pattern/scores/rope, unembed) are withheld and reported, not compared. A final-position
+argmax agreement check sanity-checks logits.
 
-GPU-ONLY: requires a CUDA device and a working ``vllm`` install (pinned build). This is
-NOT a CPU/per-PR CI job — it SKIPs cleanly when vLLM or a GPU is unavailable.
+Runs on a CUDA device with the pinned ``vllm`` build. Without one it runs on vLLM's CPU
+build if that is the installed ``vllm`` (as ``.github/workflows/vllm-cpu.yml`` does; that
+checks capture, not CUDA graphs or GPU kernel numerics), and otherwise SKIPs cleanly.
 
 Run:  uv run python scripts/vllm_parity_report.py
 Env:  TL_PARITY_MODELS="id1,id2,..."  overrides the model list.
@@ -25,6 +30,8 @@ Env:  TL_PARITY_MODELS="id1,id2,..."  overrides the model list.
                                       same PASS bar as TP=1 (needs >= TP GPUs).
       TL_PARITY_PP=2                  boot vLLM with pipeline_parallel_size=2
                                       (needs >= TP*PP GPUs).
+      TL_PARITY_STRICT=1              exit non-zero on any SKIP too (CI: a model that
+                                      did not run is not a pass).
 """
 from __future__ import annotations
 
@@ -33,6 +40,7 @@ import json
 import os
 import sys
 import warnings
+from typing import Any
 
 warnings.filterwarnings("ignore")
 
@@ -47,6 +55,8 @@ DEFAULT_MODELS = [
     "Qwen/Qwen3-0.6B",  # Qwen3
     "meta-llama/Llama-3.2-1B",  # Llama (gated)
     "google/gemma-2-2b",  # Gemma2 (gated) — exercises the (1 + weight) ln_final un-fold
+    "openai-community/gpt2",  # GPT-2 overlay: learned positions, LayerNorm bias in the un-fold
+    "EleutherAI/pythia-70m",  # GPT-NeoX overlay: parallel attention/MLP, embed_out unembedding
 ]
 
 PROMPT = "The quick brown fox"
@@ -63,6 +73,12 @@ RTOL = float(os.environ.get("TL_VLLM_RTOL", "2e-2"))
 REL_BAND = float(os.environ.get("TL_VLLM_REL", "2e-3"))
 TP = int(os.environ.get("TL_PARITY_TP", "1"))
 PP = int(os.environ.get("TL_PARITY_PP", "1"))
+STRICT = os.environ.get("TL_PARITY_STRICT") == "1"
+# The preflight admits a CUDA-less run only on vLLM's CPU build.
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+# vLLM's CPU build reads gpu_memory_utilization as a share of host RAM per worker; 1 GiB of KV
+# cache holds max_model_len=2048 for every default model and fits a small CI runner.
+CPU_BOOT_KWARGS: dict[str, Any] = {"kv_cache_memory_bytes": 1 << 30} if DEVICE == "cpu" else {}
 
 # vLLM capture kind -> TransformerBridge-native hook name (per-layer uses {i}).
 DIRECT_KINDS = {
@@ -71,7 +87,14 @@ DIRECT_KINDS = {
     "mlp_out": "blocks.{i}.mlp.hook_out",
 }
 EMBED_HOOK = "embed.hook_out"
+POS_EMBED_HOOK = "pos_embed.hook_out"
 LNF_HOOK = "ln_final.hook_normalized"
+# Applied after the norm's weight and bias, a scale would scale the bias too and an add would
+# skip the weight.
+LNF_EDITS = [
+    ({"op": "scale", "factor": 0.5}, lambda value, hook: value * 0.5),
+    ({"op": "add", "value": 1.0}, lambda value, hook: value + 1.0),
+]
 
 
 def _to2d(t: torch.Tensor) -> torch.Tensor:
@@ -94,13 +117,15 @@ def _diff(a: torch.Tensor, b: torch.Tensor) -> tuple[float, bool, str]:
     return d, ok, f"abs={d:.2e} rel={d / max(scale, 1e-9):.2e} scale={scale:.1f}"
 
 
-def _refold_lnf(vllm_val: torch.Tensor, weight: torch.Tensor, is_gemma: bool) -> torch.Tensor:
-    """Re-apply the norm weight to the driver's (pre-weight) ln_final capture — used only
-    as a diagnostic so a wrong un-fold direction in the driver reads as 'refolded matches'
-    instead of an opaque mismatch."""
-    w = weight.detach().to(vllm_val.device, torch.float32)
-    factor = (1.0 + w) if is_gemma else w
-    return vllm_val.to(torch.float32) * factor
+def _refold_lnf(
+    hf_val: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None, is_gemma: bool
+) -> torch.Tensor:
+    """Apply the norm weight (and a LayerNorm's bias) to HF's pre-weight ln_final value: what
+    the driver would serve without its un-fold. Diagnostic only, so that a lost un-fold reads
+    as 'refolded matches' instead of an opaque mismatch."""
+    w = weight.detach().to(hf_val.device, torch.float32)
+    refolded = hf_val.to(torch.float32) * ((1.0 + w) if is_gemma else w)
+    return refolded if bias is None else refolded + bias.detach().to(refolded)
 
 
 def verify(model_id: str) -> dict:
@@ -111,8 +136,8 @@ def verify(model_id: str) -> dict:
     hf = vllm = None
     try:
         # Matched fp32 both sides so the comparison isolates the boundary mapping, not
-        # dtype. HF ref on the same CUDA device as vLLM; tensors are moved to CPU to diff.
-        hf = TransformerBridge.boot_transformers(model_id, device="cuda", dtype=torch.float32)
+        # dtype. HF ref on vLLM's device; tensors are moved to CPU to diff.
+        hf = TransformerBridge.boot_transformers(model_id, device=DEVICE, dtype=torch.float32)
         arch = getattr(hf.cfg, "architecture", "?")
         result["arch"] = arch
         is_gemma = "gemma" in arch.lower() or "gemma" in model_id.lower()
@@ -122,9 +147,11 @@ def verify(model_id: str) -> dict:
         vllm = boot_vllm(
             model_id,
             dtype=torch.float32,
-            max_model_len=2048,
+            # The model's own limit when shorter (GPT-2: 1024 positions).
+            max_model_len=min(2048, hf.cfg.n_ctx),
             tensor_parallel_size=TP,
             pipeline_parallel_size=PP,
+            **CPU_BOOT_KWARGS,
         )
         offered = vllm._driver.supported_hook_points
 
@@ -140,7 +167,7 @@ def verify(model_id: str) -> dict:
         # gradual growth = kernel-noise accumulation, a cliff at one layer = capture bug.
         all_layers = bool(os.environ.get("TL_PARITY_ALL_LAYERS"))
         layer_ids = range(n_layers) if all_layers else sorted({0, n_layers - 1})
-        checks = [(EMBED_HOOK, EMBED_HOOK)]
+        checks = [(EMBED_HOOK, EMBED_HOOK), (POS_EMBED_HOOK, POS_EMBED_HOOK)]
         for i in layer_ids:
             for name in DIRECT_KINDS.values():
                 hk = name.format(i=i)
@@ -174,13 +201,27 @@ def verify(model_id: str) -> dict:
             if ok:
                 notes.append(f"ln_final direct={d:.2e}")
             else:
-                weight = vllm._driver.get_param("model.norm.weight")
+                # The overlay names the final norm: model.norm, transformer.ln_f, ...
+                norm_path = vllm._driver._capture_paths[LNF_HOOK]
+                weight = vllm._driver.get_param(f"{norm_path}.weight")
                 detail = f"{LNF_HOOK} maxdiff={d:.2e}"
                 if weight is not None:
-                    refolded = _refold_lnf(v_cache[LNF_HOOK], weight, is_gemma)
-                    rf_d, rf_ok, _rf = _diff(hf_cache[LNF_HOOK], refolded)
+                    bias = vllm._driver.get_param(f"{norm_path}.bias")
+                    refolded = _refold_lnf(hf_cache[LNF_HOOK], weight, bias, is_gemma)
+                    rf_d, rf_ok, _rf = _diff(refolded, v_cache[LNF_HOOK])
                     detail += f" (refolded={rf_d:.2e}{', un-fold regressed' if rf_ok else ''})"
                 mism.append(detail)
+
+        if LNF_HOOK in offered and vllm._driver.provides_sequence_logits:
+            for spec, edit in LNF_EDITS:
+                hf_edited = hf.run_with_hooks(toks, fwd_hooks=[(LNF_HOOK, edit)])
+                v_edited = vllm.forward(toks, intervene={LNF_HOOK: spec})
+                d, ok, profile = _diff(hf_edited, v_edited)
+                worst = max(worst, d if d != float("inf") else worst)
+                if ok:
+                    notes.append(f"ln_final {spec['op']} logits={d:.2e}")
+                else:
+                    mism.append(f"logits after ln_final {spec['op']} {profile}")
 
         # Logit sanity: the driver reconstructs full-sequence logits host-side; check the
         # final-position top-1 agrees (reusing the run_with_cache logits — no second forward).
@@ -218,9 +259,16 @@ def verify(model_id: str) -> dict:
 
 
 def _preflight() -> str | None:
-    """Return a human reason to abort (no GPU / no vllm), or None if runnable."""
+    """Return a human reason to abort (no GPU or CPU build / no vllm), or None if runnable."""
     if not torch.cuda.is_available():
-        return "no CUDA device — vLLM capture only materializes in a real GPU forward"
+        try:
+            from vllm.platforms import current_platform
+        except Exception as e:
+            return f"no CUDA device and vllm not importable ({type(e).__name__}: {e})"
+        # Without a GPU only vLLM's CPU build can serve the forward.
+        if not current_platform.is_cpu():
+            return "no CUDA device and the installed vllm is not its CPU build"
+        return None
     if TP * PP > torch.cuda.device_count():
         return (
             f"TL_PARITY_TP={TP} x TL_PARITY_PP={PP} needs {TP * PP} GPUs but only "
@@ -279,8 +327,11 @@ def main() -> None:
     reason = _preflight()
     if reason is not None:
         print(f"SKIP ALL: {reason}", flush=True)
-        print("This harness is GPU-only and requires a working vllm install.", flush=True)
-        sys.exit(0)
+        print(
+            "This harness needs a working vllm install: a CUDA build with a GPU, or the CPU build.",
+            flush=True,
+        )
+        sys.exit(1 if STRICT else 0)
 
     ids = os.environ.get("TL_PARITY_MODELS")
     models = [m.strip() for m in ids.split(",")] if ids else DEFAULT_MODELS
@@ -300,7 +351,8 @@ def main() -> None:
     print("\nvLLM-CAPTURE-VERIFIED ARCHITECTURES (measured PASS):")
     print("  " + (", ".join(passed) if passed else "(none)"))
     # Non-zero exit if anything actually ran and failed — lets a manual GPU run gate.
-    sys.exit(1 if any(r["status"] == "FAIL" for r in rows) else 0)
+    bad = ("FAIL", "SKIP") if STRICT else ("FAIL",)
+    sys.exit(1 if any(r["status"] in bad for r in rows) else 0)
 
 
 if __name__ == "__main__":

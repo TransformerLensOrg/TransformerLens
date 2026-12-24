@@ -74,6 +74,7 @@ import einops
 import pandas as pd
 import torch
 from jaxtyping import Float, Int
+from numpy.typing import ArrayLike
 from tqdm.auto import tqdm
 from typing_extensions import Literal
 
@@ -115,6 +116,21 @@ _REDUCE_MODES = ("scalar", "mean", "none")
 _RESULT_AXIS_RENAMES = {"head_index": "head", "dest_pos": "pos"}
 
 
+def _metric_device(device: torch.device, dtype: torch.dtype) -> torch.device:
+    # MPS can't store doubles; keep metric results wide on CPU instead.
+    return torch.device("cpu") if device.type == "mps" and dtype == torch.float64 else device
+
+
+def _stack_metric_values(
+    values: Sequence[torch.Tensor], *, dim: int = 0, device: Optional[torch.device] = None
+) -> torch.Tensor:
+    if device is None:
+        device = values[0].device
+    if any(value.dtype == torch.float64 for value in values):
+        device = _metric_device(device, torch.float64)
+    return torch.stack([value.to(device) for value in values], dim=dim)
+
+
 @dataclass
 class PatchingResult:
     """Per-example (or per-metric) activation-patching results with statistics on top.
@@ -128,7 +144,8 @@ class PatchingResult:
     axis exists only when ``reduced`` is ``False``.
 
     Attributes:
-        values: The patched metric values.
+        values: The patched metric values. Float64 metric results on MPS are
+            stored on CPU without moving the model or its activations.
         axis_names: Names of the swept axes, ``[]`` in flat ``index_df`` mode.
         index_df: One row per swept cell, in the order the cells were run.
         metric_names: Metric names, ``["metric"]`` for a single callable.
@@ -215,26 +232,38 @@ class PatchingResult:
         """``values - baseline``: the change each patch makes to the corrupted run, per example."""
         return self._mask_invalid(self.values - self._broadcast_baseline())
 
-    def normalized(self, clean_baseline: torch.Tensor) -> torch.Tensor:
+    def normalized(
+        self, clean_baseline: Union[torch.Tensor, float, int, ArrayLike]
+    ) -> torch.Tensor:
         """``(values - corrupted) / (clean - corrupted)`` per example.
 
         ``clean_baseline`` is the same metric evaluated on the unpatched clean run,
         shaped like ``baseline``. 0 means the patch did nothing, 1 means it
         restored the clean metric. A prompt whose clean and corrupted metrics
         coincide has no recovery scale and yields ``inf`` / ``nan`` for that
-        example; filter such prompts out before normalizing.
+        example; filter such prompts out before normalizing. On MPS, a float64
+        baseline moves only the recovery calculation to CPU.
         """
         corrupted = self._broadcast_baseline()
         baseline = self.baseline
         assert baseline is not None  # _broadcast_baseline raised otherwise
-        clean = torch.as_tensor(clean_baseline, dtype=self.values.dtype, device=self.values.device)
+        result_dtype = torch.promote_types(self.values.dtype, baseline.dtype)
+        # Python numbers have no dtype; infer directly in the result's precision.
+        dtype = result_dtype if getattr(clean_baseline, "dtype", None) is None else None
+        clean = (
+            clean_baseline
+            if isinstance(clean_baseline, torch.Tensor)
+            else torch.as_tensor(clean_baseline, dtype=dtype, device="cpu")
+        )
         if clean.shape != baseline.shape:
             raise ValueError(
                 f"clean_baseline must match baseline shape {tuple(baseline.shape)}, "
                 f"got {tuple(clean.shape)}"
             )
-        clean = clean.reshape(corrupted.shape)
-        return self._mask_invalid((self.values - corrupted) / (clean - corrupted))
+        device = _metric_device(self.values.device, torch.promote_types(result_dtype, clean.dtype))
+        clean = clean.reshape(corrupted.shape).to(device)
+        corrupted = corrupted.to(device)
+        return self._mask_invalid((self.values.to(device) - corrupted) / (clean - corrupted))
 
     def bootstrap_ci(
         self,
@@ -440,6 +469,8 @@ def generic_activation_patch(
     averages a ``[batch]`` metric back to today's tensor; a mapping of metrics
     evaluates all of them on each patched forward. ``baseline=True`` adds one
     unpatched corrupted forward so effects and normalized recovery can be reported.
+    Result storage promotes the default floating dtype with the metric outputs,
+    so higher-precision metrics are not narrowed before computing effects.
 
     Args:
         model: The relevant model
@@ -521,14 +552,17 @@ def generic_activation_patch(
     per_example = reduce != "scalar"
     cell_shape = (len(index_df),) if flattened_output else tuple(index_axis_max_range)
     store_shape = (len(metrics),) + cell_shape + ((batch_size,) if per_example else ())
-    # Create an empty tensor to show the patched metric for each patch
-    store = torch.zeros(store_shape, device=model.cfg.device)
+    # Keep the historical default as a floor, including for integer metrics.
+    store_dtype = torch.get_default_dtype()
+    store: Optional[torch.Tensor] = None
+    model_device = torch.device(model.cfg.device or torch.get_default_device())
 
     def evaluate(logits: torch.Tensor) -> torch.Tensor:
         """Every metric on one set of logits, shaped [metric, batch?] after validation."""
         rows = []
         for name, fn in metrics.items():
-            out = torch.as_tensor(fn(logits))
+            raw = fn(logits)
+            out = raw if isinstance(raw, torch.Tensor) else torch.as_tensor(raw, device="cpu")
             if per_example:
                 if out.ndim != 1 or out.shape[0] != batch_size:
                     raise ValueError(
@@ -542,12 +576,13 @@ def generic_activation_patch(
                     "or reduce='none' to keep per-example values"
                 )
             rows.append(out.detach())
-        return torch.stack(rows).to(store.dtype)
+        return _stack_metric_values(rows, device=model_device)
 
     baseline_values: Optional[torch.Tensor] = None
     if baseline:
         # Same entry point as the patched runs, with no hooks attached.
         baseline_values = evaluate(model.run_with_hooks(corrupted_tokens, fwd_hooks=[]))
+        store_dtype = torch.promote_types(store_dtype, baseline_values.dtype)
 
     # A generic patching hook - for each index, it applies the patch_setter appropriately to patch the activation
     def patching_hook(corrupted_activation, hook, index, clean_activation):
@@ -572,11 +607,25 @@ def generic_activation_patch(
             corrupted_tokens, fwd_hooks=[(current_activation_name, current_hook)]
         )
         values = evaluate(patched_logits)
+        store_dtype = torch.promote_types(store_dtype, values.dtype)
+        store_device = _metric_device(model_device, store_dtype)
+        if store is None:
+            store = torch.zeros(store_shape, device=store_device, dtype=store_dtype)
+        elif store.dtype != store_dtype:
+            # A combined move and cast can try to create float64 on the MPS source.
+            store = store.to(store_device).to(store_dtype)
+        values = values.to(store.device)
         if flattened_output:
             store[:, c] = values
         else:
             store[(slice(None), *index)] = values
 
+    if store is None:
+        store = torch.zeros(
+            store_shape, device=_metric_device(model_device, store_dtype), dtype=store_dtype
+        )
+    if baseline_values is not None:
+        baseline_values = baseline_values.to(store.device).to(store.dtype)
     if reduce == "mean":
         store = store.mean(dim=-1)
         if baseline_values is not None:
@@ -1106,7 +1155,7 @@ def _stack_patch_types(
     ``valid`` marks the padded cells (``None`` when no sweep was padded).
     """
     if all(isinstance(r, torch.Tensor) for r in results):
-        return torch.stack([r for r in results if isinstance(r, torch.Tensor)], dim=0)
+        return _stack_metric_values([r for r in results if isinstance(r, torch.Tensor)])
     typed = [r for r in results if isinstance(r, PatchingResult)]
     if len(typed) != len(results):
         raise TypeError("cannot stack tensor and PatchingResult sweeps together")
@@ -1132,7 +1181,7 @@ def _stack_patch_types(
             pad_shape[lead + head_axis] = pad
             v = torch.cat([v, v.new_zeros(pad_shape)], dim=lead + head_axis)
         values.append(v)
-    stacked = torch.stack(values, dim=1 if first.has_metric_axis else 0)
+    stacked = _stack_metric_values(values, dim=1 if first.has_metric_axis else 0)
     lead = 1 if first.has_metric_axis else 0
     cell_shape = list(stacked.shape[lead : lead + 1 + len(axis_order)])
     valid = None
@@ -1146,7 +1195,7 @@ def _stack_patch_types(
         index_df=make_df_from_ranges(cell_shape, ["patch_type", *axis_order]),
         metric_names=list(first.metric_names),
         reduced=first.reduced,
-        baseline=first.baseline,
+        baseline=None if first.baseline is None else first.baseline.to(stacked.device),
         has_metric_axis=first.has_metric_axis,
         patch_type_names=list(type_names),
         valid=valid,
@@ -1204,7 +1253,7 @@ def get_act_patch_attn_head_all_pos_every(
         # Reshape k and v to be compatible with the rest of the results in case of n_key_value_heads != n_heads
         for i in (2, 3):
             tensors[i] = torch.nn.functional.pad(tensors[i], (0, n_heads - tensors[i].size(-1)))
-        return torch.stack(tensors, dim=0)
+        return _stack_metric_values(tensors)
     return _stack_patch_types(
         results, axis_order=("layer", "head"), n_heads=model.cfg.n_heads, type_names=_HEAD_TYPES
     )
@@ -1249,7 +1298,7 @@ def get_act_patch_attn_head_by_pos_every(
             tensors[i] = torch.nn.functional.pad(tensors[i], (0, n_heads - tensors[i].size(-1)))
         # Reshape pattern to be compatible with the rest of the results
         tensors[4] = einops.rearrange(tensors[4], "batch head pos -> batch pos head")
-        return torch.stack(tensors, dim=0)
+        return _stack_metric_values(tensors)
     return _stack_patch_types(
         results,
         axis_order=("layer", "pos", "head"),
@@ -1283,7 +1332,7 @@ def get_act_patch_block_every(
         kwargs,
     )
     if all(isinstance(r, torch.Tensor) for r in results):
-        return torch.stack([r for r in results if isinstance(r, torch.Tensor)], dim=0)
+        return _stack_metric_values([r for r in results if isinstance(r, torch.Tensor)])
     return _stack_patch_types(
         results, axis_order=("layer", "pos"), n_heads=0, type_names=_BLOCK_TYPES
     )
