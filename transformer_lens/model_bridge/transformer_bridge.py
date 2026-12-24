@@ -1257,6 +1257,11 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 return type(encoder).__name__.endswith("StableLayerNorm")
         return bool(getattr(self.cfg, "do_stable_layer_norm", False))
 
+    def _embed_ln_runs_after_blocks(self) -> bool:
+        return bool(getattr(self.cfg, "is_audio_model", False)) and (
+            self._audio_encoder_is_stable_layer_norm()
+        )
+
     def _require_frame_entry_support(self) -> None:
         """Reject models with no conv-frame stage to re-enter."""
         if not getattr(self.cfg, "is_audio_model", False):
