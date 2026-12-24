@@ -4,6 +4,7 @@ HF is only asked for attentions the caller wants or the bridge's hooks need.
 """
 
 import copy
+from typing import Any
 
 import pytest
 import torch
@@ -26,10 +27,18 @@ TOKENS = torch.tensor([[1, 5, 9, 2, 7, 3]])
 N_LAYERS = 3
 
 # model_type: (HF class, extra config)
-ARCHS = {
+ARCHS: dict[str, tuple[Any, dict[str, Any]]] = {
     # The bridge calls HF's attention module.
     "opt": (AutoModelForCausalLM, {"ffn_dim": 64, "word_embed_proj_dim": 32}),
     "bert": (AutoModelForMaskedLM, {"intermediate_size": 64}),
+    "nanochat": (
+        AutoModelForCausalLM,
+        {
+            "intermediate_size": 64,
+            "num_key_value_heads": 2,
+            "architectures": ["NanoChatForCausalLM"],
+        },
+    ),
     # The bridge computes attention itself: rotary, joint QKV, joint QKV with rotary, MLA.
     "llama": (AutoModelForCausalLM, {"intermediate_size": 64, "num_key_value_heads": 2}),
     "gpt2": (AutoModelForCausalLM, {}),
@@ -138,7 +147,8 @@ def test_attentions_asked_for_at_boot_are_kept(tmp_path):
 
 
 def test_attentions_are_still_requested_where_the_bridge_calls_hf_attention(tmp_path):
-    bridge = _boot_by_name("opt", tmp_path)
+    # NanoChat's adapter leaves attention to HF on purpose (maintain_native_attention).
+    bridge = _boot_by_name("nanochat", tmp_path)
     assert _n_attentions(bridge, lambda: bridge(TOKENS)) == N_LAYERS
     assert _n_attentions(bridge, lambda: bridge.run_with_cache(TOKENS)) == N_LAYERS
 
