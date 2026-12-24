@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from transformers import AutoConfig
+from transformers import AutoConfig, AutoModelForCausalLM
 
 from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.model_bridge.sources._bridge_builder import (
@@ -303,6 +303,72 @@ def test_rotary_chain_survives_dict_valued_per_layer_rope() -> None:
         **_GEMMA4_GLOBALS,
     )
     assert get_rotary_pct_from_config(config) == 0.5
+
+
+def _model_rope_base(model: torch.nn.Module, layer_type: str = "") -> float:
+    """Recover the RoPE base from the frequencies the HF model really rotates with."""
+    prefix = f"{layer_type}_" if layer_type else ""
+    inv_freq = getattr(model.get_submodule("model.rotary_emb"), f"{prefix}inv_freq")
+    return float(inv_freq[1]) ** -len(inv_freq)
+
+
+@pytest.mark.parametrize(
+    "model_type, architecture",
+    [("llama", "LlamaForCausalLM"), ("qwen2", "Qwen2ForCausalLM"), ("gemma2", "Gemma2ForCausalLM")],
+)
+def test_rotary_base_matches_the_model(model_type: str, architecture: str) -> None:
+    """transformers v5 moved rope_theta into rope_parameters; cfg must not fall back to 10000."""
+    hf_config = AutoConfig.for_model(
+        model_type,
+        hidden_size=32,
+        intermediate_size=32,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_hidden_layers=2,
+        head_dim=8,
+        vocab_size=32,
+        # An int, as in Qwen3's config.json: the reader must accept both.
+        rope_parameters={"rope_type": "default", "rope_theta": 500000},
+    )
+    cfg = build_bridge_config_from_hf(hf_config, architecture, "test", torch.float32)
+    model = AutoModelForCausalLM.from_config(hf_config)
+
+    assert cfg.rotary_base == 500000
+    assert cfg.rotary_base == pytest.approx(_model_rope_base(model), rel=1e-4)
+
+
+def test_rotary_base_per_layer_type_uses_full_attention() -> None:
+    """Gemma 3 rotates with two bases; the scalar is the global one, as in transformers v4."""
+    hf_config = AutoConfig.for_model(
+        "gemma3_text",
+        hidden_size=32,
+        intermediate_size=32,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        num_hidden_layers=2,
+        layer_types=["sliding_attention", "full_attention"],
+        head_dim=8,
+        vocab_size=32,
+    )
+    cfg = build_bridge_config_from_hf(hf_config, "Gemma3ForCausalLM", "test", torch.float32)
+    model = AutoModelForCausalLM.from_config(hf_config)
+
+    assert cfg.rotary_base == 1000000
+    assert cfg.rotary_base == pytest.approx(_model_rope_base(model, "full_attention"), rel=1e-4)
+
+
+def test_rotary_base_prefers_top_level_rope_theta() -> None:
+    """Remote-code configs still carry the transformers v4 field, and their models read it."""
+    mapped = map_default_transformer_lens_config(
+        _hf_config(rope_theta=20000.0, rope_parameters={"rope_theta": 10000.0})
+    )
+    assert mapped.rotary_base == 20000.0
+
+
+@pytest.mark.parametrize("rope_parameters", [None, {}, {"rope_type": "default"}])
+def test_rotary_base_unset_when_config_declares_none(rope_parameters: object) -> None:
+    mapped = map_default_transformer_lens_config(_hf_config(rope_parameters=rope_parameters))
+    assert not hasattr(mapped, "rotary_base")
 
 
 def test_majority_value_counts_unhashables_by_equality() -> None:

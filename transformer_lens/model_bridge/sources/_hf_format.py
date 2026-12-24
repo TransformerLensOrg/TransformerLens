@@ -23,6 +23,7 @@ from transformer_lens.utilities.heterogeneous_config import (
     per_layer_attr_names,
     per_layer_values,
 )
+from transformer_lens.utilities.hf_utils import get_rotary_base_from_config
 
 
 def get_effective_text_config(hf_config):
@@ -264,8 +265,9 @@ def map_default_transformer_lens_config(hf_config):
         # cfg keeps the "relu" default and reconstructed FFNs silently
         # diverge ~30% from HF.
         tl_config.act_fn = source_config.activation_fn_name
-    if hasattr(source_config, "rope_theta"):
-        tl_config.rotary_base = source_config.rope_theta
+    rotary_base = get_rotary_base_from_config(source_config)
+    if rotary_base is not None:
+        tl_config.rotary_base = rotary_base
     if hasattr(source_config, "weight_tying"):
         tl_config.tie_word_embeddings = bool(source_config.weight_tying)
     # LayerNorm / RMSNorm epsilon — HF uses 3 different field names.
