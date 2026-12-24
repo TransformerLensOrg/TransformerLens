@@ -15,6 +15,8 @@ from transformers import (
     LlamaForCausalLM,
     Olmo2Config,
     Olmo2ForCausalLM,
+    OpenAIGPTConfig,
+    OpenAIGPTLMHeadModel,
 )
 
 from transformer_lens.config import TransformerBridgeConfig
@@ -146,6 +148,17 @@ def _tiny_granite(residual_multiplier: float) -> TransformerBridge:
 
 def _tiny_olmo2() -> TransformerBridge:
     return _tiny_decoder(Olmo2Config, Olmo2ForCausalLM, "Olmo2ForCausalLM")
+
+
+def _tiny_openai_gpt() -> TransformerBridge:
+    torch.manual_seed(0)
+    hf_config = OpenAIGPTConfig(vocab_size=100, n_embd=64, n_layer=3, n_head=4, n_positions=16)
+    hf_config._attn_implementation = "eager"
+    hf_model = OpenAIGPTLMHeadModel(hf_config).eval()
+    model = build_bridge_from_module(
+        hf_model, "OpenAIGPTLMHeadModel", hf_config=hf_config, tokenizer=None, device="cpu"
+    )
+    return model.eval()
 
 
 def _tokens_and_caches(model, batch=1):
@@ -524,22 +537,34 @@ class TestArchitectureSupport:
         assert _sweep(model, tokens, cache, src_layer=2).eq(0).all()
 
     @pytest.mark.parametrize(
-        "build, detail",
+        "build, refusal",
         [
-            (lambda: _tiny_granite(0.25), r"blocks\.0 scales its attention output by 0\.25"),
-            (_tiny_olmo2, r"blocks\.0\.hook_attn_out reads ln1_post"),
+            (
+                lambda: _tiny_granite(0.25),
+                _non_additive(r"blocks\.0 scales its attention output by 0\.25"),
+            ),
+            (_tiny_olmo2, _non_additive(r"blocks\.0\.hook_attn_out reads ln1_post")),
+            (
+                _tiny_openai_gpt,
+                r"blocks\.0 normalizes the residual stream after each residual add"
+                r".*cannot be isolated additively",
+            ),
         ],
-        ids=["scaled-residual", "post-norm"],
+        ids=["scaled-residual", "post-norm", "post-add-norm"],
     )
-    def test_transformed_attention_write_refused_before_any_forward(self, build, detail):
+    @pytest.mark.parametrize("all_sources", [False, True], ids=["single", "all-sources"])
+    def test_transformed_attention_write_refused_before_any_forward(
+        self, build, refusal, all_sources
+    ):
         model, tokens, cache = _fresh_model_and_cache(build)
         forwards = _count_forwards(model)
-        with pytest.raises(ValueError, match=_non_additive(detail)):
-            _sweep(model, tokens, cache)
-        with pytest.raises(ValueError, match=_non_additive(detail)):
-            get_act_patch_direct_path_all_sources(
-                model, tokens, cache, cache, logit_diff, verbose=False
-            )
+        with pytest.raises(ValueError, match=refusal):
+            if all_sources:
+                get_act_patch_direct_path_all_sources(
+                    model, tokens, cache, cache, logit_diff, verbose=False
+                )
+            else:
+                _sweep(model, tokens, cache)
         assert forwards == []
 
     def test_unscaled_granite_runs(self):

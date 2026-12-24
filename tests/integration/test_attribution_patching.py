@@ -8,8 +8,10 @@ from typing import Any, Callable, Iterator
 
 import pytest
 import torch
+from transformers import OpenAIGPTConfig, OpenAIGPTLMHeadModel
 
 from transformer_lens.model_bridge import TransformerBridge
+from transformer_lens.model_bridge.sources import build_bridge_from_module
 from transformer_lens.tools.analysis.attribution_patching import (
     EdgeAttributionConfig,
     EdgeClass,
@@ -624,6 +626,49 @@ def test_post_norm_bridge_refuses_edge_scoring_before_any_forward(post_norm_brid
     assert forwards
     assert {node.kind for node in result.node_scores} == {"embed", "attn_head_out", "mlp_out"}
     assert all(math.isfinite(score) for score in result.node_scores.values())
+
+
+@pytest.fixture(scope="module")
+def post_add_norm_bridge():
+    torch.manual_seed(1)
+    cfg = OpenAIGPTConfig(vocab_size=50, n_embd=16, n_layer=2, n_head=2, n_positions=16)
+    cfg._attn_implementation = "eager"
+    hf = OpenAIGPTLMHeadModel(cfg).eval()
+    return build_bridge_from_module(hf, "OpenAIGPTLMHeadModel", hf_config=cfg).eval()
+
+
+@pytest.mark.parametrize("operation", ["faithfulness", "edge"])
+def test_post_add_norm_bridge_refuses_edge_scoring(post_add_norm_bridge, operation: str) -> None:
+    """GPT-1 applies ln_1(x + attn) and ln_2(n + mlp) after each residual add."""
+    clean, corrupt = torch.tensor([[1, 2, 3, 4]]), torch.tensor([[9, 8, 7, 4]])
+    metric = _logit_diff_metric(answer_id=5, wrong_id=6)
+    refusal = r"normalizes the residual stream after each residual add.*not an exact sum"
+    forwards: list[int] = []
+    counter = post_add_norm_bridge.original_model.register_forward_pre_hook(
+        lambda *_: forwards.append(1)
+    )
+    try:
+        with pytest.raises(ValueError, match=refusal):
+            if operation == "faithfulness":
+                faithfulness(post_add_norm_bridge, clean, corrupt, metric, [])
+            else:
+                attribution_patch(
+                    post_add_norm_bridge,
+                    clean,
+                    corrupt,
+                    metric,
+                    config=EdgeAttributionConfig(granularity="edge"),
+                )
+        assert forwards == []
+    finally:
+        counter.remove()
+
+
+def test_post_add_norm_bridge_still_scores_nodes(post_add_norm_bridge) -> None:
+    clean, corrupt = torch.tensor([[1, 2, 3, 4]]), torch.tensor([[9, 8, 7, 4]])
+    metric = _logit_diff_metric(answer_id=5, wrong_id=6)
+    result = attribution_patch(post_add_norm_bridge, clean, corrupt, metric)
+    assert result.node_scores and all(math.isfinite(s) for s in result.node_scores.values())
 
 
 GQA_MODEL = "hf-internal-testing/tiny-random-MistralForCausalLM"
