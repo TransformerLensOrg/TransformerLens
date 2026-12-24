@@ -1,6 +1,9 @@
 """T5 architecture adapter."""
 
-from typing import Any
+import inspect
+from typing import Any, Optional
+
+import torch
 
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
@@ -13,6 +16,83 @@ from transformer_lens.model_bridge.generalized_components import (
     T5BlockBridge,
     UnembeddingBridge,
 )
+
+
+class _T5AttentionBridge(AttentionBridge):
+    """Runs the eager steps of HF's T5Attention itself, so hook_attn_scores holds the
+    pre-softmax scores and edits to it or hook_pattern reach the output.
+
+    Covers encoder and decoder self-attention and cross-attention, with their caches. The
+    position bias is computed by a stack's first layer and handed on to the others.
+    """
+
+    computes_attention_itself: bool = True
+
+    def set_original_component(self, original_component: torch.nn.Module) -> None:
+        """Set the HF module and replace its forward."""
+        # Before transformers 5.15, T5Attention adds the mask to the position bias it hands on,
+        # softmaxes in float32 and returns the pattern only when asked to.
+        parameters = inspect.signature(original_component.forward).parameters
+        self._mask_in_position_bias = "output_attentions" in parameters
+        # Under sdpa HF passes a causal decoder no mask and relies on this flag. Set it before
+        # wrapping: afterwards the assignment would go to the HF module.
+        self.is_causal = getattr(original_component, "is_causal", False)
+        super().set_original_component(original_component)
+        setattr(original_component, "forward", self._attend)
+
+    def forward(self, hidden_states: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        attention: Any = self.original_component
+        output, *rest = attention(self.hook_in(hidden_states), *args, **kwargs)
+        return self.hook_out(output), *rest
+
+    def _attend(
+        self,
+        hidden_states: torch.Tensor,
+        mask: Optional[torch.Tensor] = None,
+        key_value_states: Optional[torch.Tensor] = None,
+        position_bias: Optional[torch.Tensor] = None,
+        past_key_values: Any = None,
+        output_attentions: bool = False,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, ...]:
+        """HF's eager attention, returning the output, the position bias and the pattern."""
+        attention: Any = self.original_component
+        cache = self._kv_cache_from_kwargs({"past_key_values": past_key_values, **kwargs})
+        cached_tokens = 0 if cache is None else cache.get_seq_length(self._layer_idx)
+        if isinstance(cached_tokens, torch.Tensor):
+            # A StaticCache returns its own counter, which the update below advances.
+            cached_tokens = cached_tokens.clone()
+        q = self.q(hidden_states)
+        q = q.reshape(*hidden_states.shape[:-1], self._get_n_heads(), -1).transpose(1, 2)
+        k, v = self._project_kv(hidden_states, key_value_states, cache)
+        q_len, kv_len = q.shape[-2], k.shape[-2]
+        if position_bias is None:
+            if attention.has_relative_attention_bias:
+                position_bias = attention.compute_bias(
+                    q_len, kv_len, device=q.device, past_seen_tokens=cached_tokens
+                )
+            else:
+                position_bias = q.new_zeros(1, q.shape[1], q_len, kv_len)
+            if self._mask_in_position_bias and mask is not None:
+                mask = self._normalize_compatibility_mask_sentinel(mask)
+                position_bias = position_bias + mask[..., :kv_len]
+        scores = torch.matmul(q, k.transpose(2, 3)) + position_bias
+        if not self._mask_in_position_bias:
+            scores = self._apply_reconstruct_attention_mask(
+                scores, mask, seq_len=kv_len, q_seq_len=q_len
+            )
+        scores = self.hook_attn_scores(scores)
+        softmax_dtype = torch.float32 if self._mask_in_position_bias else None
+        pattern = self._masked_softmax(scores, dtype=softmax_dtype).to(scores.dtype)
+        pattern = torch.nn.functional.dropout(
+            pattern, p=attention.dropout, training=attention.training
+        )
+        pattern = self.hook_pattern(pattern)
+        z = torch.matmul(pattern, v).transpose(1, 2).contiguous()
+        output = self.o(z.reshape(*hidden_states.shape[:-1], -1))
+        if self._mask_in_position_bias and not output_attentions:
+            return output, position_bias
+        return output, position_bias, pattern
 
 
 class T5ArchitectureAdapter(ArchitectureAdapter):
@@ -69,7 +149,7 @@ class T5ArchitectureAdapter(ArchitectureAdapter):
                 is_decoder=False,
                 submodules={
                     "ln1": RMSNormalizationBridge(name="layer.0.layer_norm", config=self.cfg),
-                    "attn": AttentionBridge(
+                    "attn": _T5AttentionBridge(
                         name="layer.0.SelfAttention",
                         config=self.cfg,
                         submodules={
@@ -99,7 +179,7 @@ class T5ArchitectureAdapter(ArchitectureAdapter):
                 is_decoder=True,
                 submodules={
                     "ln1": RMSNormalizationBridge(name="layer.0.layer_norm", config=self.cfg),
-                    "self_attn": AttentionBridge(
+                    "self_attn": _T5AttentionBridge(
                         name="layer.0.SelfAttention",
                         config=self.cfg,
                         submodules={
@@ -111,7 +191,7 @@ class T5ArchitectureAdapter(ArchitectureAdapter):
                         requires_relative_position_bias=True,
                     ),
                     "ln2": RMSNormalizationBridge(name="layer.1.layer_norm", config=self.cfg),
-                    "cross_attn": AttentionBridge(
+                    "cross_attn": _T5AttentionBridge(
                         name="layer.1.EncDecAttention",
                         config=self.cfg,
                         submodules={
