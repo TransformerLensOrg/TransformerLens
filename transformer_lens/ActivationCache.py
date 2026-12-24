@@ -533,10 +533,25 @@ class ActivationCache:
         if subtract_bias and names and not self._has_attn(layer):
             get_bias = getattr(self.model, "_get_block_variant_bias", None)
             bias = get_bias(block) if callable(get_bias) else None
+        # A sandwich-norm block (LFM3) normalizes its sole mixer's output with ln1_post before
+        # the residual add, so the row is what ln1_post writes, not the mixer's hook_out.
+        post = (
+            self._post_norm_map(layer, "ln1_post", pos_slice)
+            if len(names) == 1 and not self._has_attn(layer)
+            else None
+        )
         for i, name in enumerate(names):
-            out = pos_slice.apply(self[f"blocks.{layer}.{name}.hook_out"], dim=-2)
-            if i == 0 and isinstance(bias, torch.Tensor):
-                out = out - bias.to(out.device, out.dtype)
+            if post is not None and bias is None:
+                out = pos_slice.apply(self[f"blocks.{layer}.ln1_post.hook_out"], dim=-2)
+            else:
+                out = pos_slice.apply(self[f"blocks.{layer}.{name}.hook_out"], dim=-2)
+                if i == 0 and isinstance(bias, torch.Tensor):
+                    out = out - bias.to(out.device, out.dtype)
+                if post is not None:
+                    # Bias-free part through the cached-scale map; the bias row carries the rest
+                    # (see _post_norm_bias_correction).
+                    scale, weight, centers, _ = post
+                    out = self._apply_post_norm_map(out, scale, weight, centers)
             scale = mixer_scales.get(name, default_scale)
             if scale != 1.0:
                 out = out * scale

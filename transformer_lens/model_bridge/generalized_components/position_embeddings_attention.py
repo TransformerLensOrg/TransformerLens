@@ -330,6 +330,7 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
                 "this combination, file a bug describing the workflow."
             )
 
+        gate_in: Optional[torch.Tensor] = None
         if split_active:
             assert self.config is not None  # narrowed by `has_head_count`
             n_heads = int(self.config.n_heads)
@@ -351,6 +352,9 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
             key_states = self._project_per_head_qkv(self.k, k_in, n_kv_heads, head_dim)
             value_states = self._project_per_head_qkv(self.v, v_in, n_kv_heads, head_dim)
             q_gate = None
+            # A separate gate projection is query-side: head h's gate reads head h's Q input,
+            # so a patch on that fork reaches the gate too.
+            gate_in = q_in
         else:
             # Route through LinearBridges so hook_q/k/v/z (aliased to
             # q/k/v.hook_out, o.hook_in) fire on the live path.
@@ -613,13 +617,30 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
                 q_gate = self.hook_q_gate(q_gate)
             attn_output = attn_output * torch.sigmoid(q_gate)
 
-        # --- Gated attention (HRM-Text: separate gate_proj on hidden_states) ---
+        # --- Gated attention (separate gate projection on hidden_states) ---
+        # HRM-Text gates elementwise ([..., n_heads * d_head]); LFM3 emits one
+        # logit per head ([..., n_heads]) that scales the whole head.
         gate_comp = self._modules.get("gate")
         if gate_comp is not None and gate_comp.original_component is not None and q_gate is None:
-            gate_states = gate_comp(hidden_states)
+            if gate_in is not None:
+                gate_bridge: Any = gate_comp
+                n_q_heads = int(gate_in.shape[-2])
+                gate_out = int(gate_bridge.original_component.weight.shape[0])
+                gate_states = self._project_per_head_qkv(
+                    gate_bridge, gate_in, n_q_heads, gate_out // n_q_heads
+                ).reshape(*input_shape, gate_out)
+            else:
+                gate_states = gate_comp(hidden_states)
             if hasattr(self, "hook_gate"):
                 gate_states = self.hook_gate(gate_states)
-            attn_output = attn_output * torch.sigmoid(gate_states)
+            if gate_states.shape[-1] == attn_output.shape[-1]:
+                attn_output = attn_output * torch.sigmoid(gate_states)
+            else:
+                n_gate_heads = gate_states.shape[-1]
+                attn_output = (
+                    attn_output.view(*input_shape, n_gate_heads, -1)
+                    * torch.sigmoid(gate_states).unsqueeze(-1)
+                ).reshape(*input_shape, -1)
 
         # Adapter seam: sub-layer transforms between attention output and the
         # o projection (e.g. BitNet's attn_sub_norm).
