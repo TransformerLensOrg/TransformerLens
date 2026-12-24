@@ -485,7 +485,14 @@ def boot(
     # outputs, under a threading.Lock that torch.compile can't trace. Booting by name sets
     # output_attentions, so that first forward would break the compiled graph; installing
     # the hooks up front avoids it. They do nothing unless outputs are being recorded.
-    maybe_install_capturing_hooks(hf_model)
+    # Installing on a model hooks every submodel inside it, even one that hooked itself when it
+    # recorded outputs before boot, so only install where nothing inside is hooked yet.
+    for module in hf_model.modules():
+        if isinstance(module, PreTrainedModel) and not any(
+            getattr(submodule, "_output_capturing_hooks_installed", False)
+            for submodule in module.modules()
+        ):
+            maybe_install_capturing_hooks(module)
     # Derive cfg.device / cfg.n_devices from hf_device_map when present. Covers fresh loads
     # with a resolved device_map AND pre-loaded models with caller-dispatched device_map="auto".
     hf_device_map_post = getattr(hf_model, "hf_device_map", None)
