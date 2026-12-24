@@ -87,6 +87,18 @@ def test_move_to_and_update_config_device():
         mock_to.assert_called_once_with(model, torch.device("cuda"))
 
 
+@pytest.mark.parametrize("device, expected", [("cuda:1", "cuda:1"), ("cuda", "cuda")])
+def test_move_to_and_update_config_device_keeps_index(device, expected):
+    """A torch.device keeps its index in cfg.device, as the string form does."""
+    model = MockModelWithCfg(device="cpu")
+
+    with patch("torch.nn.Module.to") as mock_to:
+        mock_to.return_value = model
+        move_to_and_update_config(model, torch.device(device))
+
+    assert model.cfg.device == expected
+
+
 def test_move_to_and_update_config_string():
     """Test move_to_and_update_config with string device."""
     model = MockModelWithCfg(device="cpu")
