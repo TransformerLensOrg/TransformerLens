@@ -1560,7 +1560,9 @@ class ProcessWeights:
         )
         assert W_U is not None, f"Unembed weight not found at key {unembed_W_U_key}"
 
-        model_axis = ProcessWeights._unembed_model_axis(W_U, getattr(cfg, "d_model", None), adapter)
+        # OPT-350m projects the residual stream down to word_embed_proj_dim before unembedding.
+        d_unembed = getattr(cfg, "word_embed_proj_dim", None) or getattr(cfg, "d_model", None)
+        model_axis = ProcessWeights._unembed_model_axis(W_U, d_unembed, adapter)
         vocab_dim = 1 - model_axis
         W_U = W_U - W_U.mean(vocab_dim, keepdim=True)
         state_dict[unembed_W_U_key] = ProcessWeights.convert_tensor_to_hf_format(

@@ -269,6 +269,71 @@ class TestOpt350mProjectionMapping:
         assert adapter.component_mapping["project_out"].name == "model.decoder.project_out"
 
 
+class TestOpt350mResidualStream:
+    """OPT-350m's token embedding is narrower than its residual stream."""
+
+    TOKENS = torch.tensor([[2, 5, 9, 13, 7]])
+
+    @pytest.fixture
+    def bridge(self):
+        config = OPTConfig(
+            vocab_size=32,
+            hidden_size=16,
+            word_embed_proj_dim=8,
+            ffn_dim=24,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            max_position_embeddings=16,
+            do_layer_norm_before=False,
+        )
+        config._attn_implementation = "eager"
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            hf_model = AutoModelForCausalLM.from_config(config).eval()
+        return build_bridge_from_module(
+            hf_model, "OPTForCausalLM", hf_config=copy.deepcopy(config), device="cpu"
+        ).eval()
+
+    def test_hook_embed_is_what_enters_the_residual_stream(self, bridge) -> None:
+        with torch.no_grad():
+            _, cache = bridge.run_with_cache(self.TOKENS)
+        torch.testing.assert_close(
+            cache["hook_embed"] + cache["hook_pos_embed"], cache["blocks.0.hook_resid_pre"]
+        )
+        stack, labels = cache.decompose_resid(layer=1, return_labels=True)
+        torch.testing.assert_close(stack[labels.index("embed")], cache["project_in.hook_out"])
+
+    def test_embedding_and_unembedding_matrices_act_on_the_residual_stream(self, bridge) -> None:
+        with torch.no_grad():
+            logits, cache = bridge.run_with_cache(self.TOKENS)
+            assert bridge.W_E.shape == (32, 16) and bridge.W_U.shape == (16, 32)
+            torch.testing.assert_close(bridge.W_E[self.TOKENS], cache["hook_embed"])
+            torch.testing.assert_close(cache["blocks.1.hook_resid_post"] @ bridge.W_U, logits)
+
+    @pytest.mark.parametrize("compatibility_mode", [False, True])
+    @pytest.mark.parametrize("start", [0, 1])
+    def test_start_at_layer_resumes(self, bridge, start: int, compatibility_mode: bool) -> None:
+        if compatibility_mode:
+            bridge.enable_compatibility_mode()
+        with torch.no_grad():
+            logits, cache = bridge.run_with_cache(self.TOKENS)
+            resumed, resumed_cache = bridge.run_with_cache(
+                cache[f"blocks.{start}.hook_resid_pre"], start_at_layer=start
+            )
+        torch.testing.assert_close(resumed, logits)
+        # The embedding stage ran on a placeholder.
+        assert not [name for name in resumed_cache if name.startswith(("embed.", "project_in."))]
+
+    def test_compatibility_mode_keeps_the_log_probs_and_centers_the_unembedding(
+        self, bridge
+    ) -> None:
+        with torch.no_grad():
+            before = bridge(self.TOKENS).log_softmax(-1)
+            bridge.enable_compatibility_mode()
+            torch.testing.assert_close(bridge(self.TOKENS).log_softmax(-1), before)
+            torch.testing.assert_close(bridge.W_U.mean(-1), torch.zeros(16), atol=1e-6, rtol=0)
+
+
 class TestOptMLPHookShapes:
     """OPT reshapes to [batch*seq, d] around ln2/fc1/fc2, so the newly-live MLP
     hooks fired flattened — silently wrong for position-indexed patching,

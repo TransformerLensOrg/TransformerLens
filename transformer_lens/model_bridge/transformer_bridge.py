@@ -1791,8 +1791,14 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
 
     @property
     def W_U(self) -> torch.Tensor:
-        """Unembedding matrix (d_model, d_vocab). Maps residual stream to logits."""
-        return self.unembed.W_U
+        """Unembedding matrix (d_model, d_vocab). Maps residual stream to logits.
+
+        Includes ``project_out`` on a model that narrows the residual stream before its
+        unembedding (OPT-350m); ``unembed.W_U`` is the narrow matrix alone.
+        """
+        W_U = self.unembed.W_U
+        project_out = self._modules.get("project_out")
+        return W_U if project_out is None else project_out.weight.T @ W_U
 
     @property
     def b_U(self) -> torch.Tensor:
@@ -1801,8 +1807,14 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
 
     @property
     def W_E(self) -> torch.Tensor:
-        """Token embedding matrix (d_vocab, d_model)."""
-        return self.embed.W_E
+        """Token embedding matrix (d_vocab, d_model).
+
+        Includes ``project_in`` on a model whose token embedding is narrower than its
+        residual stream (OPT-350m); ``embed.W_E`` is the narrow matrix alone.
+        """
+        W_E = self.embed.W_E
+        project_in = self._modules.get("project_in")
+        return W_E if project_in is None else W_E @ project_in.weight.T
 
     @property
     def W_pos(self) -> torch.Tensor:
@@ -3104,6 +3116,10 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         injected = residual.clone()
         start_block._start_at_layer_idx = start_at_layer
         start_block._start_residual = injected
+        if self._modules.get("project_in") is not None:
+            # HF projects inputs_embeds up to d_model itself (OPT-350m), so the residual does
+            # not fit there. Block start_at_layer discards the values: only the size matters.
+            return residual.new_zeros(*residual.shape[:2], self.embed.W_E.shape[1])
         return residual
 
     def _teardown_start_at_layer(self) -> None:
