@@ -550,6 +550,32 @@ class TestCompositionScoresProtocol:
         result = cs[0, :, 1, :].abs().sum()
         assert result.ndim == 0
 
+    @pytest.mark.parametrize(
+        "operation",
+        [
+            pytest.param(lambda x: -x, id="neg"),
+            pytest.param(abs, id="abs"),
+            pytest.param(len, id="len"),
+            pytest.param(lambda x: x + 2, id="add"),
+            pytest.param(lambda x: 2 + x, id="radd"),
+            pytest.param(lambda x: x - 2, id="sub"),
+            pytest.param(lambda x: 2 - x, id="rsub"),
+            pytest.param(lambda x: x * 2, id="mul"),
+            pytest.param(lambda x: 2 * x, id="rmul"),
+            pytest.param(lambda x: x / 2, id="truediv"),
+            pytest.param(lambda x: 2 / x, id="rtruediv"),
+            pytest.param(lambda x: x**2, id="pow"),
+            pytest.param(lambda x: 2**x, id="rpow"),
+            pytest.param(lambda x: x - x.mean(), id="sub_tensor"),
+            pytest.param(lambda x: x - x, id="sub_scores"),
+        ],
+    )
+    def test_operators_match_tensors(self, operation):
+        cs = self._make_scores()
+        actual = operation(cs)
+        assert not isinstance(actual, type(cs))
+        torch.testing.assert_close(actual, operation(cs.scores))
+
     def test_metadata(self):
         cs = self._make_scores()
         assert cs.layer_indices == [0, 2, 5]

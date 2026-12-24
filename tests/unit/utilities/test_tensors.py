@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 
+from transformer_lens.model_bridge.composition_scores import CompositionScores
 from transformer_lens.utilities.tensors import filter_dict_by_prefix, to_numpy
 
 
@@ -244,6 +245,14 @@ class TestToNumpy:
         assert isinstance(result, np.ndarray)
         assert result.dtype == np.float32
         np.testing.assert_array_equal(result, np.array([4.0, 5.0], dtype=np.float32))
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_composition_scores(self, dtype):
+        """CompositionScores should convert like the tensor it wraps."""
+        scores = torch.arange(4, dtype=dtype).reshape(1, 2, 1, 2)
+        result = to_numpy(CompositionScores(scores, [0], ["L0H0", "L0H1"]))
+        assert isinstance(result, np.ndarray)
+        np.testing.assert_array_equal(result, scores.float().numpy())
 
     def test_numpy_array_passthrough(self):
         """numpy arrays should be returned unchanged."""
