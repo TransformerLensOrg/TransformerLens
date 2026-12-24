@@ -346,6 +346,10 @@ class GeneralizedComponent(nn.Module):
             except (TypeError, ValueError):  # forwards inspect can't read (some C extensions)
                 pass
 
+    def split_projection(self) -> Optional[nn.Module]:
+        """The wrapped fused projection this bridge split at boot, which forward() never reads."""
+        return None
+
     @property
     def original_component(self) -> Optional[nn.Module]:
         """Get the original component."""

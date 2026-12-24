@@ -126,7 +126,7 @@ Rule of thumb: if the model card or HF source mentions a numerical knob, assume 
 
 Default is a no-op pass-through. Override when a numerical op HF applies natively in forward must also be baked into raw weights — otherwise `bridge.enable_compatibility_mode()` (which calls `process_weights` expecting the math to already be in the weights) diverges.
 
-**Match TransformerLens keys, not HuggingFace ones.** The state dict you receive is `bridge.state_dict()`, already renamed — so key off `blocks.0.attn.q.weight` and `unembed.weight`, never `model.layers.0.self_attn.q_proj.weight`. An override that matches HF names matches nothing at all, silently, and no test that calls your method directly will notice. Pin the real path instead: assert through `process_weights()` or `enable_compatibility_mode()` on a tiny model.
+**Match TransformerLens keys, not HuggingFace ones.** The state dict you receive holds the entries of `bridge.state_dict()` that a bridge component maps, already renamed — so key off `blocks.0.attn.q.weight` and `unembed.weight`, never `model.layers.0.self_attn.q_proj.weight`. An override that matches HF names matches nothing at all, silently, and no test that calls your method directly will notice. The same goes for weights no component maps, such as batched experts or ViT's `embed.cls_token`: `bridge.state_dict()` has them, but this dict does not. Pin the real path instead: assert through `process_weights()` or `enable_compatibility_mode()` on a tiny model.
 
 Also make the transform idempotent. `process_weights` warns and skips on re-entry, but a repeat call can still reach you through a fresh bridge over already-transformed weights, and a cumulative fold is silently wrong rather than loud.
 
