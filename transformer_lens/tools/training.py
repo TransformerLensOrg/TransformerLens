@@ -145,7 +145,13 @@ def train(
             if config.max_steps is not None and step >= config.max_steps:
                 break
             tokens = batch["tokens"].to(config.device)
-            loss = model(tokens, return_type="loss")
+            # Datasets like tokenize_and_concatenate include attention_mask for padded rows.
+            mask_kwargs = (
+                {"attention_mask": batch["attention_mask"].to(config.device)}
+                if "attention_mask" in batch and batch["attention_mask"] is not None
+                else {}
+            )
+            loss = model(tokens, return_type="loss", **mask_kwargs)
             loss.backward()
             if config.max_grad_norm is not None:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), config.max_grad_norm)
