@@ -175,8 +175,8 @@ COMPUTES_ATTENTION_ITSELF = {
     "supported_architectures.minicpm._MiniCPMAttentionBridge": True,
     "supported_architectures.openai_gpt._OpenAIGPTJointQKVAttentionBridge": True,
     "supported_architectures.pretrain.NativeForwardAttentionBridge": False,
-    "supported_architectures.smollm3._SmolLM3AttentionBridge": True,
     "supported_architectures.t5._T5AttentionBridge": True,
+    "supported_architectures.smollm3._SmolLM3AttentionBridge": True,
 }
 
 _PREFIX = "transformer_lens.model_bridge."
