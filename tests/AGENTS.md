@@ -37,7 +37,7 @@ Common combinations: `make test-pr` (unit + docstring + acceptance + integration
 
 [`tests/conftest.py`](conftest.py) — root, provides:
 
-- `cleanup_memory` (function autouse), `cleanup_class_memory` — CUDA/MPS cache + GC
+- `cleanup_memory` (function autouse) — CUDA/MPS cache; `pytest_runtest_protocol` (hook) — full GC at class and module boundaries
 - `_enable_hf_retry_for_tests` (session autouse) — wraps HF `from_pretrained` with 429 retry
 - Seeded RNG (numpy/torch/Python @ 42)
 - `gpt2_tokenizer` (session)

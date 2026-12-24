@@ -1,5 +1,7 @@
 """Integration tests for the GLM-ASR architecture adapter."""
 
+import gc
+
 import pytest
 import torch
 
@@ -7,17 +9,37 @@ from transformer_lens.model_bridge.bridge import TransformerBridge
 
 MODEL = "zai-org/GLM-ASR-Nano-2512"
 
-# 2.26B params in fp32, loaded twice (bridge + fresh HF parity copy) — swap
-# thrash on the 7GB CI runner. Excluded from CI tiers via -m "not slow".
+# 2.26B params, 9 GB in fp32. Excluded from CI tiers via -m "not slow".
 pytestmark = pytest.mark.slow
+
+SAMPLE_TOKENS_LEN = 12
 
 
 @pytest.fixture(scope="module")
-def bridge():
+def fresh_hf_run():
+    """Tokens and logits of a copy the bridge never touched.
+
+    The copy is released before ``bridge`` boots: both at once need 18 GB, more than
+    the nightly runner's memory.
+    """
+    from transformers import AutoModelForSeq2SeqLM
+
+    fresh = AutoModelForSeq2SeqLM.from_pretrained(
+        MODEL, dtype=torch.float32, attn_implementation="eager"
+    )
+    fresh.eval()
+    torch.manual_seed(0)
+    tokens = torch.randint(0, fresh.config.text_config.vocab_size - 10, (1, SAMPLE_TOKENS_LEN))
+    with torch.no_grad():
+        logits = fresh(input_ids=tokens).logits
+    del fresh
+    gc.collect()
+    return tokens, logits
+
+
+@pytest.fixture(scope="module")
+def bridge(fresh_hf_run):
     return TransformerBridge.boot_transformers(MODEL, device="cpu", dtype=torch.float32)
-
-
-SAMPLE_TOKENS_LEN = 12
 
 
 class TestGlmAsrBridgeCreation:
@@ -30,16 +52,10 @@ class TestGlmAsrBridgeCreation:
 
 
 class TestGlmAsrForwardEquivalence:
-    def test_text_forward_matches_fresh_hf(self, bridge, sample_tokens):
-        from transformers import AutoModelForSeq2SeqLM
-
-        fresh = AutoModelForSeq2SeqLM.from_pretrained(
-            MODEL, dtype=torch.float32, attn_implementation="eager"
-        )
-        fresh.eval()
+    def test_text_forward_matches_fresh_hf(self, bridge, fresh_hf_run):
+        tokens, hf_out = fresh_hf_run
         with torch.no_grad():
-            bridge_out = bridge(sample_tokens)
-            hf_out = fresh(input_ids=sample_tokens).logits
+            bridge_out = bridge(tokens)
         max_diff = (bridge_out - hf_out).abs().max().item()
         assert max_diff < 1e-5, f"Bridge vs fresh HF max diff = {max_diff}"
 
