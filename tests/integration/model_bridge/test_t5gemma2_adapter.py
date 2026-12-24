@@ -206,6 +206,23 @@ class TestT5Gemma2MergedAttention:
             assert torch.allclose(joint_row_sums, torch.ones_like(joint_row_sums), atol=1e-5)
             assert self_pattern.sum(dim=-1).max() < 1.0
 
+    @pytest.mark.parametrize("name", ["hook_pattern", "hook_cross_pattern", "hook_attn_scores"])
+    @torch.no_grad()
+    def test_edits_reach_the_output(self, tiny_t5gemma2_bridge, tokens, name):
+        """Each slice of the pattern can be edited on its own."""
+        attention = "decoder_blocks.0.self_attn"
+        kept = {"hook_pattern": "hook_cross_pattern", "hook_cross_pattern": "hook_pattern"}
+        unedited = tiny_t5gemma2_bridge(tokens)
+        _, before = tiny_t5gemma2_bridge.run_with_cache(tokens)
+        with tiny_t5gemma2_bridge.hooks([(f"{attention}.{name}", lambda t, hook: t * 0)]):
+            logits, after = tiny_t5gemma2_bridge.run_with_cache(tokens)
+        assert not torch.allclose(logits, unedited)
+        if name in kept:
+            assert after[f"{attention}.{name}"].count_nonzero() == 0
+            assert torch.equal(
+                after[f"{attention}.{kept[name]}"], before[f"{attention}.{kept[name]}"]
+            )
+
 
 class TestT5Gemma2QKNorm:
     def test_qk_norm_hooks_fire_per_head(self, tiny_t5gemma2_bridge, tokens):

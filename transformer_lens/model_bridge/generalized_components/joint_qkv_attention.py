@@ -30,7 +30,6 @@ class JointQKVAttentionBridge(AttentionBridge):
     """
 
     supports_attn_result: bool = True
-    computes_attention_itself: bool = True
     fires_hidden_states_hook: bool = True
 
     # property_aliases inherited from AttentionBridge (W_Q, W_K, W_V, W_O, b_Q, b_K, b_V, b_O)

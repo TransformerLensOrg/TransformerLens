@@ -46,7 +46,6 @@ class _LLaDAAttentionBridge(AttentionBridge):
 
     supports_split_qkv_fork: bool = False
     supports_attn_result: bool = True
-    computes_attention_itself: bool = True
     fires_rotary_hooks: bool = True
 
     def set_original_component(self, original_component: torch.nn.Module) -> None:

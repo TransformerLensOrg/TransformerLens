@@ -2,14 +2,17 @@
 
 This module contains the bridge component for attention layers.
 """
-import inspect
+import contextlib
 import logging
+import sys
 import warnings
-from typing import Any, Dict, Optional, Tuple
+from types import FrameType
+from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 import einops
 import torch
 from torch.nn.modules import module as module_hooks
+from torch.overrides import TorchFunctionMode
 from transformers.pytorch_utils import Conv1D
 
 logger = logging.getLogger(__name__)
@@ -37,6 +40,84 @@ class PerLayerGeometryError(ValueError):
     """
 
 
+def _has_hooks(hook: HookPoint) -> bool:
+    """Whether anything, including a plain torch or a global module hook, watches ``hook``."""
+    # torch.compile guards on the hook lists but not on empty nn.Module hook dicts, so reading
+    # the lists first makes it recompile for a hook added later (see HookPoint.forward).
+    # It cannot trace bool() of a list, hence len().
+    return any(
+        len(hooks) > 0
+        for hooks in (
+            hook.fwd_hooks,
+            hook.bwd_hooks,
+            hook._forward_hooks,
+            hook._forward_pre_hooks,
+            hook._backward_hooks,
+            hook._backward_pre_hooks,
+            module_hooks._global_forward_hooks,
+            module_hooks._global_forward_pre_hooks,
+            module_hooks._global_backward_hooks,
+            module_hooks._global_backward_pre_hooks,
+        )
+    )
+
+
+class _AttentionSoftmaxMode(TorchFunctionMode):
+    """Fire a delegating bridge's score and pattern hooks around HF's own attention softmax.
+
+    HF's eager attention computes ``softmax(scores) @ value`` inline and only returns the weights
+    afterwards, so its softmax is the one place where an edit can still reach the output.
+    """
+
+    _SOFTMAXES = frozenset({torch.nn.functional.softmax, torch.softmax, torch.Tensor.softmax})
+
+    def __init__(self, bridge: "AttentionBridge", batch_size: int) -> None:
+        super().__init__()
+        self.bridge = bridge
+        self.batch_size = batch_size
+        self.fired = False
+
+    def __torch_function__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None) -> Any:
+        kwargs = kwargs or {}
+        if self.fired or func not in self._SOFTMAXES or not self._is_attention(args, kwargs):
+            return func(*args, **kwargs)
+        self.fired = True
+        scores = args[0]
+        by_head = scores
+        if scores.dim() == 3:  # XGLM folds the heads into the batch dimension
+            by_head = scores.reshape(self.batch_size, -1, *scores.shape[-2:])
+        # The mode is off inside this method, so the hooks run unintercepted.
+        pattern = self.bridge._softmax_through_hooks(
+            by_head, lambda edited: func(edited, *args[1:], **kwargs)
+        )
+        return pattern.reshape(scores.shape)
+
+    def _is_attention(self, args: Any, kwargs: Any) -> bool:
+        """Whether this call is the wrapped attention's softmax over its keys."""
+        scores = args[0] if args else None
+        if not isinstance(scores, torch.Tensor):
+            return False
+        per_head = scores.dim() == 4 or (
+            scores.dim() == 3 and scores.shape[0] % self.batch_size == 0
+        )
+        dim = args[1] if len(args) > 1 else kwargs.get("dim")
+        return per_head and dim in (-1, scores.dim() - 1) and not self._called_from_a_hook()
+
+    def _called_from_a_hook(self) -> bool:
+        """Whether a user's hook on a projection or norm, not HF's attention, runs this call."""
+        if torch.compiler.is_compiling():
+            return False  # tracing has no frames to walk
+        frame: Optional[FrameType] = sys._getframe(1)
+        while frame is not None:
+            caller = frame.f_locals.get("self")
+            if caller is self.bridge:
+                return False
+            if isinstance(caller, (HookPoint, GeneralizedComponent)):
+                return True
+            frame = frame.f_back
+        return False
+
+
 class AttentionBridge(GeneralizedComponent):
     """Bridge component for attention layers.
 
@@ -60,9 +141,6 @@ class AttentionBridge(GeneralizedComponent):
     # it as given); set True where the wrapped HF module passes padding only and
     # leaves causality to the attention module (GPT-1).
     broadcast_mask_is_padding_only: bool = False
-    # True where forward computes attention itself, so pattern/score hook edits take effect.
-    # The default treats the bridge as delegating, which errs toward refusing to patch them.
-    computes_attention_itself: bool = False
     # True where forward rotates Q/K itself and fires hook_rot_q / hook_rot_k. A bridge that
     # delegates to HF's attention cannot, and a HookPoint no forward reaches ignores its hooks.
     fires_rotary_hooks: bool = False
@@ -91,7 +169,6 @@ class AttentionBridge(GeneralizedComponent):
         requires_attention_mask: bool = False,
         attention_mask_4d: bool = False,
         requires_relative_position_bias: bool = False,
-        reconstructs_attn_scores: bool = False,
         is_cross_attention: bool = False,
         is_causal: bool = True,
         optional: bool = False,
@@ -117,10 +194,6 @@ class AttentionBridge(GeneralizedComponent):
                              instead of 2D [batch, seq_len]. Required for OPT. Defaults to False.
             requires_relative_position_bias: T5/mT5-style relative attention; supplies a
                 zero ``position_bias`` so HF's forward skips its ``cache_position[-1]`` fallback.
-            reconstructs_attn_scores: Fire hook_attn_scores on scores computed from the Q and K
-                projections. Set it only where HF's eager attention softmaxes
-                ``(q * scaling) @ k^T`` plus masks (OPT, XGLM, GPT-Neo). Elsewhere a bridge
-                that runs HF's attention fires the hook on the weights HF returns.
             is_cross_attention: Encoder-decoder cross-attention; supplies ``key_value_states``.
             is_causal: If True, apply a causal (lower-triangular) mask when reconstructing
                 attention. Set False for bidirectional encoders (e.g. T5Gemma's encoder).
@@ -177,10 +250,11 @@ class AttentionBridge(GeneralizedComponent):
         self.requires_attention_mask = requires_attention_mask
         self.attention_mask_4d = attention_mask_4d
         self.requires_relative_position_bias = requires_relative_position_bias
-        self.reconstructs_attn_scores = reconstructs_attn_scores
         self.is_cross_attention = is_cross_attention
         self.is_causal = is_causal
         self._layer_idx: Optional[int] = None
+        # Labels of the hooks that fired after the wrapped module had used their tensor.
+        self._post_hoc_hooks: Set[str] = set()
 
     def set_original_component(self, original_component: torch.nn.Module) -> None:
         """Set original component and capture layer index for KV caching."""
@@ -914,6 +988,7 @@ class AttentionBridge(GeneralizedComponent):
             raise RuntimeError(
                 f"Original component not set for {self.name}. Call set_original_component() first."
             )
+        hooked: Any = None
         if "query_input" in kwargs:
             hooked = self.hook_in(kwargs["query_input"])
             kwargs["query_input"] = hooked
@@ -923,210 +998,95 @@ class AttentionBridge(GeneralizedComponent):
         elif len(args) > 0 and isinstance(args[0], torch.Tensor):
             hooked = self.hook_in(args[0])
             args = (hooked,) + args[1:]
-        # Modules exposing the pattern seam (NativeAttention) run the pattern
-        # through hook_pattern INSIDE the computation, so hook edits re-weight
-        # the output; post-hoc firing below cannot (see _fire_post_hoc_hook).
+        # NativeAttention takes the hooks as arguments and applies them before the value matmul.
         pattern_hooked_inside = self._pattern_hooked_inside()
         if pattern_hooked_inside:
             kwargs["pattern_fn"] = self.hook_pattern
         scores_hooked_inside = bool(getattr(self.original_component, "accepts_scores_fn", False))
         if scores_hooked_inside:
             kwargs["scores_fn"] = self.hook_attn_scores
-        # Relative-position-bias modules (T5 family) return position_bias, not
-        # attention weights, in output[1]: force the real weights into the
-        # output and capture Q/K to reconstruct the pre-softmax scores.
-        reroute_position_bias = self.requires_relative_position_bias
-        caller_output_attentions = bool(kwargs.get("output_attentions", False))
-        # This costs a matmul per layer, so only do it for someone who is looking. Reading
-        # fwd_hooks makes torch.compile recompile for a hook added later, see HookPoint.forward.
-        scores_hook = self.hook_attn_scores
-        reconstruct_scores = self.reconstructs_attn_scores and bool(
-            scores_hook.fwd_hooks
-            or scores_hook._forward_hooks
-            or scores_hook._forward_pre_hooks
-            or module_hooks._global_forward_hooks
-            or module_hooks._global_forward_pre_hooks
-        )
-        qk_capture: Dict[str, torch.Tensor] = {}
-        capture_qk = reroute_position_bias or reconstruct_scores
-        qk_projs = [self._modules.get(k) for k in ("q", "k")] if capture_qk else []
-        if reroute_position_bias:
-            kwargs["output_attentions"] = True
-        # The projections record their outputs here (no per-call hook registration, which breaks torch.compile).
-        for key, proj in zip(("q", "k"), qk_projs):
-            if proj is not None:
-                object.__setattr__(proj, "_capture_output_into", (qk_capture, key))
+        # HF's attention softmaxes inline. Only intercept that for someone who is looking.
+        watched = any(_has_hooks(hook) for hook in self._softmax_hooks())
+        softmax_mode = None
+        if (
+            watched
+            and not (pattern_hooked_inside or scores_hooked_inside)
+            and isinstance(hooked, torch.Tensor)
+            and hooked.dim() == 3
+        ):
+            softmax_mode = _AttentionSoftmaxMode(self, hooked.shape[0])
         # try/finally so the captured tensor (and its autograd graph) is
         # released even if original_component raises.
         try:
-            output = self.original_component(*args, **kwargs)
+            with softmax_mode or contextlib.nullcontext():
+                output = self.original_component(*args, **kwargs)
         finally:
             self._captured_pre_ln_residual = None
-            for proj in qk_projs:
-                if proj is not None:
-                    object.__setattr__(proj, "_capture_output_into", None)
         if isinstance(output, tuple) and len(output) >= 2:
             # output[0] is attention output
             # output[1] may be attention weights (pattern) or position_bias (T5)
             # Additional elements may include position_bias, attention weights, etc.
             attn_output = self.hook_out(output[0])
-            if reroute_position_bias:
-                output = (attn_output,) + self._fire_position_bias_module_hooks(
-                    output[1:], qk_capture, caller_output_attentions
-                )
-            else:
-                second_element = output[1]
-                # Fire hook_pattern if the second element is attention weights (4D tensor)
-                if isinstance(second_element, torch.Tensor) and second_element.dim() == 4:
-                    # This looks like attention weights [batch, heads, seq, seq]
-                    if not pattern_hooked_inside:
-                        second_element = self._fire_post_hoc_hook(
-                            self.hook_pattern, second_element, "hook_pattern"
-                        )
-                    if self.reconstructs_attn_scores:
-                        scores = (
-                            self._reconstruct_attn_scores(qk_capture, output[1].shape, kwargs)
-                            if reconstruct_scores
-                            else None
-                        )
-                        if scores is not None:
-                            self._fire_post_hoc_hook(scores_hook, scores, "hook_attn_scores")
-                    elif not scores_hooked_inside:
-                        # HF returns post-softmax weights and keeps the scores to itself.
-                        self._fire_post_hoc_hook(scores_hook, second_element, "hook_attn_scores")
-                output = (attn_output, second_element) + output[2:]
+            second_element = output[1]
+            if (
+                watched
+                and not (softmax_mode is not None and softmax_mode.fired)
+                and isinstance(second_element, torch.Tensor)
+                and second_element.dim() == 4
+                and not self.requires_relative_position_bias
+            ):
+                # This looks like attention weights [batch, heads, seq, seq], but no softmax was
+                # recognized inside the module, so all that is left is to show what it returned.
+                if not pattern_hooked_inside:
+                    second_element = self._fire_post_hoc_hook(
+                        self.hook_pattern, second_element, "hook_pattern"
+                    )
+                if not scores_hooked_inside:
+                    self._fire_post_hoc_hook(
+                        self.hook_attn_scores, second_element, "hook_attn_scores"
+                    )
+            output = (attn_output, second_element) + output[2:]
         elif isinstance(output, tuple) and len(output) == 1:
             output = (self.hook_out(output[0]),)
         else:
             output = self.hook_out(output)
         return output
 
-    def _reconstruct_attn_scores(
-        self, qk_capture: Dict[str, torch.Tensor], weights_shape: torch.Size, kwargs: Dict[str, Any]
-    ) -> Optional[torch.Tensor]:
-        """Reconstruct the tensor HF softmaxed: ``(q * scaling) @ k^T`` plus masks.
+    def _softmax_hooks(self) -> Tuple[HookPoint, ...]:
+        """The hooks that fire inside the wrapped module's softmax."""
+        return self.hook_attn_scores, self.hook_pattern
 
-        None when the full K is out of reach (a quantized cache keeps no plain keys), since
-        firing nothing beats firing a tensor that is not the scores.
-        """
-        q, k = qk_capture.get("q"), qk_capture.get("k")
-        if q is None or k is None:
-            return None
-        batch, n_heads, q_len, kv_len = weights_shape
-        q = q.view(batch, q_len, n_heads, -1).transpose(1, 2)
-        k = k.view(batch, -1, n_heads, q.shape[-1]).transpose(1, 2)
-        if k.shape[-2] != kv_len:
-            # A decode step projects only the new tokens; HF has just added them to the cache.
-            cache = self._kv_cache_from_kwargs(kwargs)
-            if cache is None:
-                return None
-            layer_idx = self._layer_idx
-            if layer_idx is None:
-                layer_idx = getattr(self.original_component, "layer_id")  # GPT-Neo
-            k = cache.layers[layer_idx].keys
-            if k.dim() != 4 or k.shape[-2] != kv_len:
-                return None
-            k = k.to(q.device)  # an offloaded cache has moved it already
-        # GPT-Neo masks with its own buffer, which holds each layer's local window, in float32.
-        window = getattr(self.original_component, "bias", None)
-        if window is not None:
-            q, k = q.float(), k.float()
-        scores = torch.matmul(
-            q * getattr(self.original_component, "scaling", 1.0), k.transpose(-1, -2)
-        )
-        masked = -torch.inf if self.compatibility_mode else torch.finfo(scores.dtype).min
-        if window is not None:
-            visible = window[:, :, kv_len - q_len : kv_len, :kv_len]
-            scores = scores.masked_fill(~visible, masked)
-        attention_mask = kwargs.get("attention_mask")
-        if attention_mask is not None:
-            scores = scores + self._normalize_compatibility_mask_sentinel(attention_mask)
-        return scores
+    def _softmax_through_hooks(
+        self, scores: torch.Tensor, softmax: Callable[[torch.Tensor], torch.Tensor]
+    ) -> torch.Tensor:
+        """``softmax(scores)`` through hook_attn_scores and hook_pattern, [batch, heads, q, k]."""
+        dtype = scores.dtype
+        if self.compatibility_mode:
+            # Show masked scores as -inf, as HookedTransformer does. HF gets its own values back,
+            # since a row it masks completely (a left pad) would otherwise softmax to NaN.
+            masked = scores <= torch.finfo(dtype).min / 2
+            hooked = self.hook_attn_scores(scores.masked_fill(masked, -torch.inf))
+            hidden = torch.isneginf(hooked)
+            # A row that only the hook emptied attends to nothing (see _masked_softmax).
+            emptied = hidden.all(dim=-1, keepdim=True) & ~masked.all(dim=-1, keepdim=True)
+            restored = torch.where(masked & hidden, scores, hooked).masked_fill(emptied, 0.0)
+            pattern = softmax(restored).masked_fill(emptied, 0.0)
+        else:
+            pattern = softmax(self.hook_attn_scores(scores))
+        # Most HF attentions softmax in float32 and cast back; the hook sees the cast weights.
+        return self._hook_softmaxed(pattern.to(dtype)).to(pattern.dtype)
 
-    def _fire_position_bias_module_hooks(
-        self,
-        rest: Tuple[Any, ...],
-        qk_capture: Dict[str, torch.Tensor],
-        caller_output_attentions: bool,
-    ) -> Tuple[Any, ...]:
-        """Fire pattern/scores hooks for a module whose output[1] is position_bias.
-
-        ``rest`` is the wrapped module's output after the attention output:
-        (position_bias, attn_weights?) with the weights present because forward
-        forced ``output_attentions``. The forced element is stripped again
-        unless the caller asked for it, so upstream tuple indexing (the HF
-        stack reads fixed positions) stays intact. The bias itself gets no
-        hooks: it is a broadcast [1, heads, q, k] additive term, not a pattern.
-        """
-        position_bias = rest[0]
-        weights = rest[1] if len(rest) >= 2 else None
-        if not (isinstance(weights, torch.Tensor) and weights.dim() == 4):
-            return rest
-        scores = self._reconstruct_bias_scores(qk_capture, position_bias, weights)
-        if scores is not None:
-            self._fire_post_hoc_hook(self.hook_attn_scores, scores, "hook_attn_scores")
-        weights = self._fire_post_hoc_hook(self.hook_pattern, weights, "hook_pattern")
-        if caller_output_attentions or not self._output_attentions_is_optional():
-            return (position_bias, weights) + rest[2:]
-        return (position_bias,) + rest[2:]
-
-    def _output_attentions_is_optional(self) -> bool:
-        """Whether the wrapped module only returns weights when asked to.
-
-        Transformers >= 5.15 T5 attention always returns three values, which callers unpack.
-        """
-        if self.original_component is None:
-            return True
-        try:
-            params = inspect.signature(self.original_component.forward).parameters
-        except (TypeError, ValueError):
-            return True
-        return "output_attentions" in params
-
-    def _reconstruct_bias_scores(
-        self,
-        qk_capture: Dict[str, torch.Tensor],
-        position_bias: Any,
-        attn_weights: torch.Tensor,
-    ) -> Optional[torch.Tensor]:
-        """Rebuild pre-softmax scores as q @ k^T + position_bias.
-
-        T5-family attention applies no 1/sqrt(d) scaling, and the returned bias
-        already folds in the attention mask, so this reproduces the exact tensor
-        HF softmaxed. Returns None when Q or K was not captured this forward
-        (e.g. cross-attention K served from an encoder-decoder cache) or the
-        captured shapes disagree with the weights (e.g. cached decode steps).
-        """
-        q = qk_capture.get("q")
-        k = qk_capture.get("k")
-        if q is None or k is None or q.dim() != 3 or k.dim() != 3:
-            return None
-        batch, n_heads, q_len, k_len = attn_weights.shape
-        if (
-            q.shape[0] != batch
-            or q.shape[1] != q_len
-            or k.shape[0] != batch
-            or k.shape[1] != k_len
-            or q.shape[2] != k.shape[2]
-            or q.shape[2] % n_heads != 0
-        ):
-            return None
-        q4 = q.view(batch, q_len, n_heads, -1).transpose(1, 2)
-        k4 = k.view(batch, k_len, n_heads, -1).transpose(1, 2)
-        scores = torch.matmul(q4, k4.transpose(3, 2))
-        if isinstance(position_bias, torch.Tensor):
-            scores = scores + position_bias
-        return scores
+    def _hook_softmaxed(self, pattern: torch.Tensor) -> torch.Tensor:
+        """Fire the pattern hooks on the freshly softmaxed weights."""
+        return self.hook_pattern(pattern)
 
     def _pattern_hooked_inside(self) -> bool:
         """Whether the wrapped module applies ``hook_pattern`` before its value matmul."""
         return bool(getattr(self.original_component, "accepts_pattern_fn", False))
 
     def hook_fires_post_hoc(self, hook_label: str) -> bool:
-        """Whether ``hook_label`` fires on a tensor the wrapped module has already consumed."""
-        if hook_label not in ("hook_pattern", "hook_attn_scores") or self.computes_attention_itself:
-            return False
-        return hook_label == "hook_attn_scores" or not self._pattern_hooked_inside()
+        """Whether ``hook_label`` has fired on weights that the wrapped module had already used."""
+        return hook_label in self._post_hoc_hooks
 
     def _fire_post_hoc_hook(
         self, hook: HookPoint, tensor: torch.Tensor, hook_label: str
@@ -1138,6 +1098,7 @@ class AttentionBridge(GeneralizedComponent):
         Read-only hooks (e.g. caching) return the tensor unchanged and stay
         silent.
         """
+        self._post_hoc_hooks.add(hook_label)
         if not (
             hook._forward_pre_hooks
             or module_hooks._global_forward_hooks

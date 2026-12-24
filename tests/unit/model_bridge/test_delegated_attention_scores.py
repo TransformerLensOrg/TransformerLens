@@ -1,7 +1,6 @@
-"""hook_attn_scores carries what HF softmaxes on bridges that run OPT, XGLM and GPT-Neo attention.
+"""hook_attn_scores carries what HF softmaxes on bridges that run HF's attention.
 
-HF returns only the post-softmax weights, so the bridge reconstructs the scores from the Q and K it
-already sees. Expected values are the tensors HF hands to softmax during the same forward.
+Expected values are the tensors HF hands to softmax during the same forward.
 """
 
 import copy
@@ -58,6 +57,16 @@ CONFIGS = {
         window_size=3,
         initializer_range=0.5,
     ),
+    # Rotates Q and K inside HF's attention, where no hook sees them.
+    "GPTJForCausalLM": GPTJConfig(
+        vocab_size=64,
+        n_positions=32,
+        n_embd=32,
+        n_layer=N_LAYERS,
+        n_head=N_HEADS,
+        rotary_dim=4,
+        initializer_range=0.5,
+    ),
 }
 
 
@@ -80,14 +89,14 @@ def bridge(request: Any) -> Any:
 def _run_recording_softmax(run: Callable[[], Any]) -> Tuple[Any, List[torch.Tensor]]:
     """``run()`` and the tensor each layer's HF attention passed to softmax, [batch, heads, q, k]."""
     seen: List[torch.Tensor] = []
-    softmax = torch.nn.functional.softmax
+    softmax = torch.Tensor.softmax
 
     def spy(scores: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
         seen.append(scores.detach().clone().view(len(TOKENS), N_HEADS, *scores.shape[-2:]))
         return softmax(scores, *args, **kwargs)
 
     with pytest.MonkeyPatch.context() as patch, torch.no_grad():
-        patch.setattr(torch.nn.functional, "softmax", spy)
+        patch.setattr(torch.Tensor, "softmax", spy)
         result = run()
     assert len(seen) == N_LAYERS
     return result, seen
@@ -147,23 +156,21 @@ class _IdentityQuantizedLayer(QuantizedLayer):
         return q_tensor
 
 
-def test_hook_stays_silent_when_the_cache_hides_its_keys(bridge: Any) -> None:
-    """Firing nothing beats firing a tensor that is not the scores, and must not raise."""
+def test_scores_do_not_need_the_keys_of_the_cache(bridge: Any) -> None:
     hf, fired = bridge.original_model, []
 
     def decode_logits() -> torch.Tensor:
         cache = Cache(layers=[_IdentityQuantizedLayer() for _ in range(N_LAYERS)])
         with torch.no_grad():
             hf(TOKENS[:, :-2], past_key_values=cache, use_cache=True)
-            fired.append("prefill done")
             hf(TOKENS[:, -2:-1], past_key_values=cache, use_cache=True)
             return hf(TOKENS[:, -1:], past_key_values=cache, use_cache=True).logits
 
     expected = decode_logits()
-    fired.clear()
-    with bridge.hooks(fwd_hooks=[(SCORES.format(0), lambda t, hook: fired.append("hook"))]):
+    with bridge.hooks(fwd_hooks=[(SCORES.format(0), lambda t, hook: fired.append(t.shape[2:]))]):
         torch.testing.assert_close(decode_logits(), expected)
-    assert fired == ["hook", "prefill done"]
+    seq = TOKENS.shape[1]
+    assert fired == [(seq - 2, seq - 2), (1, seq - 1), (1, seq)]
 
 
 def test_scores_follow_an_edit_to_the_queries(bridge: Any) -> None:
@@ -221,34 +228,3 @@ def test_gpt_neo_scores_keep_hf_float32_precision() -> None:
     (_, cache), expected = _run_recording_softmax(lambda: bridge.run_with_cache(TOKENS))
     assert cache[SCORES.format(0)].dtype == torch.float32
     _assert_same_scores(cache[SCORES.format(0)], expected[0])
-
-
-def test_nothing_is_reconstructed_unless_the_hook_is_used(bridge: Any) -> None:
-    attention = type(bridge.blocks[0].attn)
-    reconstruct = attention._reconstruct_attn_scores
-    calls: List[int] = []
-
-    def counted(self: Any, *args: Any) -> Any:
-        calls.append(1)
-        return reconstruct(self, *args)
-
-    with pytest.MonkeyPatch.context() as patch, torch.no_grad():
-        patch.setattr(attention, "_reconstruct_attn_scores", counted)
-        bridge(TOKENS)
-        bridge.run_with_cache(TOKENS, names_filter="blocks.0.attn.hook_pattern")
-        assert calls == []
-        bridge.run_with_cache(TOKENS, names_filter=SCORES.format(0))
-    assert calls == [1]
-
-
-def test_other_bridges_that_run_hf_attention_are_unchanged() -> None:
-    """GPT-J rotates Q and K inside HF, so the hook still carries the returned weights."""
-    config = GPTJConfig(vocab_size=64, n_positions=32, n_embd=32, n_layer=2, n_head=4, rotary_dim=4)
-    config._attn_implementation = "eager"
-    hf = AutoModelForCausalLM.from_config(config).eval()
-    bridge = build_bridge_from_module(
-        hf, "GPTJForCausalLM", hf_config=copy.deepcopy(config), device="cpu"
-    ).eval()
-    with torch.no_grad():
-        _, cache = bridge.run_with_cache(TOKENS)
-    torch.testing.assert_close(cache[SCORES.format(0)], cache["blocks.0.attn.hook_pattern"])

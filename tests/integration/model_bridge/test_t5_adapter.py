@@ -186,22 +186,16 @@ class TestT5OutputIntegrity:
         torch.testing.assert_close(bridge_out.cross_attentions[0], hf_out.cross_attentions[0])
 
 
-class TestT5PatternEditWarning:
-    def test_editing_pattern_hook_warns_and_leaves_output_unchanged(self, t5_setup):
+class TestT5PatternEdit:
+    def test_editing_the_pattern_hook_changes_the_output(self, t5_setup):
         bridge, _, input_ids, decoder_input_ids = t5_setup
+        inputs = dict(input_ids=input_ids, decoder_input_ids=decoder_input_ids)
+        zero = ("encoder_blocks.0.attn.hook_pattern", lambda pattern, hook: pattern * 0)
+        seen = []
+        read = ("encoder_blocks.0.attn.o.hook_in", lambda z, hook: seen.append(z))
         with torch.no_grad():
-            base = bridge.original_model(
-                input_ids=input_ids, decoder_input_ids=decoder_input_ids
-            ).logits
-        handle = bridge.encoder_blocks[0].attn.hook_pattern.register_forward_hook(
-            lambda m, i, o: torch.zeros_like(o)
-        )
-        try:
-            with pytest.warns(UserWarning, match="edit is discarded"):
-                with torch.no_grad():
-                    edited = bridge.original_model(
-                        input_ids=input_ids, decoder_input_ids=decoder_input_ids
-                    ).logits
-        finally:
-            handle.remove()
-        assert torch.equal(base, edited)
+            base = bridge.original_model(**inputs).logits
+            with bridge.hooks([zero, read]):
+                edited = bridge.original_model(**inputs).logits
+        assert seen[0].count_nonzero() == 0
+        assert not torch.allclose(base, edited)

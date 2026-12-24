@@ -41,6 +41,7 @@ from typing import Any
 import torch
 
 from transformer_lens.config import TransformerBridgeConfig
+from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
     AttentionBridge,
@@ -287,6 +288,10 @@ class NativeForwardAttentionBridge(AttentionBridge):
     hook_aliases = {}
     property_aliases = {}
     supports_split_qkv_fork = False
+
+    def _softmax_hooks(self) -> tuple[HookPoint, ...]:
+        """None: the scores and the pattern stay internal to the source attention."""
+        return ()
 
 
 class PretrainArchitectureAdapter(ArchitectureAdapter):
