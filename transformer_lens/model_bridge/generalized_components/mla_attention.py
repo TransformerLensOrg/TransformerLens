@@ -103,7 +103,6 @@ class MLAAttentionBridge(PositionEmbeddingHooksMixin, AttentionBridge):
     the submodule weight access (q_a_proj, q_b_proj, etc.) instead.
     """
 
-    computes_attention_itself: bool = True
     fires_rotary_hooks: bool = True
 
     # MLA has no standard q/k/v submodules — override to empty

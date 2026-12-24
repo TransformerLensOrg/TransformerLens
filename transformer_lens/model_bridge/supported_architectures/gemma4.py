@@ -182,9 +182,7 @@ class Gemma4ArchitectureAdapter(ArchitectureAdapter):
                         name="post_feedforward_layernorm_2", optional=True
                     ),
                     # AttentionBridge for the per-head hook surface a bare
-                    # component lacks. Delegated semantics: pattern AND scores
-                    # both fire HF's post-softmax weights (no pre-softmax tensor
-                    # exists, unlike gemma1/2/3); writes to them are inert.
+                    # component lacks.
                     "attn": AttentionBridge(
                         name="self_attn",
                         config=self.cfg,

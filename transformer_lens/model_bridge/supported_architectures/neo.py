@@ -141,7 +141,6 @@ class NeoArchitectureAdapter(ArchitectureAdapter):
                     "attn": AttentionBridge(
                         name="attn.attention",
                         config=self.cfg,
-                        reconstructs_attn_scores=True,
                         submodules={
                             "q": LinearBridge(name="q_proj"),
                             "k": LinearBridge(name="k_proj"),

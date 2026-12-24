@@ -99,9 +99,7 @@ class Gemma3nArchitectureAdapter(ArchitectureAdapter):
                     "per_layer_input_gate": GeneralizedComponent(name="per_layer_input_gate"),
                     "per_layer_projection": GeneralizedComponent(name="per_layer_projection"),
                     # AttentionBridge for the per-head hook surface a bare
-                    # component lacks. Delegated semantics: pattern AND scores
-                    # both fire HF's post-softmax weights (no pre-softmax tensor
-                    # exists, unlike gemma1/2/3); writes to them are inert.
+                    # component lacks.
                     "self_attn": AttentionBridge(
                         name="self_attn",
                         config=self.cfg,

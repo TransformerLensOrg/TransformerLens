@@ -3,19 +3,17 @@
 T5Gemma2MergedAttention runs decoder self-attention and encoder-decoder
 cross-attention through one module with shared q/k/v/o projections: it projects
 ``encoder_hidden_states`` through the same ``k_proj``/``v_proj``, concatenates the
-encoder K/V onto the decoder K/V, and does a single softmax. In eager mode it
-returns ``(attn_output, self_attn_weights, cross_attn_weights)``, where the self
-and cross weights are the leading and trailing key-position slices of the merged
-pattern.
+encoder K/V onto the decoder K/V, and does a single softmax.
 
 This bridge delegates the math to the native module (the merged/cross logic
-cannot be reimplemented by the manual attention path) while exposing both pattern
-slices: ``hook_pattern`` for the self-attention slice (handled by the base class)
-and ``hook_cross_pattern`` for the cross-attention slice.
+cannot be reimplemented by the manual attention path) while exposing both slices of
+the merged pattern: ``hook_pattern`` for the leading, self-attention keys and
+``hook_cross_pattern`` for the trailing, cross-attention keys. ``hook_attn_scores``
+carries the merged scores, since the softmax normalizes over both.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 
@@ -36,6 +34,7 @@ class T5Gemma2MergedAttentionBridge(AttentionBridge):
         self.hook_cross_pattern = HookPoint()
         # [batch, heads, q_pos, k_pos]: slice the query position like hook_pattern.
         self.hook_cross_pattern.pos_dim = -2
+        self._cross_len = 0
 
     def get_random_inputs(
         self,
@@ -54,13 +53,15 @@ class T5Gemma2MergedAttentionBridge(AttentionBridge):
         return inputs
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
-        # Base forward delegates to native and hooks output[0] (hook_out) and the
-        # self-attention weights output[1] (hook_pattern). Native returns a third
-        # element — the cross-attention weights — which we hook here.
-        output = super().forward(*args, **kwargs)
-        if isinstance(output, tuple) and len(output) >= 3:
-            cross_weights = output[2]
-            if isinstance(cross_weights, torch.Tensor) and cross_weights.dim() == 4:
-                cross_weights = self.hook_cross_pattern(cross_weights)
-                output = output[:2] + (cross_weights,) + output[3:]
-        return output
+        """Remember how many of the merged keys are the encoder's, then delegate."""
+        self._cross_len = kwargs["encoder_hidden_states"].shape[1]
+        return super().forward(*args, **kwargs)
+
+    def _softmax_hooks(self) -> Tuple[HookPoint, ...]:
+        return (*super()._softmax_hooks(), self.hook_cross_pattern)
+
+    def _hook_softmaxed(self, pattern: torch.Tensor) -> torch.Tensor:
+        self_len = pattern.shape[-1] - self._cross_len
+        self_pattern = self.hook_pattern(pattern[..., :self_len])
+        cross_pattern = self.hook_cross_pattern(pattern[..., self_len:])
+        return torch.cat([self_pattern, cross_pattern], dim=-1)

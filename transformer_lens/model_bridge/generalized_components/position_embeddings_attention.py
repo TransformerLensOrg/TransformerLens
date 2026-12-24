@@ -71,7 +71,6 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
     """
 
     supports_attn_result: bool = True
-    computes_attention_itself: bool = True
     fires_rotary_hooks: bool = True
 
     # NoPE architectures (EXAONE-4, SmolLM3, Cohere2) deliberately null

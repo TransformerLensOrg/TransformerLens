@@ -51,8 +51,6 @@ class _Dinov2AttentionBridge(AttentionBridge):
     hook_attn_scores holds the pre-softmax scores and edits to it or hook_pattern
     reach the output."""
 
-    computes_attention_itself: bool = True
-
     def forward(
         self,
         hidden_states: torch.Tensor,

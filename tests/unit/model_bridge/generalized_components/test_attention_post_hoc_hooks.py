@@ -1,10 +1,10 @@
 """Post-hoc pattern/scores hook firing on delegating AttentionBridge.
 
-When the wrapped HF module computes attention internally and merely returns the
-weights (vision towers, any module without the ``accepts_pattern_fn`` seam),
-the bridge fires hook_pattern/hook_attn_scores after the fact. An edit returned
-from such a hook cannot reach the model's output, so the bridge must warn about
-the discarded write — and stay silent for read-only (caching) hooks.
+The bridge fires hook_pattern/hook_attn_scores around the wrapped module's softmax.
+When a module returns weights that it did not get from a torch softmax, the bridge
+can only fire them after the fact. An edit returned from such a hook cannot reach
+the model's output, so the bridge must warn about the discarded write — and stay
+silent for read-only (caching) hooks.
 """
 
 from __future__ import annotations
@@ -29,7 +29,8 @@ class _PatternReturningAttention(torch.nn.Module):
     def forward(self, hidden_states: torch.Tensor, **kwargs):
         batch, seq, _ = hidden_states.shape
         scores = torch.einsum("bqd,bkd->bqk", hidden_states, hidden_states)
-        weights = torch.softmax(scores, dim=-1).unsqueeze(1).expand(batch, 2, seq, seq)
+        weights = scores.exp() / scores.exp().sum(dim=-1, keepdim=True)
+        weights = weights.unsqueeze(1).expand(batch, 2, seq, seq)
         return hidden_states * 2.0, weights
 
 

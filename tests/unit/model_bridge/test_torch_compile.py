@@ -134,31 +134,37 @@ def test_attention_auto_conversion_traces_in_one_graph():
 
 
 _RUN_WITH_CACHE_BREAKS = """
+import sys
 import torch
 from torch._dynamo.utils import counters
 from transformers import AutoConfig, AutoModelForCausalLM
 from transformer_lens.model_bridge import TransformerBridge
 
 cfg = AutoConfig.for_model(
-    "gpt2", n_embd=32, n_layer=2, n_head=4, n_positions=64, vocab_size=100
+    sys.argv[1], n_embd=32, n_layer=2, n_head=4, n_positions=64, vocab_size=100, rotary_dim=4
 )
 torch.manual_seed(0)
 hf_model = AutoModelForCausalLM.from_config(cfg).eval()
 bridge = TransformerBridge.boot_transformers("gpt2", hf_model=hf_model, device="cpu")
-bridge.original_model.compile(backend="eager")
 tokens = torch.tensor([[1, 5, 9, 2, 7, 3]])
+edit = [("blocks.0.attn.hook_pattern", lambda pattern, hook: pattern * 0.5)]
 with torch.no_grad():
+    expected = bridge.run_with_hooks(tokens, fwd_hooks=edit)
+    bridge.original_model.compile(backend="eager")
     bridge(tokens)
     counters.clear()
     bridge.run_with_cache(tokens)
+    torch.testing.assert_close(bridge.run_with_hooks(tokens, fwd_hooks=edit), expected)
 print(sum(counters["graph_break"].values()))
 """
 
 
-def test_run_with_cache_compiles_without_graph_breaks():
+# The bridge computes GPT-2's attention and leaves GPT-J's to HF.
+@pytest.mark.parametrize("model_type", ["gpt2", "gptj"])
+def test_run_with_cache_compiles_without_graph_breaks(model_type):
     # In a fresh interpreter: jaxtyping's runtime checks under pytest add breaks of their own
     result = subprocess.run(
-        [sys.executable, "-c", _RUN_WITH_CACHE_BREAKS],
+        [sys.executable, "-c", _RUN_WITH_CACHE_BREAKS, model_type],
         capture_output=True,
         text=True,
         check=True,
