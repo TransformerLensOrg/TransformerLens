@@ -62,7 +62,7 @@ jobs:
       - name: Install dependencies
         run: |
           uv lock --check
-          uv sync --no-default-groups --group dev
+          uv sync --no-default-groups --group dev --extra inspect
           # The [vllm] extra locks vLLM's CUDA build. Its x86 CPU wheel of the same version is a
           # GitHub release asset (not on PyPI) and pins torch==2.11.0+cpu from PyTorch's index.
           # uv.lock fixes the other versions, except setuptools and intel-openmp: the wheel pins those.
@@ -85,6 +85,8 @@ jobs:
           "
       - name: vLLM driver unit tests (real vllm import)
         run: uv run --no-sync pytest tests/unit/model_bridge/test_vllm_driver.py -v -rs
+      - name: Inspect provider acceptance test
+        run: uv run --no-sync pytest tests/acceptance/model_bridge/test_inspect_vllm_captures.py -v -rs
       - name: vLLM parity report
         run: uv run --no-sync python scripts/vllm_parity_report.py
         env:

@@ -46,6 +46,23 @@ def _install_vllm_mocks(monkeypatch, llm_class: Any) -> None:
     monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", vllm_ps)
 
 
+def _worker_rpc(captures: dict[str, Any]) -> Any:
+    """A ``collective_rpc`` whose reads go through the real worker extension, so that they
+    come back in the format vLLM's RPC carries; every other call returns ``[[]]``, which
+    keeps the boot-time tl_absent_hooks coverage check green."""
+    from transformer_lens.model_bridge.sources.vllm.worker_extension import (
+        TLWorkerExtension,
+    )
+
+    worker = TLWorkerExtension()
+    worker._tl_buffers = captures
+
+    def rpc(method, args=()):
+        return [worker.tl_read_captures(*args)] if method == "tl_read_captures" else [[]]
+
+    return rpc
+
+
 def _fake_tokenizer(monkeypatch) -> Any:
     """A fake ``AutoTokenizer.from_pretrained`` returning a tokenizer with a trivial
     chat-template-free tokenize/decode (just maps ints↔single-char strings)."""
@@ -353,12 +370,7 @@ class TestCapturePath:
             if captures is not None
             else {"blocks.0.hook_out": torch.zeros(4, 4, dtype=torch.float32)}
         )
-
-        def rpc(method, args=()):
-            # [[]] default keeps the boot-time tl_absent_hooks coverage check green.
-            return [captures] if method == "tl_read_captures" else [[]]
-
-        llm.collective_rpc.side_effect = rpc
+        llm.collective_rpc.side_effect = _worker_rpc(captures)
         provider, llm_class = _make_provider(monkeypatch, llm)
         return provider, llm, llm_class
 
@@ -392,6 +404,8 @@ class TestCapturePath:
     def test_capture_returns_wire_format_activations(self, monkeypatch):
         import torch
 
+        from transformer_lens.model_bridge.sources.inspect import wire
+
         captures = {"blocks.0.hook_out": torch.full((3, 4), 0.5, dtype=torch.float32)}
         provider, _, _ = self._make_capture_provider(monkeypatch, captures=captures)
         out = asyncio.run(
@@ -406,6 +420,8 @@ class TestCapturePath:
         # Wire envelope is {"data": b64, "dtype": str, "shape": list} — driver decodes verbatim.
         entry = out.metadata["activations"]["0:resid_post"]
         assert entry["shape"] == [3, 4] and entry["dtype"] == "float32"
+        decoded = wire.decode_activations(out.metadata, ["0:resid_post"])["0:resid_post"]
+        assert (decoded == 0.5).all()
 
     def test_capture_synthesizes_logits_when_requested(self, monkeypatch):
         provider, _, _ = self._make_capture_provider(monkeypatch)
@@ -596,12 +612,7 @@ class TestPerTurnCapture:
         llm = MagicMock()
         llm.generate.return_value = [_make_request_output([65, 66], finish_reason="length")]
         captures = {"blocks.0.hook_out": torch.zeros(4, 4, dtype=torch.float32)}
-
-        def rpc(method, args=()):
-            # [[]] default keeps the boot-time tl_absent_hooks coverage check green.
-            return [captures] if method == "tl_read_captures" else [[]]
-
-        llm.collective_rpc.side_effect = rpc
+        llm.collective_rpc.side_effect = _worker_rpc(captures)
 
         _fake_tokenizer(monkeypatch)
         _patch_construction(monkeypatch, _fake_hf_config())

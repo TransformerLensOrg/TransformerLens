@@ -36,6 +36,7 @@ Rule ([AGENTS.md §10](../AGENTS.md#10-hard-rules)): **never add `xfail` / `skip
 
 | Path | Marker | Trigger |
 |---|---|---|
+| [`acceptance/model_bridge/test_inspect_vllm_captures.py`](acceptance/model_bridge/test_inspect_vllm_captures.py) (whole file) | `importorskip("vllm")` and `importorskip("inspect_ai")`, and `slow` (SmolLM2-135M is outside the `checks.yml` cache) | the install below, with `--extra inspect` |
 | [`unit/model_bridge/test_vllm_driver.py`](unit/model_bridge/test_vllm_driver.py) (×18) | `importorskip("vllm")` per-test | any `vllm 0.20.x` install: `uv sync --extra vllm` on a Linux CUDA machine, or vLLM's CPU wheel as in `vllm-cpu.yml` |
 
 A `[vllm]` extra exists (Linux-only marker; declared conflicting with `[lit]` in `[tool.uv]` — vllm needs `numpy>=2` via `opencv-python-headless` while `lit-nlp` caps `numpy<2`), but the `checks.yml` jobs do not install it, so these tests skip there (the file's other tests mock the LLM and run everywhere). Note the extra's `vllm 0.20.x` band exact-pins `torch==2.11.0`, which is what the project lockfile resolves to. `vllm-cpu.yml` installs vLLM's CPU wheel of the band (with `torch==2.11.0+cpu`) on pull requests that touch the backend, nightly and on demand, and runs this file, `scripts/vllm_parity_report.py` and the multi-GPU suites below on CPU. CUDA-graph capture and GPU kernels' numerics are covered only by the manual GPU run of [`demos/vLLM_Bridge_Integration_Test.ipynb`](../demos/vLLM_Bridge_Integration_Test.ipynb).

@@ -72,6 +72,23 @@ def _kinds_from_specs(specs: dict[str, Any]) -> frozenset[str]:
     return frozenset(kinds)
 
 
+def _encode_captures(
+    worker_captures: Mapping[str, Any], name_by_wire: Mapping[str, str | None]
+) -> dict[str, Any]:
+    """The worker's captures, keyed by hook name, in the envelope ``wire.decode_activations`` reads.
+
+    ``tl_read_captures`` returns each ``(n_tokens, width)`` tensor in the RPC format of
+    ``worker_extension.encode_tensor``, so it is decoded here first.
+    """
+    from ..vllm.worker_extension import decode_tensor
+
+    arrays: dict[str, np.ndarray] = {}
+    for wire_key, name in name_by_wire.items():
+        if name is not None and name in worker_captures:
+            arrays[wire_key] = decode_tensor(worker_captures[name]).float().numpy()
+    return wire.encode_activations(arrays)
+
+
 @modelapi(name=PROVIDER_NAME)
 def transformer_lens_vllm_provider():
     """Lazy registration hook — returns the provider class on first use."""
@@ -267,14 +284,7 @@ class TransformerLensVLLMModelAPI(_InspectModelAPIBase):
             "tl_read_captures", args=([n_tokens], capture_names)
         )[0]
 
-        # Convert TL-name-keyed (n_tokens, width) tensors → wire-key-keyed numpy arrays,
-        # then encode in the same envelope wire.decode_activations consumes on the driver.
-        captured_wire: dict[str, np.ndarray] = {}
-        for wk, name in name_by_wire.items():
-            tensor = worker_captures.get(name)
-            if tensor is not None:
-                captured_wire[wk] = tensor.detach().float().cpu().numpy()
-        metadata: dict[str, Any] = {"activations": wire.encode_activations(captured_wire)}
+        metadata: dict[str, Any] = {"activations": _encode_captures(worker_captures, name_by_wire)}
 
         if want_logits:
             logits = _synthesize_logits(outputs[0], n_tokens, self._d_vocab)
@@ -373,12 +383,7 @@ class TransformerLensVLLMModelAPI(_InspectModelAPIBase):
             worker_captures = self._llm.collective_rpc(
                 "tl_read_captures", args=([prompt_len], capture_names)
             )[0]
-            captured_wire: dict[str, np.ndarray] = {}
-            for wk, name in self._eval_capture.items():
-                tensor = worker_captures.get(name)
-                if tensor is not None:
-                    captured_wire[wk] = tensor.detach().float().cpu().numpy()
-            eval_metadata = {"activations": wire.encode_activations(captured_wire)}
+            eval_metadata = {"activations": _encode_captures(worker_captures, self._eval_capture)}
 
         return ModelOutput(
             model=self.model_name,
