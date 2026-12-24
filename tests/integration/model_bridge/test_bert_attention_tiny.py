@@ -17,6 +17,7 @@ from transformers import (
     BertConfig,
     BertForMaskedLM,
     BertLMHeadModel,
+    DynamicCache,
     PreTrainedTokenizerFast,
     RobertaConfig,
     RobertaForMaskedLM,
@@ -192,6 +193,21 @@ class TestBertAttentionForwardEquivalence:
             assert prefix.past_key_values.get_seq_length() == 4
             step = wrapped(TOKENS[:, 4:], past_key_values=prefix.past_key_values, **inputs)
         torch.testing.assert_close(step.logits, expected[:, 4:])
+
+    @pytest.mark.parametrize("name", ["past_key_values", "cache"])
+    def test_the_attention_reads_its_cache_under_either_name(self, name):
+        """transformers >= 5.24 passes the cache as `cache`, earlier ones as past_key_values."""
+        torch.manual_seed(0)
+        reference = BertLMHeadModel(BertConfig(is_decoder=True, **SHAPE)).eval()
+        attention = _bridge(reference).blocks[0].attn
+        hidden = torch.randn(2, 6, N_HEADS * D_HEAD)
+        cache = DynamicCache()
+        with torch.no_grad():
+            expected = attention(hidden)[0][:, -1:]
+            attention(hidden[:, :5], **{name: cache})
+            assert cache.get_seq_length() == 5
+            step = attention(hidden[:, 5:], **{name: cache})[0]
+        torch.testing.assert_close(step, expected)
 
 
 class TestBertAttentionHFDelegation:

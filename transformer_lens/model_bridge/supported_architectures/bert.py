@@ -62,7 +62,6 @@ class _BertAttentionBridge(AttentionBridge):
         self,
         hidden_states: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
-        past_key_values: Any = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """HF's eager attention up to the output projection, returning z and the pattern."""
@@ -71,9 +70,10 @@ class _BertAttentionBridge(AttentionBridge):
         q = self.q(hidden_states).reshape(heads).transpose(1, 2)
         k = self.k(hidden_states).reshape(heads).transpose(1, 2)
         v = self.v(hidden_states).reshape(heads).transpose(1, 2)
+        cache = self._kv_cache_from_kwargs(kwargs)
         # With cross-attention layers HF passes one cache holding both kinds.
-        cache = getattr(past_key_values, "self_attention_cache", past_key_values)
-        k, v = self._update_kv_cache(k, v, past_key_values=cache)
+        cache = getattr(cache, "self_attention_cache", cache)
+        k, v = self._update_kv_cache(k, v, cache=cache)
         scores = torch.matmul(q, k.transpose(2, 3)) * attention.self.scaling
         scores = self._apply_reconstruct_attention_mask(
             scores, attention_mask, seq_len=k.shape[-2], q_seq_len=q.shape[-2]
