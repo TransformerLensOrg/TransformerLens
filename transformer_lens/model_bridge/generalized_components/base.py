@@ -10,6 +10,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 import torch
 import torch.nn as nn
 from accelerate.utils import align_module_device, has_offloaded_params
+from torch.nn.modules import module as module_hooks
 
 from transformer_lens.conversion_utils.conversion_steps.base_tensor_conversion import (
     BaseTensorConversion,
@@ -122,6 +123,10 @@ class GeneralizedComponent(nn.Module):
     # after pre-firing it itself. See MLPBridge.forward.
     _fired_hook_out: bool = False
     _suppress_next_hook_in: bool = False
+
+    # True when BlockBridge already ran hook_in (aliased as hook_resid_mid) on this
+    # call's input, so forward must not run it again. See run_hook_resid_mid.
+    _resid_mid_hooked: bool = False
     property_aliases: Dict[str, str] = {}
 
     # Set by bridges whose forward calls _original_forward_params(), so the
@@ -345,6 +350,34 @@ class GeneralizedComponent(nn.Module):
                 self._original_forward_params()
             except (TypeError, ValueError):  # forwards inspect can't read (some C extensions)
                 pass
+
+    def run_hook_resid_mid(self, residual: torch.Tensor) -> Optional[torch.Tensor]:
+        """Run ``hook_in`` (aliased as ``hook_resid_mid``) on a copy of ``residual``.
+
+        Returns the hooked tensor, or None when nothing is hooked. The block calls this
+        before ``forward`` and routes the result into the residual stream; ``forward``
+        then skips ``hook_in``. The copy keeps in-place edits off ``residual``.
+        """
+        hook_in = self.hook_in
+        # torch's own registries, so hooks attached without HookPoint.add_hook count too.
+        if not (
+            hook_in._forward_hooks
+            or hook_in._forward_pre_hooks
+            or hook_in._backward_hooks
+            or hook_in._backward_pre_hooks
+            or module_hooks._global_forward_hooks
+            or module_hooks._global_forward_pre_hooks
+        ):
+            return None
+        self._resid_mid_hooked = True
+        return hook_in(residual.clone())
+
+    def _run_hook_in(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Run ``hook_in``, unless the block already ran it as ``hook_resid_mid``."""
+        if self._resid_mid_hooked:
+            self._resid_mid_hooked = False
+            return hidden_states
+        return self.hook_in(hidden_states)
 
     @property
     def original_component(self) -> Optional[nn.Module]:

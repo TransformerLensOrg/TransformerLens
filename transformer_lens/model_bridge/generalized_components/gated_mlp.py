@@ -109,8 +109,7 @@ class GatedMLPBridge(MLPBridge):
             W_gate, b_gate = self._processed_projection("gate")
             W_in, b_in = self._processed_projection("in")
             W_out, b_out = self._processed_projection("out")
-            hidden_states = args[0]
-            hidden_states = self.hook_in(hidden_states)
+            hidden_states = self._run_hook_in(args[0])
             gate_output = torch.nn.functional.linear(hidden_states, W_gate, b_gate)
             if hasattr(self, "gate") and hasattr(self.gate, "hook_out"):
                 gate_output = self.gate.hook_out(gate_output)
@@ -142,8 +141,7 @@ class GatedMLPBridge(MLPBridge):
             raise RuntimeError(
                 f"Original component not set for {self.name}. Call set_original_component() first."
             )
-        hidden_states = args[0]
-        hidden_states = self.hook_in(hidden_states)
+        hidden_states = self._run_hook_in(args[0])
         new_args = (hidden_states,) + args[1:]
         output = self.original_component(*new_args, **kwargs)
         output = self.hook_out(output)

@@ -5,7 +5,7 @@ This module contains the bridge component for transformer blocks.
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 import torch
 
@@ -14,11 +14,6 @@ from transformer_lens.model_bridge.exceptions import StopAtLayerException
 from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
 )
-
-if TYPE_CHECKING:
-    from transformer_lens.model_bridge.generalized_components.normalization import (
-        NormalizationBridge,
-    )
 
 # Layer-type variant submodule names. Tuple for deterministic iteration order.
 # Extend here when adding new hybrid variant types.
@@ -208,14 +203,14 @@ class BlockBridge(GeneralizedComponent):
         self._capture_hooks_wired = True
 
     def _wire_resid_mid_hook(self) -> None:
-        """Run ``hook_resid_mid`` from a pre-hook on the norm it aliases.
+        """Run ``hook_resid_mid`` from a pre-hook on the norm or MLP it aliases.
 
         Call before registering the ``hook_mlp_in`` capture: ``hook_resid_mid`` must edit
         the residual before any ``hook_mlp_in`` hook sees (and possibly saves) the tensor.
         """
-        resid_mid_norm = self._resid_mid_norm()
-        if resid_mid_norm is not None:
-            handle = resid_mid_norm.register_forward_pre_hook(self._hook_resid_mid)
+        reader = self._resid_mid_reader()
+        if reader is not None:
+            handle = reader.register_forward_pre_hook(self._hook_resid_mid)
             self._capture_hook_handles.append(handle)
 
     def _mlp_in_capture_target(self) -> Optional[torch.nn.Module]:
@@ -226,8 +221,10 @@ class BlockBridge(GeneralizedComponent):
             return None
         return target
 
-    def _resid_mid_norm(self) -> Optional[NormalizationBridge]:
-        """The norm whose ``hook_in`` is ``hook_resid_mid``; None when the alias points elsewhere."""
+    def _resid_mid_reader(self) -> Optional[GeneralizedComponent]:
+        """The norm or MLP whose ``hook_in`` is ``hook_resid_mid``; None when the alias points elsewhere."""
+        from transformer_lens.model_bridge.generalized_components.mlp import MLPBridge
+        from transformer_lens.model_bridge.generalized_components.moe import MoEBridge
         from transformer_lens.model_bridge.generalized_components.normalization import (
             NormalizationBridge,
         )
@@ -235,17 +232,20 @@ class BlockBridge(GeneralizedComponent):
         target = self.hook_aliases.get("hook_resid_mid")
         if not isinstance(target, str) or not target.endswith(".hook_in"):
             return None
-        norm = self.submodules.get(target[: -len(".hook_in")]) if self.submodules else None
-        if not isinstance(norm, NormalizationBridge) or norm.original_component is None:
+        reader = self.submodules.get(target[: -len(".hook_in")]) if self.submodules else None
+        if (
+            not isinstance(reader, (NormalizationBridge, MLPBridge, MoEBridge))
+            or reader.original_component is None
+        ):
             return None
-        return norm
+        return reader
 
     # Bound-method hooks (not closures): torch.compile traces them, and deepcopy rebinds them.
     def _hook_resid_mid(self, _module: torch.nn.Module, args: tuple) -> Any:
-        norm = self._resid_mid_norm()
-        if norm is not None and self._in_block_forward and args:
+        reader = self._resid_mid_reader()
+        if reader is not None and self._in_block_forward and args:
             if isinstance(args[0], torch.Tensor):
-                hooked = norm.run_hook_resid_mid(args[0])
+                hooked = reader.run_hook_resid_mid(args[0])
                 if hooked is not None:
                     return self._route_resid_mid(hooked, args)
         return None
@@ -302,9 +302,9 @@ class BlockBridge(GeneralizedComponent):
             return self.original_component(*args, **kwargs)
         finally:
             object.__setattr__(self, "_in_block_forward", False)
-            resid_mid_norm = self._resid_mid_norm()
-            if resid_mid_norm is not None:
-                resid_mid_norm._resid_mid_hooked = False
+            reader = self._resid_mid_reader()
+            if reader is not None:
+                reader._resid_mid_hooked = False
             self._clear_attention_capture()
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:

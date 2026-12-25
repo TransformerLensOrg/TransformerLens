@@ -110,8 +110,7 @@ class MLPBridge(GeneralizedComponent):
                 "directly would execute the whole parent layer. Call the block, "
                 "or use the in/out submodules and their hooks."
             )
-        hidden_states = args[0]
-        hidden_states = self.hook_in(hidden_states)
+        hidden_states = self._run_hook_in(args[0])
         # _modules lookup: dynamo's guard codegen chokes on getattr(self, "in").
         in_module: Any = self._modules.get("in") or self._modules.get("input")
         if in_module is not None and not hasattr(in_module, "hook_in"):

@@ -601,10 +601,10 @@ class MoEBridge(GeneralizedComponent):
                 f"Original component not set for {self.name}. Call set_original_component() first."
             )
         if len(args) > 0:
-            hooked = self.hook_in(args[0])
+            hooked = self._run_hook_in(args[0])
             args = (hooked,) + args[1:]
         elif "hidden_states" in kwargs:
-            hooked = self.hook_in(kwargs["hidden_states"])
+            hooked = self._run_hook_in(kwargs["hidden_states"])
             kwargs = {**kwargs, "hidden_states": hooked}
         _guard_mps_experts(self.original_component)
         output = self.original_component(*args, **kwargs)
