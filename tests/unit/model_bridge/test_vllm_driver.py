@@ -402,6 +402,22 @@ class TestVLLMDriverPositionInterventions:
             for c in driver._llm.collective_rpc.call_args_list
         )
 
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_tensor_numbers_of_an_edit_are_sent_as_python_numbers(self, dtype):
+        """vLLM's RPC to several ranks cannot carry a raw tensor."""
+        value = torch.tensor([0.1, -2.0, 3.3], dtype=dtype)
+        specs = {
+            "embed.hook_out": {"op": "add", "value": value},
+            "blocks.0.hook_out": {"op": "scale", "factor": torch.tensor(0.5, dtype=dtype)},
+            "blocks.1.hook_out": {"op": "add", "value": 0.1, "pos": [0, 2]},
+        }
+        (sent,) = _driver(captures={})._intervention_args(specs)
+        assert isinstance(sent["embed.hook_out"]["value"], list)
+        assert torch.equal(torch.tensor(sent["embed.hook_out"]["value"], dtype=dtype), value)
+        assert sent["blocks.0.hook_out"] == {"op": "scale", "factor": 0.5}
+        assert type(sent["blocks.0.hook_out"]["factor"]) is float
+        assert sent["blocks.1.hook_out"] == specs["blocks.1.hook_out"]
+
     def test_forward_always_pushes_interventions_for_reset(self):
         """Even with intervene=None, push {} so stale state from prior forwards clears."""
         pytest.importorskip("vllm")

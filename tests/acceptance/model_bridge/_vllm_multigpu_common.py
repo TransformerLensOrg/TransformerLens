@@ -139,7 +139,10 @@ BATCH_PROMPTS = [
     for k, n in enumerate((5, 70, 26, 3, 48, 32, 1, 12))
 ]
 # On the first PP stage, so every later stage and the logits must see it.
-BATCH_EDIT = {"blocks.3.hook_out": {"op": "scale", "factor": 0.5}}
+BATCH_EDIT = {
+    "blocks.3.hook_out": {"op": "scale", "factor": 0.5},
+    "blocks.4.hook_out": {"op": "add", "value": torch.linspace(-1, 1, 896)},
+}
 
 
 def record_batch_reference(path: str) -> None:

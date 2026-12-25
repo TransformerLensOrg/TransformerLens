@@ -662,6 +662,11 @@ class VLLMDriver(DriverBase):
     def _intervention_args(self, specs: dict) -> tuple:
         """Arguments of the worker's intervention RPCs: ``specs``, plus the final norm's weight
         and bias when an ``ln_final`` edit has to act on the pre-weight value the hook serves."""
+        # On several ranks the RPC crosses a process boundary that cannot carry raw tensors.
+        specs = {
+            name: {k: v.tolist() if hasattr(v, "tolist") else v for k, v in spec.items()}
+            for name, spec in specs.items()
+        }
         if self._LN_FINAL not in specs or not self._probe_ln_final():
             return (specs,)
         assert self._lnf_denom is not None  # probe returned True
