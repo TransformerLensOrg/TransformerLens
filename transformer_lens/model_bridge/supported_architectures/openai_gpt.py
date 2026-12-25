@@ -76,10 +76,12 @@ class OpenAIGPTArchitectureAdapter(ArchitectureAdapter):
                     "ln2": NormalizationBridge(name="ln_2", config=self.cfg),
                 },
                 # Post-norm: ln2.hook_in is the post-MLP sum n+m; the true
-                # attn->MLP mid-point n = ln_1(x+a) is mlp.hook_in.
+                # attn->MLP mid-point is n = ln_1(x+a). The MLP and the residual
+                # add both read n, so it is hooked where ln_1 returns it.
                 hook_alias_overrides={
-                    "hook_resid_mid": "mlp.hook_in",
+                    "hook_resid_mid": "ln1.hook_out",
                 },
+                mlp_reads_resid_directly=True,
             ),
             "unembed": UnembeddingBridge(name="lm_head"),
         }

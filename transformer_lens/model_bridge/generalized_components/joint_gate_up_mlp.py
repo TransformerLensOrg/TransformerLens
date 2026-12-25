@@ -178,7 +178,7 @@ class JointGateUpMLPBridge(GatedMLPBridge):
         if hasattr(self, "_use_processed_weights") and self._use_processed_weights:
             return super().forward(*args, **kwargs)
 
-        hidden_states = self.hook_in(args[0])
+        hidden_states = self._run_hook_in(args[0])
 
         gate_output = self.gate(hidden_states)
         up_output = getattr(self, "in")(hidden_states)

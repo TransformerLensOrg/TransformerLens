@@ -97,9 +97,9 @@ class TestOpenAIGPTRegistration:
 
 
 class TestOpenAIGPTPostNormResidMid:
-    """ln_2 sees the post-MLP sum, so hook_resid_mid must point at mlp.hook_in
-    (the true attn->MLP mid-point n = ln_1(x+a))."""
+    """ln_2 sees the post-MLP sum, so hook_resid_mid must point at ln1.hook_out
+    (the true attn->MLP mid-point n = ln_1(x+a), read by the MLP and the residual add)."""
 
-    def test_hook_resid_mid_points_at_mlp_hook_in(self, adapter) -> None:
+    def test_hook_resid_mid_points_at_ln1_hook_out(self, adapter) -> None:
         block = adapter.component_mapping["blocks"]
-        assert block.hook_aliases["hook_resid_mid"] == "mlp.hook_in"
+        assert block.hook_aliases["hook_resid_mid"] == "ln1.hook_out"
