@@ -172,6 +172,12 @@ class OptArchitectureAdapter(ArchitectureAdapter):
         word_embed_proj_dim = getattr(self.cfg, "word_embed_proj_dim", self.cfg.d_model)
         has_final_layer_norm = word_embed_proj_dim == self.cfg.d_model
 
+        block_aliases = {"hook_mlp_out": "mlp.out.hook_out"}
+        if is_post_norm:
+            # ln2 follows the MLP, which reads ln1's output instead.
+            block_aliases["hook_resid_mid"] = "ln1.hook_out"
+            block_aliases["hook_mlp_in"] = "mlp.in.hook_in"
+
         self.component_mapping = {
             "embed": EmbeddingBridge(name="model.decoder.embed_tokens"),
             "pos_embed": PosEmbedBridge(name="model.decoder.embed_positions"),
@@ -179,7 +185,7 @@ class OptArchitectureAdapter(ArchitectureAdapter):
                 name="model.decoder.layers",
                 # fc2 IS the mlp output (no container fires hook_out). No
                 # hook_mlp_in override: pre-norm, the block already provides it.
-                hook_alias_overrides={"hook_mlp_out": "mlp.out.hook_out"},
+                hook_alias_overrides=block_aliases,
                 submodules={
                     "ln1": NormalizationBridge(
                         name="self_attn_layer_norm",

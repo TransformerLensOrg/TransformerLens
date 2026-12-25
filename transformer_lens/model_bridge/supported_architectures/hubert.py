@@ -96,6 +96,14 @@ class HubertArchitectureAdapter(ArchitectureAdapter):
     def _build_component_mapping(self, prefix: str) -> dict:
         """Build component mapping. prefix="" for HubertModel, "hubert." for HubertForCTC."""
         p = prefix
+        # Redirect MLP hooks to the actual linear layer hooks (same as BERT)
+        block_aliases = {
+            "hook_mlp_out": "mlp.out.hook_out",
+            "hook_mlp_in": "mlp.in.hook_in",
+        }
+        if not self._do_stable_layer_norm:
+            # Post-LN: ln2 follows the MLP, which reads ln1's output (same as BERT)
+            block_aliases["hook_resid_mid"] = "ln1.hook_out"
         mapping: dict[str, Any] = {
             "audio_feature_extractor": AudioFeatureExtractorBridge(
                 name=f"{p}feature_extractor",
@@ -113,11 +121,7 @@ class HubertArchitectureAdapter(ArchitectureAdapter):
             ),
             "blocks": BlockBridge(
                 name=f"{p}encoder.layers",
-                # Redirect MLP hooks to the actual linear layer hooks (same as BERT)
-                hook_alias_overrides={
-                    "hook_mlp_out": "mlp.out.hook_out",
-                    "hook_mlp_in": "mlp.in.hook_in",
-                },
+                hook_alias_overrides=block_aliases,
                 submodules={
                     "ln1": NormalizationBridge(
                         name="layer_norm",

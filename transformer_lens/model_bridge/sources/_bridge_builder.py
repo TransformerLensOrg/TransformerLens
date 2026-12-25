@@ -50,6 +50,8 @@ _HF_PASSTHROUGH_ATTRS = [
     "decoder_ffn_dim",
     # Marian
     "scale_embedding",
+    # HuBERT / Wav2Vec2 (pre-LN or post-LN)
+    "do_stable_layer_norm",
     # Granite
     "position_embedding_type",
     "logits_scaling",

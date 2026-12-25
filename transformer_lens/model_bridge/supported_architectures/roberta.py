@@ -39,10 +39,12 @@ class RobertaArchitectureAdapter(BertArchitectureAdapter):
             ),
             "blocks": BlockBridge(
                 name="roberta.encoder.layer",
-                # Same split intermediate.dense / output.dense layout as BertLayer, see bert.py.
+                # BertLayer's layout, see bert.py for why each alias is redirected.
                 hook_alias_overrides={
                     "hook_mlp_out": "mlp.out.hook_out",
                     "hook_mlp_in": "mlp.in.hook_in",
+                    "hook_attn_out": "attn.o.hook_out",
+                    "hook_resid_mid": "ln1.hook_out",
                 },
                 submodules={
                     "ln1": NormalizationBridge(

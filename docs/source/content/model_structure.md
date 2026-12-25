@@ -61,7 +61,7 @@ Hook names fall into three groups, and it matters which group a name belongs to:
 
 ### Residual stream
 - `blocks.{i}.hook_in`: residual stream into the block (batch, pos, d_model). Alias: `blocks.{i}.hook_resid_pre`.
-- `blocks.{i}.ln2.hook_in`: residual stream after the attention output is added back (batch, pos, d_model). Alias: `blocks.{i}.hook_resid_mid`. This is the sum, not the attention branch output (`blocks.{i}.attn.hook_out`).
+- `blocks.{i}.ln2.hook_in`: residual stream after the attention output is added back (batch, pos, d_model). Alias: `blocks.{i}.hook_resid_mid`. This is the sum, not the attention branch output (`blocks.{i}.attn.hook_out`). On post-LayerNorm models (BERT, RoBERTa, BART, Marian, HuBERT, Wav2Vec2, OPT-350m) `ln2.hook_in` comes after the next sublayer, so the alias points at `blocks.{i}.ln1.hook_out` instead.
 - `blocks.{i}.hook_out`: residual stream out of the block (batch, pos, d_model). Alias: `blocks.{i}.hook_resid_post`.
 
 ### Attention
@@ -112,7 +112,7 @@ Each row is checked against a tiny GPT-2 bridge and a tiny Gemma 3 bridge by `te
 | `blocks.{i}.hook_resid_pre` | `blocks.{i}.hook_in` | |
 | `blocks.{i}.hook_resid_mid` | `blocks.{i}.ln2.hook_in` | the residual sum, not `blocks.{i}.attn.hook_out`; `blocks.{i}.mlp.hook_in` when there is no `ln2` |
 | `blocks.{i}.hook_resid_post` | `blocks.{i}.hook_out` | |
-| `blocks.{i}.hook_attn_out` | `blocks.{i}.attn.hook_out` | `blocks.{i}.ln1_post.hook_out` when a post-attention norm exists |
+| `blocks.{i}.hook_attn_out` | `blocks.{i}.attn.hook_out` | `blocks.{i}.ln1_post.hook_out` when a post-attention norm exists; `blocks.{i}.attn.o.hook_out` on BERT, RoBERTa and BLOOM, whose attention module returns the sum with the residual |
 | `blocks.{i}.hook_mlp_out` | `blocks.{i}.mlp.hook_out` | `blocks.{i}.ln2_post.hook_out` when a post-MLP norm exists |
 | `blocks.{i}.attn.hook_q` | `blocks.{i}.attn.q.hook_out` | |
 | `blocks.{i}.attn.hook_k` | `blocks.{i}.attn.k.hook_out` | |
