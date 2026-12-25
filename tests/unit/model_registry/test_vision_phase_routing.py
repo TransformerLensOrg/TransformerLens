@@ -16,6 +16,7 @@ from transformer_lens.tools.model_registry.verify_models import (
 from transformer_lens.utilities.architectures import classify_architecture
 
 VISION_ARCHS = [
+    "BeitForImageClassification",
     "ViTForImageClassification",
     "ViTModel",
     "DeiTForImageClassification",

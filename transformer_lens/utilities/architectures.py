@@ -107,6 +107,7 @@ VISION_MODEL_ARCHITECTURES: set[str] = {
     "SiglipVisionModel",
 }
 VISION_CLASSIFICATION_ARCHITECTURES: set[str] = {
+    "BeitForImageClassification",
     "ViTForImageClassification",
     "DeiTForImageClassification",
     "DeiTForImageClassificationWithTeacher",
