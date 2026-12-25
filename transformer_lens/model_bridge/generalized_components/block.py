@@ -67,6 +67,7 @@ class BlockBridge(GeneralizedComponent):
         submodules: Optional[Dict[str, GeneralizedComponent]] = None,
         hook_alias_overrides: Optional[Dict[str, str]] = None,
         mlp_reads_resid_directly: bool = False,
+        post_add_norm: bool = False,
     ):
         """Initialize the block bridge.
 
@@ -80,6 +81,9 @@ class BlockBridge(GeneralizedComponent):
             mlp_reads_resid_directly: True when the MLP consumes the mid-residual with
                 no pre-MLP norm. Moves the hook_mlp_in capture from ln2 to the MLP
                 itself. Implied for post-norm-only blocks (ln2_post without ln2).
+            post_add_norm: True when norms wrap each residual add (e.g.
+                ``ln(x + sublayer)``), so the residual stream is not an exact sum of
+                writer contributions.
         """
         has_ln2 = submodules is not None and "ln2" in submodules
         # OLMo 2 layout: ln2_post without ln2 means the MLP reads the mid-residual directly.
@@ -132,6 +136,7 @@ class BlockBridge(GeneralizedComponent):
         # Fallback for _read_use_hook_mlp_in when block.config is None.
         self._use_hook_mlp_in: bool = False
         self.mlp_reads_resid_directly = mlp_reads_resid_directly or post_norm_only_mlp
+        self.post_add_norm = post_add_norm
         # Fires on the MLP-branch entry (pre-ln2, or the MLP input on post-norm
         # blocks) when use_hook_mlp_in is set. See #1317.
         self.hook_mlp_in = HookPoint()
@@ -575,6 +580,7 @@ class ScaledResidualBlockBridge(BlockBridge):
         scaled_mlp_submodule: Optional[str] = "mlp",
         mlp_contribution_scale: Optional[float] = None,
         mixer_contribution_scales: Optional[Dict[str, float]] = None,
+        post_add_norm: bool = False,
     ):
         """scaled_mlp_submodule=None when no single submodule feeds the MLP-side
         add (GraniteMoeHybrid sums moe + shared_mlp inline) — hook_mlp_out then
@@ -590,6 +596,7 @@ class ScaledResidualBlockBridge(BlockBridge):
             submodules=submodules,
             hook_alias_overrides=hook_alias_overrides,
             mlp_reads_resid_directly=mlp_reads_resid_directly,
+            post_add_norm=post_add_norm,
         )
         scale = float(residual_contribution_scale)
         if scale == 0.0:

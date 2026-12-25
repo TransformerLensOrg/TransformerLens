@@ -1358,11 +1358,16 @@ def _check_direct_path_support(model: Any, src_layers: Sequence[int], component:
                 "mixture of attention heads) and has no static W_O, so a source head's residual "
                 "write is not hook_z @ W_O and direct path patching is unsupported here."
             )
-    detail = _attention_write_obstruction(model, set(src_layers))
-    if detail is not None:
+    obstruction = _attention_write_obstruction(model, set(src_layers))
+    if obstruction is not None:
+        if obstruction.post_add:
+            raise ValueError(
+                f"{obstruction.detail}, so a source head's effect cannot be isolated additively "
+                "and direct path patching is unsupported here."
+            )
         raise ValueError(
             "per-head attention outputs are normalized or scaled before the residual add on "
-            f"this architecture ({detail}), so a source head's residual write is not "
+            f"this architecture ({obstruction.detail}), so a source head's residual write is not "
             "hook_z @ W_O and direct path patching is unsupported here."
         )
     if component == "q":
@@ -1461,8 +1466,9 @@ def get_act_patch_direct_path(
 
     Raises:
         ValueError: if a block from ``src_layer`` on has no attention, if the source block
-            normalises, scales or joins its attention output before the residual add (post-norm,
-            scaled-residual or parallel-mixer blocks), if K/V destination layers disagree on
+            normalises, scales or joins its attention output before the residual add or
+            normalises the residual stream after it (post-norm, scaled-residual or
+            parallel-mixer blocks), if K/V destination layers disagree on
             KV count, or if any module is in training mode.
         NotImplementedError: if a destination layer's attention has no pre-Q/K/V fork.
     """

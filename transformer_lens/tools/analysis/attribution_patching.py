@@ -43,6 +43,7 @@ from typing import (
     Collection,
     Iterator,
     Literal,
+    NamedTuple,
     Optional,
     Sequence,
     Union,
@@ -541,7 +542,11 @@ _EDGE_UNSUPPORTED = (
 )
 
 
-def _non_additive_attention_error(detail: str) -> ValueError:
+def _non_additive_attention_error(detail: str, *, post_add: bool = False) -> ValueError:
+    if post_add:
+        return ValueError(
+            f"{detail}, so it is not an exact sum of writer contributions: {_EDGE_UNSUPPORTED}"
+        )
     return ValueError(
         "per-head attention outputs are normalized or scaled before the residual add on this "
         f"architecture ({detail}), so attn.hook_result is not a head's residual contribution: "
@@ -549,24 +554,40 @@ def _non_additive_attention_error(detail: str) -> ValueError:
     )
 
 
+class _AttentionWriteObstruction(NamedTuple):
+    """A non-additive residual update blocking exact head-to-residual attribution."""
+
+    detail: str
+    post_add: bool = False
+
+
 def _attention_write_obstruction(
     model: Any, layers: Optional[Collection[int]] = None
-) -> Optional[str]:
-    """Describe the first block declaring a norm, scale or parallel mixer after its head sum."""
+) -> Optional[_AttentionWriteObstruction]:
+    """Describe the first block with a non-additive residual update."""
     for layer, block in enumerate(getattr(model, "blocks", ())):
         if layers is not None and layer not in layers:
             continue
         submodules = getattr(block, "submodules", None)
         if not isinstance(submodules, dict) or "attn" not in submodules:
             continue
+        if getattr(block, "post_add_norm", False):
+            return _AttentionWriteObstruction(
+                f"blocks.{layer} normalizes the residual stream after each residual add",
+                post_add=True,
+            )
         scale = getattr(block, "residual_contribution_scale", 1.0)
         if scale != 1.0:
-            return f"blocks.{layer} scales its attention output by {scale}"
+            return _AttentionWriteObstruction(
+                f"blocks.{layer} scales its attention output by {scale}"
+            )
         # Falcon-H1 scales attention and adds a parallel Mamba output inline, after
         # attn.hook_out, so the cached head-sum check cannot see either.
         mixers = [name for name in VARIANT_SUBMODULE_NAMES if name != "attn" and name in submodules]
         if mixers:
-            return f"blocks.{layer} shares that add with a parallel {mixers[0]} mixer"
+            return _AttentionWriteObstruction(
+                f"blocks.{layer} shares that add with a parallel {mixers[0]} mixer"
+            )
         aliases = getattr(block, "hook_aliases", None)
         target = aliases.get("hook_attn_out") if isinstance(aliases, dict) else None
         candidates = [target] if isinstance(target, str) else list(target or [])
@@ -576,16 +597,18 @@ def _attention_write_obstruction(
             if owner not in submodules:
                 continue
             if owner != "attn":
-                return f"blocks.{layer}.hook_attn_out reads {candidate}, after the head sum"
+                return _AttentionWriteObstruction(
+                    f"blocks.{layer}.hook_attn_out reads {candidate}, after the head sum"
+                )
             break
     return None
 
 
 def _check_attention_write_structure(model: Any) -> None:
-    """Refuse blocks that declare a norm, scale or parallel mixer between head sum and residual."""
-    detail = _attention_write_obstruction(model)
-    if detail is not None:
-        raise _non_additive_attention_error(detail)
+    """Refuse blocks with a non-additive residual update (norm, scale or parallel mixer)."""
+    obstruction = _attention_write_obstruction(model)
+    if obstruction is not None:
+        raise _non_additive_attention_error(obstruction.detail, post_add=obstruction.post_add)
 
 
 def _check_kv_heads_match_query_heads(model: Any) -> None:
@@ -1291,7 +1314,8 @@ def attribution_patch(
             training mode. At edge granularity, also if per-head attention outputs
             are normalized or scaled before the residual add (post-norm,
             scaled-residual or parallel-mixer blocks), where ``attn.hook_result`` is not
-            a head's residual contribution, or if an attention layer's K/V head count
+            a head's residual contribution, if the residual stream is normalized after
+            each residual add (e.g. GPT-1), or if an attention layer's K/V head count
             differs from ``n_heads`` (GQA/MQA).
     """
     _validate_pair(clean, corrupt, operation="attribution_patch", method="Attribution patching")
@@ -1453,8 +1477,9 @@ def faithfulness(
             empty, misaligned, on a different input device, has an unsupported
             dtype, contains an evaluated endpoint, or is supplied in corrupt mode;
             or per-head attention outputs are normalized or scaled before the
-            residual add (post-norm, scaled-residual or parallel-mixer blocks), or an
-            attention layer's K/V head count differs from ``n_heads`` (GQA/MQA).
+            residual add (post-norm, scaled-residual or parallel-mixer blocks), if
+            the residual stream is normalized after each residual add (e.g. GPT-1),
+            or an attention layer's K/V head count differs from ``n_heads`` (GQA/MQA).
     """
     _validate_pair(clean, corrupt, operation="faithfulness", method="Faithfulness")
     if clean.shape[0] != 1:

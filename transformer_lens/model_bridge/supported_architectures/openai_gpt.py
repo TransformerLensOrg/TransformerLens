@@ -80,6 +80,7 @@ class OpenAIGPTArchitectureAdapter(ArchitectureAdapter):
                 hook_alias_overrides={
                     "hook_resid_mid": "mlp.hook_in",
                 },
+                post_add_norm=True,
             ),
             "unembed": UnembeddingBridge(name="lm_head"),
         }
