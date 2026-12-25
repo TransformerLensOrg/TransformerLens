@@ -54,6 +54,27 @@ def test_bootstrap_ci_collapses_on_a_constant_and_brackets_the_mean():
     assert (high - low > 0).all()
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_bootstrap_mean_interval_stays_finite_near_dtype_limit(dtype):
+    value = torch.finfo(dtype).max * 0.75
+    x = torch.full((6,), value, dtype=dtype)
+
+    low, high = bootstrap_ci(x, n_resamples=32, chunk_size=7)
+
+    torch.testing.assert_close(low, x[0], rtol=0, atol=0)
+    torch.testing.assert_close(high, x[0], rtol=0, atol=0)
+
+
+def test_bootstrap_mean_interval_scales_per_cell():
+    x = torch.tensor([[0.75, -0.75, 0.5, -0.5], [1.0, 2.0, 3.0, 4.0]])
+    scales = torch.tensor([torch.finfo(x.dtype).max, 1.0])
+    kwargs = dict(dim=0, n_resamples=64, chunk_size=7, confidence=0.9)
+    expected = bootstrap_ci(x.T, **kwargs)
+    actual = bootstrap_ci((x * scales[:, None]).T, **kwargs)
+    for bound, reference in zip(actual, expected):
+        torch.testing.assert_close(bound / scales, reference)
+
+
 def test_bootstrap_ci_uses_the_resampled_axis_and_the_seed():
     torch.manual_seed(0)
     small = torch.randn(1, 8)
