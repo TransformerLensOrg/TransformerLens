@@ -25,7 +25,13 @@ from transformer_lens.model_bridge import TransformerBridge
 # Component-mapping names whose hook_out must be cached when the architecture
 # declares them: waveform encoders (HuBERT, wav2vec2) have a conv feature
 # extractor, while spectrogram encoders (AST) patch-embed the spectrogram directly.
-_CRITICAL_AUDIO_COMPONENTS = ("audio_feature_extractor", "conv_pos_embed", "embed_ln", "embed")
+_CRITICAL_AUDIO_COMPONENTS = (
+    "audio_feature_extractor",
+    "conv_pos_embed",
+    "embed_ln",
+    "embed",
+    "ln_final",
+)
 
 
 def _prepare_audio_encoder_input(
