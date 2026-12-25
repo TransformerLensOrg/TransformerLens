@@ -229,9 +229,12 @@ class TestParallelBoot:
         assert bridge._driver._layout_verified is True  # nothing to cross-check
 
     @PARALLEL_KWARGS
-    def test_rejects_batching(self, kwarg):
-        with pytest.raises(ValueError, match="parallelism is unsupported"):
-            boot_vllm("any-model", enable_batching=True, **{kwarg: 2})
+    def test_composes_with_batching(self, mocked_boot, kwarg):
+        bridge = boot_vllm("any-model", enable_batching=True, **{kwarg: 2})
+        kwargs = mocked_boot["vllm_llm"].call_args.kwargs
+        assert kwargs[kwarg] == 2 and kwargs["enforce_eager"] is True
+        assert bridge._driver._enable_batching is True
+        assert bridge._driver._layout_verified is False
 
     @PARALLEL_KWARGS
     def test_invalid_value_rejected(self, kwarg):

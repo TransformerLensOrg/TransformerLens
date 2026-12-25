@@ -287,8 +287,9 @@ class VLLMDriver(DriverBase):
         from vllm import SamplingParams
         from vllm.inputs import TokensPrompt
 
-        # Reset accumulators so prior-forward chunks don't leak into the cat.
-        self._llm.collective_rpc("tl_reset_accumulators")
+        # Reset accumulators so prior-forward chunks don't leak into the cat. TP replicas
+        # capture only until the layout check has compared them.
+        self._llm.collective_rpc("tl_reset_accumulators", args=(self._layout_verified,))
         self._llm.collective_rpc(
             "tl_set_batched_interventions", args=self._intervention_args(intervene_specs)
         )
@@ -309,14 +310,8 @@ class VLLMDriver(DriverBase):
         # crossing AND the join (_assemble_padded requires one worker key per request,
         # so it can't run on an empty dict — mirror the single path's empty captured).
         if read_names:
-            worker_captures = self._llm.collective_rpc(
-                "tl_read_batched_captures", args=(read_names,)
-            )[0]
-            # Batched runs single-rank today, but coerce anyway — multiproc RPC
-            # serializes tensors to lists (see _rpc_tensor).
-            worker_captures = {
-                req_id: self._rpc_captures(caps) for req_id, caps in worker_captures.items()
-            }
+            per_rank_raw = self._llm.collective_rpc("tl_read_batched_captures", args=(read_names,))
+            worker_captures = self._merge_batched_captures(per_rank_raw, read_names)
             captured = self._assemble_padded(outputs, worker_captures, prompt_lens)
         else:
             captured = {}
@@ -349,6 +344,37 @@ class VLLMDriver(DriverBase):
             }
 
         return ForwardResult(logits=logits, captured=captured, raw_output=outputs)
+
+    def _merge_batched_captures(
+        self, per_rank_raw: list, requested: list[str]
+    ) -> dict[str, dict[str, torch.Tensor]]:
+        """Merge every rank's ``{req_id: {hook: rows}}`` into one, a request at a time.
+
+        One engine-side scheduler sends the same batches, in one order and under the same
+        internal req_ids, to every rank: a request's hooks join across PP stages by id, and
+        its chunks are in token order on each, also with several batches in flight.
+        """
+        if not self._layout_verified:
+            self._verify_rank_layout(
+                [
+                    {
+                        f"{name} (request {req_id})": self._rpc_tensor(value)
+                        for req_id, captures in by_request.items()
+                        for name, value in captures.items()
+                    }
+                    for by_request in per_rank_raw
+                ]
+            )
+            self._layout_verified = True
+        req_ids = {req_id for by_request in per_rank_raw for req_id in by_request}
+        return {
+            req_id: self._rpc_captures(
+                self._merge_rank_captures(
+                    [by_request.get(req_id, {}) for by_request in per_rank_raw], requested
+                )
+            )
+            for req_id in req_ids
+        }
 
     @staticmethod
     def _assemble_padded(
@@ -395,8 +421,17 @@ class VLLMDriver(DriverBase):
             buf = torch.zeros(batch, max_seq, sample.shape[-1], dtype=sample.dtype)
             for k, caps in enumerate(per_slot):
                 t = caps.get(name)
-                if t is not None:
-                    buf[k, : t.shape[0]] = t
+                if t is None:
+                    continue
+                # A request vLLM preempted for lack of KV cache ran again from its first token
+                # (prefix caching is off), so the last prompt_len rows are its complete pass.
+                t = t[-prompt_lens[k] :]
+                if t.shape[0] != prompt_lens[k]:
+                    raise RuntimeError(
+                        f"Request {outputs[k].request_id!r}: {t.shape[0]} rows captured at "
+                        f"{name!r} for a prompt of {prompt_lens[k]} tokens. Report this."
+                    )
+                buf[k, : t.shape[0]] = t
             assembled[name] = buf
         return assembled
 
@@ -498,11 +533,10 @@ class VLLMDriver(DriverBase):
         that stage's ``tp_size`` ranks (every overlay hook point is post-all-reduce).
         A wrong copy count means installation drift; divergent replicas mean a hook
         point moved pre-all-reduce — either way rank-merged reads would be silently
-        wrong, so fail loud on the first capture-bearing forward. Ranks serving the
-        same hook set are TP replicas of one stage and must report identical fire
-        counters; counters are NOT comparable across stages — per-rank installed
-        counts overcount modules that exist but never run (tied-embedding aliases,
-        archs that instantiate norm on every rank).
+        wrong, so fail loud on the first capture-bearing forward. The TP replicas of
+        one stage must report identical fire counters; counters are NOT comparable
+        across stages — per-rank installed counts overcount modules that exist but
+        never run (tied-embedding aliases, archs that instantiate norm on every rank).
         """
         all_names: set[str] = set()
         for captures in per_rank_captures:
@@ -534,15 +568,13 @@ class VLLMDriver(DriverBase):
                         "merged capture reads would be silently wrong. Report this."
                     )
         counters = [int(c) for c in self._llm.collective_rpc("tl_read_counter")]
-        stages: dict = {}
-        for rank, captures in enumerate(per_rank_captures):
-            stages.setdefault(frozenset(captures.keys()), []).append(rank)
-        for ranks in stages.values():
-            group = [counters[r] for r in ranks]
+        # vLLM numbers a stage's TP ranks consecutively.
+        for first in range(0, len(counters), self._tp_size):
+            group = counters[first : first + self._tp_size]
             if len(set(group)) > 1:
                 raise RuntimeError(
-                    f"Fire-counter mismatch within a TP replica group: ranks {ranks} "
-                    f"serve the same hooks but fired {group} times. Replicated forwards "
+                    f"Fire-counter mismatch within a TP replica group: ranks {first} to "
+                    f"{first + self._tp_size - 1} fired {group} times. Replicated forwards "
                     "diverged — merged capture reads would be silently wrong. Report this."
                 )
 

@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from typing import Callable
 
 import pytest
 import torch
@@ -86,8 +87,7 @@ def boot_multigpu(**parallel_kwargs):
         dtype=torch.float32,
         max_model_len=2048,
         gpu_memory_utilization=0.35,
-        **parallel_kwargs,
-        **cpu_kwargs,
+        **{**cpu_kwargs, **parallel_kwargs},
     )
 
 
@@ -131,11 +131,36 @@ def _record_reference(path: str) -> None:
     bridge.close()
 
 
-def _recorded_reference() -> _RecordedReference:
+# The batched suite's prompts: one longer than two BATCH_BUDGET forwards, one of a single
+# token, and more tokens and prompts than one forward takes.
+BATCH_BUDGET = 32
+BATCH_PROMPTS = [
+    [100 + (7 * i + 131 * k) % 20000 for i in range(n)]
+    for k, n in enumerate((5, 70, 26, 3, 48, 32, 1, 12))
+]
+# On the first PP stage, so every later stage and the logits must see it.
+BATCH_EDIT = {"blocks.3.hook_out": {"op": "scale", "factor": 0.5}}
+
+
+def record_batch_reference(path: str) -> None:
+    """Each batched-suite prompt alone, clean and edited, on the compiled single-rank path."""
+    bridge = boot_multigpu()
+    record: dict = {"clean": [], "edited": []}
+    for ids in BATCH_PROMPTS:
+        for key, intervene in (("clean", None), ("edited", BATCH_EDIT)):
+            logits, cache = bridge.run_with_cache(torch.tensor([ids]), intervene=intervene)
+            record[key].append((logits[0], {name: rows[0] for name, rows in cache.items()}))
+    torch.save(record, path)
+    bridge.close()
+
+
+def recorded(recorder: Callable[[str], None]) -> dict:
+    """Run one of this module's recorders in a child process; return what it saved."""
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "reference.pt")
-        subprocess.run([sys.executable, __file__, path], check=True, timeout=1800)
-        return _RecordedReference(torch.load(path))
+        command = [sys.executable, __file__, recorder.__name__, path]
+        subprocess.run(command, check=True, timeout=1800)
+        return torch.load(path)
 
 
 def bridge_pair_fixture(**test_boot_kwargs):
@@ -145,7 +170,7 @@ def bridge_pair_fixture(**test_boot_kwargs):
     @pytest.fixture(scope="module")
     def bridges():
         if ON_VLLM_CPU:
-            ref = _recorded_reference()
+            ref = _RecordedReference(recorded(_record_reference))
             b2 = boot_multigpu(**test_boot_kwargs)
             yield ref, b2
             b2.close()
@@ -173,4 +198,4 @@ def assert_caches_match(cache1, cache2) -> None:
 
 
 if __name__ == "__main__":
-    _record_reference(sys.argv[1])
+    globals()[sys.argv[1]](sys.argv[2])

@@ -105,6 +105,7 @@ class TLWorkerExtension:
     _tl_fire_counter: torch.Tensor
     # Batched-mode state (eager).
     _tl_accum: Dict[tuple, List[torch.Tensor]]
+    _tl_skip_capture: bool
     _tl_intervention_specs: Dict[str, Dict[str, Any]]
     _tl_output_affines: Dict[str, Dict[str, Any]]
     # Specs whose module doesn't exist on this rank (PP layer shards).
@@ -232,9 +233,14 @@ class TLWorkerExtension:
         counter = getattr(self, "_tl_fire_counter", None)
         return int(counter.item()) if counter is not None else 0
 
-    def tl_reset_accumulators(self) -> None:
-        """Clear capture chunks before each generate, else prior chunks leak into the cat."""
+    def tl_reset_accumulators(self, skip_replicas: bool = False) -> None:
+        """Clear capture chunks before each generate, else prior chunks leak into the cat.
+
+        ``skip_replicas``: until the next reset, only the first TP rank of each stage
+        (vLLM's ``is_driver_worker``) captures — the others would copy and ship the same rows.
+        """
         self._tl_accum = {}
+        self._tl_skip_capture = skip_replicas and not getattr(self, "is_driver_worker", True)
 
     def tl_read_batched_captures(
         self, names: Optional[List[str]] = None

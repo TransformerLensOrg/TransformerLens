@@ -213,8 +213,8 @@ def boot_vllm(
     loud on installation drift or non-replicated hook points; sharded/stage-local
     weights (``lm_head``, final norm) are gathered for logit reconstruction and the
     ln_final un-fold. Single-node only (the spec channel is an env var, which never
-    reaches Ray remote workers); both are incompatible with ``enable_batching``
-    (per-rank chunk boundaries are unvalidated).
+    reaches Ray remote workers). Both compose with each other and with
+    ``enable_batching``.
     """
     if enable_position_interventions and enable_batching:
         raise ValueError(
@@ -227,12 +227,6 @@ def boot_vllm(
     ):
         if not isinstance(size, int) or size < 1:
             raise ValueError(f"{kwarg_name} must be a positive int; got {size!r}.")
-    if (tensor_parallel_size > 1 or pipeline_parallel_size > 1) and enable_batching:
-        raise ValueError(
-            "enable_batching=True with tensor/pipeline parallelism is unsupported: the "
-            "eager batched path's per-rank chunk boundaries are unvalidated. "
-            "Use the compiled single-prompt path."
-        )
     _reject_locked_overrides(vllm_kwargs)
     # Import-check first: fail with an actionable message before any network I/O
     # or plugin state mutation.

@@ -1317,6 +1317,12 @@ class TestRankLayoutVerification:
             ]
         )
 
+    def test_stages_that_served_nothing_are_not_compared(self):
+        """pp=3, one hook read: the two other stages are not replicas of each other."""
+        driver = self._multi_rank_driver(tp=1, pp=3)
+        driver._llm.collective_rpc = self._rpc([11, 10, 11])
+        driver._verify_rank_layout([{}, {}, {"ln_final.hook_normalized": torch.randn(3, 4)}])
+
     def test_tp_replica_counter_mismatch_fails_loud(self):
         """Ranks serving the same hook set are TP replicas of one stage; unequal
         fire counters mean their forwards diverged."""
@@ -1325,6 +1331,15 @@ class TestRankLayoutVerification:
         t = torch.randn(3, 4)
         with pytest.raises(RuntimeError, match="Fire-counter mismatch"):
             driver._verify_rank_layout([{"embed.hook_out": t}, {"embed.hook_out": t.clone()}])
+
+    def test_counter_mismatch_on_a_stage_that_served_nothing_fails_loud(self):
+        driver = self._multi_rank_driver(tp=2, pp=2)
+        driver._llm.collective_rpc = self._rpc([5, 4, 6, 6])
+        t = torch.randn(3, 4)
+        with pytest.raises(RuntimeError, match="ranks 0 to 1 fired"):
+            driver._verify_rank_layout(
+                [{}, {}, {"ln_final.hook_normalized": t}, {"ln_final.hook_normalized": t}]
+            )
 
     def test_single_rank_driver_skips_verification(self):
         driver = _driver(captures={})
@@ -1364,6 +1379,92 @@ class TestMergeRankCaptures:
         driver = _driver(captures={})
         merged = driver._merge_rank_captures([{}], ["not.a.supported.hook"])
         assert merged == {}
+
+
+class TestBatchedForwardAcrossRanks:
+    """Batched reads join each request's hooks across ranks, one row per prompt token."""
+
+    PROMPTS = [[1, 2, 3, 4, 5], [6, 7, 8]]
+
+    def _run(self, per_rank, tp=1, capture=("embed.hook_out",)):
+        driver = _batched_driver(
+            outputs=[_batched_request_output("0"), _batched_request_output("1")],
+            captures_by_req={},
+        )
+        driver._tp_size = tp
+        driver._layout_verified = False
+        driver._llm.collective_rpc = MagicMock(
+            side_effect=lambda method, args=(): (
+                per_rank if method == "tl_read_batched_captures" else [0] * len(per_rank)
+            )
+        )
+        return driver, lambda: driver.forward(self.PROMPTS, capture=capture, return_logits=False)
+
+    def test_pp_stages_join_by_request(self, vllm_prompt_api):
+        first, second = torch.randn(5, 4), torch.randn(3, 4)
+        per_rank = [
+            {"0-aa": {"embed.hook_out": first}, "1-bb": {"embed.hook_out": second}},
+            # A stage may list the requests in another order.
+            {"1-bb": {"blocks.1.hook_out": -second}, "0-aa": {"blocks.1.hook_out": -first}},
+        ]
+        _, forward = self._run(per_rank, capture=("embed.hook_out", "blocks.1.hook_out"))
+        captured = forward().captured
+        assert set(captured) == {"embed.hook_out", "blocks.1.hook_out"}
+        for name, sign in (("embed.hook_out", 1), ("blocks.1.hook_out", -1)):
+            assert torch.equal(captured[name][0], sign * first)
+            assert torch.equal(captured[name][1, :3], sign * second)
+            assert not captured[name][1, 3:].any()
+
+    def test_hook_no_rank_served_for_one_request_raises(self, vllm_prompt_api):
+        per_rank = [
+            {"0-aa": {"embed.hook_out": torch.ones(5, 4)}, "1-bb": {}},
+            {"1-bb": {"blocks.1.hook_out": torch.ones(3, 4)}},
+        ]
+        with pytest.raises(RuntimeError, match="returned by no rank"):
+            self._run(per_rank)[1]()
+
+    def test_diverging_replica_of_one_request_raises(self, vllm_prompt_api):
+        rows = {"0-aa": {"embed.hook_out": torch.ones(5, 4)}}
+        per_rank = [
+            {**rows, "1-bb": {"embed.hook_out": torch.ones(3, 4)}},
+            {**rows, "1-bb": {"embed.hook_out": torch.zeros(3, 4)}},
+        ]
+        with pytest.raises(RuntimeError, match="request 1-bb.*no longer replicated"):
+            self._run(per_rank, tp=2)[1]()
+
+    def test_replicas_capture_only_until_verified(self, vllm_prompt_api):
+        rows = {
+            "0-aa": {"embed.hook_out": torch.ones(5, 4)},
+            "1-bb": {"embed.hook_out": torch.ones(3, 4)},
+        }
+        per_rank = [rows, rows]
+        driver, forward = self._run(per_rank, tp=2)
+        first = forward().captured["embed.hook_out"]
+        per_rank[1] = {}  # what a replica returns once told to stop
+        assert torch.equal(forward().captured["embed.hook_out"], first)
+        resets = [
+            c.kwargs["args"]
+            for c in driver._llm.collective_rpc.call_args_list
+            if c.args[0] == "tl_reset_accumulators"
+        ]
+        assert resets == [(False,), (True,)]
+
+    def _second_request(self, rows):
+        return [{"0-aa": {"embed.hook_out": torch.ones(5, 4)}, "1-bb": {"embed.hook_out": rows}}]
+
+    @pytest.mark.parametrize("partial", [2, 3])
+    def test_preempted_request_keeps_its_last_pass(self, vllm_prompt_api, partial):
+        """vLLM runs a preempted request again from its first token. With 2 rows of the broken-off
+        pass the total fits the padded batch, with 3 it does not."""
+        last_pass = torch.randn(3, 4)
+        rows = torch.cat([torch.full((partial, 4), 9.0), last_pass])
+        captured = self._run(self._second_request(rows))[1]().captured["embed.hook_out"]
+        assert torch.equal(captured[1, :3], last_pass)
+        assert not captured[1, 3:].any()
+
+    def test_missing_rows_raise(self, vllm_prompt_api):
+        with pytest.raises(RuntimeError, match="'1': 2 rows captured .* 3 tokens"):
+            self._run(self._second_request(torch.ones(2, 4)))[1]()
 
 
 class TestPPWorkerInterventionDispatch:
