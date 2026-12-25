@@ -53,6 +53,7 @@ class HubertArchitectureAdapter(ArchitectureAdapter):
         # Pre-LN (True) vs post-LN (False). Propagated from HF config in prepare_loading().
         self._do_stable_layer_norm = getattr(self.cfg, "do_stable_layer_norm", False)
         self.supports_fold_ln = self._do_stable_layer_norm
+        self.norms_residual_stream = not self._do_stable_layer_norm
 
         n_heads = self.cfg.n_heads
 
@@ -167,6 +168,7 @@ class HubertArchitectureAdapter(ArchitectureAdapter):
         self.cfg.do_stable_layer_norm = do_stable  # type: ignore[attr-defined]
         self._do_stable_layer_norm = do_stable
         self.supports_fold_ln = do_stable
+        self.norms_residual_stream = not do_stable
 
         # hidden_act and layer_norm_eps are mapped globally in
         # map_default_transformer_lens_config()

@@ -51,6 +51,7 @@ class BertArchitectureAdapter(ArchitectureAdapter):
         # and ln2 output feeds next block's attention (not MLP), so folding into
         # the wrong sublayer produces incorrect results.
         self.supports_fold_ln = False
+        self.norms_residual_stream = True
 
         n_heads = self.cfg.n_heads
 

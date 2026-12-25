@@ -149,6 +149,7 @@ class OptArchitectureAdapter(ArchitectureAdapter):
         if is_post_norm:
             self.supports_fold_ln = False
             self.supports_center_writing_weights = False
+            self.norms_residual_stream = True
 
         self.weight_processing_conversions = {
             "blocks.{i}.attn.q.weight": ParamProcessingConversion(

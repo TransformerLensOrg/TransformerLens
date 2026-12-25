@@ -53,6 +53,7 @@ class OpenAIGPTArchitectureAdapter(ArchitectureAdapter):
         # the wrong sublayers.
         self.supports_fold_ln = False
         self.supports_center_writing_weights = False
+        self.norms_residual_stream = True
         self.weight_processing_conversions = {}
 
         self.component_mapping = {
