@@ -5425,7 +5425,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         Mutually exclusive with `use_split_qkv_input` — set that flag off first
         if it's on. When on, `hook_attn_in` fires at
         `[batch, pos, n_heads, d_model]`, enabling coarse-grained interventions
-        on the residual-stream copy shared across Q/K/V.
+        on the residual-stream copy shared across Q/K/V. Each copy reaches its own
+        head only: on grouped-query models `hook_k` / `hook_v` then have one entry
+        per query head instead of one per K/V head.
         """
         if use_attn_in:
             if bool(getattr(self.cfg, "use_split_qkv_input", False)):

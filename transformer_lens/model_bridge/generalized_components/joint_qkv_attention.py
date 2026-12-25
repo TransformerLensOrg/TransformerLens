@@ -424,13 +424,7 @@ class JointQKVAttentionBridge(AttentionBridge):
             k_in = self._fork_and_norm_per_head(source, self.hook_k_input, n_kv_heads)
             v_in = self._fork_and_norm_per_head(source, self.hook_v_input, n_kv_heads)
         else:
-            attn_in = self._fork_and_norm_per_head(source, self.hook_attn_in, n_heads)
-            q_in = attn_in
-            if n_kv_heads != n_heads:
-                k_in = attn_in[..., :n_kv_heads, :].contiguous()
-                v_in = attn_in[..., :n_kv_heads, :].contiguous()
-            else:
-                k_in = v_in = attn_in
+            q_in = k_in = v_in = self._fork_and_norm_per_head(source, self.hook_attn_in, n_heads)
         q_4d = self._project_per_head_qkv(self.q, q_in, n_heads, d_head)
         k_4d = self._project_per_head_qkv(self.k, k_in, n_kv_heads, d_head)
         v_4d = self._project_per_head_qkv(self.v, v_in, n_kv_heads, d_head)
@@ -508,10 +502,7 @@ class JointQKVAttentionBridge(AttentionBridge):
         k, v = self._update_kv_cache(k, v, **kwargs)
 
         # GQA/MQA: expand K/V heads to match Q heads
-        if num_kv_heads != num_heads:
-            n_rep = num_heads // num_kv_heads
-            k = k.repeat_interleave(n_rep, dim=1)
-            v = v.repeat_interleave(n_rep, dim=1)
+        k, v = self._expand_kv_to_query_heads(k, v, num_heads)
 
         # Attention scale: 1/sqrt(d_head) with optional inverse-layer scaling
         scale = head_dim ** (-0.5)

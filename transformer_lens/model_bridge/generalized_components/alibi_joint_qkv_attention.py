@@ -99,10 +99,7 @@ class ALiBiJointQKVAttentionBridge(JointQKVAttentionBridge):
         k, v = self._update_kv_cache(k, v, **kwargs)
 
         # GQA/MQA: expand K/V heads to match Q heads
-        if num_kv_heads != num_heads:
-            n_rep = num_heads // num_kv_heads
-            k = k.repeat_interleave(n_rep, dim=1)
-            v = v.repeat_interleave(n_rep, dim=1)
+        k, v = self._expand_kv_to_query_heads(k, v, num_heads)
 
         inv_norm_factor = head_dim**-0.5
 

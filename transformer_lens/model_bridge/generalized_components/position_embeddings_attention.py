@@ -14,6 +14,7 @@ from functools import partial
 from typing import Any, Callable, Dict, Optional
 
 import torch
+from torch.func import functional_call
 
 from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge.generalized_components.attention import (
@@ -169,18 +170,14 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
         self.hook_k = HookPoint()
 
     def _fire_scaled_hook_k(self, key_states: torch.Tensor) -> torch.Tensor:
-        """Fire an owned ``hook_k`` on the flat 3D tensor, preserving input rank.
+        """Fire an owned ``hook_k``, preserving the input's shape.
 
-        A 4D input must flatten first: the conversion's revert only fires on 4D
-        returns, so an edited tensor would reach RoPE with the wrong rank.
+        The conversion's revert flattens an edited 4D tensor, which would reach
+        RoPE with the wrong rank.
         """
         if "hook_k" in self.hook_aliases or not hasattr(self, "hook_k"):
             return key_states
-        if key_states.dim() == 4:
-            b, s, n_h, d_h = key_states.shape
-            flat = self.hook_k(key_states.reshape(b, s, n_h * d_h))
-            return flat.reshape(b, s, n_h, d_h)
-        return self.hook_k(key_states)
+        return self.hook_k(key_states).reshape(key_states.shape)
 
     def _validate_submodule_declarations(self, hf_attn: torch.nn.Module) -> None:
         """Raise if adapter omits q/k/v/o or a QK-norm the HF module has."""
@@ -272,6 +269,29 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
             return normed.view(b, s, h, d)
         return hook(norm_module(tensor))
 
+    def _k_norm_for(self, n_heads: int) -> Callable[..., Any]:
+        """``k_norm`` for K with ``n_heads`` heads, one per query head under `use_attn_in`.
+
+        A gain stored per K/V head is repeated over its group, which gives the norm of the same
+        model written without grouping.
+        """
+        n_kv_heads = int(getattr(self.config, "n_key_value_heads", None) or n_heads)
+        if n_heads == n_kv_heads:
+            return self.k_norm
+        component: Any = self.k_norm.original_component
+        gain = getattr(component, "weight", None)
+        if self._qk_norm_phase == "pre_reshape" or self._qk_norm_per_head:
+            assert isinstance(gain, torch.Tensor)
+            per_head = gain.reshape(n_kv_heads, -1).repeat_interleave(n_heads // n_kv_heads, dim=0)
+            gain = per_head.reshape(-1, *gain.shape[1:])
+            return partial(functional_call, self.k_norm, {"_original_component.weight": gain})
+        if gain is None and next(component.parameters(), None) is not None:
+            raise NotImplementedError(
+                "use_attn_in is not supported on grouped-query attention whose k_norm holds one "
+                "module per K/V head (StableLM 2 12B). Use use_split_qkv_input instead."
+            )
+        return self.k_norm
+
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         """Reimplemented forward pass with hooks at correct computation stages.
 
@@ -341,13 +361,9 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
                 k_in = self._fork_and_norm_per_head(source, self.hook_k_input, n_kv_heads)
                 v_in = self._fork_and_norm_per_head(source, self.hook_v_input, n_kv_heads)
             else:
-                attn_in = self._fork_and_norm_per_head(source, self.hook_attn_in, n_heads)
-                q_in = attn_in
-                if n_kv_heads != n_heads:
-                    k_in = attn_in[..., :n_kv_heads, :].contiguous()
-                    v_in = attn_in[..., :n_kv_heads, :].contiguous()
-                else:
-                    k_in = v_in = attn_in
+                q_in = k_in = v_in = self._fork_and_norm_per_head(
+                    source, self.hook_attn_in, n_heads
+                )
             query_states = self._project_per_head_qkv(self.q, q_in, n_heads, head_dim)
             key_states = self._project_per_head_qkv(self.k, k_in, n_kv_heads, head_dim)
             value_states = self._project_per_head_qkv(self.v, v_in, n_kv_heads, head_dim)
@@ -387,6 +403,8 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
 
         has_q_norm = "q_norm" in self.submodules
         has_k_norm = "k_norm" in self.submodules
+        if has_k_norm and self._qk_norm_phase is not None:
+            k_norm = self._k_norm_for(key_states.shape[2]) if split_active else self.k_norm
 
         # Pre-reshape phase (OLMo-2): norm is RMS over the flattened H*d_head
         # dim. When the split path produced 4D [B, S, H, d_head], flatten for
@@ -398,7 +416,7 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
             )
             if has_k_norm:
                 key_states = self._apply_pre_reshape_qk_norm(
-                    key_states, self.k_norm, self.hook_k_normed, head_dim
+                    key_states, k_norm, self.hook_k_normed, head_dim
                 )
 
         # OLMo v1 / OLMoE clamp Q/K/V when clip_qkv is set — after the
@@ -442,12 +460,12 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
                 )
                 if has_k_norm:
                     key_states = self.hook_k_normed(
-                        self.k_norm(key_states.transpose(1, 2)).transpose(1, 2)
+                        k_norm(key_states.transpose(1, 2)).transpose(1, 2)
                     )
             else:
                 query_states = self.hook_q_normed(self.q_norm(query_states))
                 if has_k_norm:
-                    key_states = self.hook_k_normed(self.k_norm(key_states))
+                    key_states = self.hook_k_normed(k_norm(key_states))
 
         # --- RoPE ---
         if (
@@ -534,21 +552,15 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
         if has_q_norm and self._qk_norm_phase == "post_reshape" and qk_norm_after_rope:
             query_states = self.hook_q_normed(self.q_norm(query_states))
             if has_k_norm:
-                key_states = self.hook_k_normed(self.k_norm(key_states))
+                key_states = self.hook_k_normed(k_norm(key_states))
 
         # --- KV cache: extend K/V with cached positions ---
         key_states, value_states = self._update_kv_cache(key_states, value_states, **kwargs)
 
         # --- GQA: Expand K/V ---
-        num_key_value_groups = getattr(hf_attn, "num_key_value_groups", 1)
-        if num_key_value_groups > 1:
-            from transformers.models.llama.modeling_llama import repeat_kv
-
-            key_states_expanded = repeat_kv(key_states, num_key_value_groups)
-            value_states_expanded = repeat_kv(value_states, num_key_value_groups)
-        else:
-            key_states_expanded = key_states
-            value_states_expanded = value_states
+        key_states_expanded, value_states_expanded = self._expand_kv_to_query_heads(
+            key_states, value_states, query_states.shape[1]
+        )
 
         # --- Attention Scores ---
         scaling = getattr(hf_attn, "scaling", head_dim**-0.5)

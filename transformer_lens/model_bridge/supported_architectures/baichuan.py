@@ -99,10 +99,7 @@ class _BaichuanAttentionBridge(JointQKVPositionEmbeddingsAttentionBridge):
         use_cache = bool(kwargs.get("use_cache", False))
         present_key_value = (k, v) if use_cache else None
 
-        if num_kv_heads != num_heads:
-            n_rep = num_heads // num_kv_heads
-            k = k.repeat_interleave(n_rep, dim=1)
-            v = v.repeat_interleave(n_rep, dim=1)
+        k, v = self._expand_kv_to_query_heads(k, v, num_heads)
 
         kv_seq_len = k.shape[-2]
         attn_scores = torch.matmul(q, k.transpose(-2, -1)) * (head_dim ** (-0.5))
