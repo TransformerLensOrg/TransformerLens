@@ -678,6 +678,16 @@ def _check_attention_hook_patchable(
             )
 
 
+def _check_same_number_of_heads(corrupted_activation, clean_activation):
+    """K and V have one entry per query head with `use_attn_in`, else one per key value head."""
+    n_now, n_clean = corrupted_activation.shape[2], clean_activation.shape[2]
+    if n_now != n_clean:
+        raise ValueError(
+            f"The clean cache has {n_clean} heads at this hook, but the model now has {n_now}. "
+            "Run the clean pass with the same `use_attn_in` setting as the patching."
+        )
+
+
 # %%
 # Defining patch setters for various shapes of activations
 def layer_pos_patch_setter(corrupted_activation, index, clean_activation):
@@ -704,6 +714,7 @@ def layer_pos_head_vector_patch_setter(
     """
     assert len(index) == 3
     layer, pos, head_index = index
+    _check_same_number_of_heads(corrupted_activation, clean_activation)
     corrupted_activation[:, pos, head_index] = clean_activation[:, pos, head_index]
     return corrupted_activation
 
@@ -720,6 +731,7 @@ def layer_head_vector_patch_setter(
     """
     assert len(index) == 2
     layer, head_index = index
+    _check_same_number_of_heads(corrupted_activation, clean_activation)
     corrupted_activation[:, :, head_index] = clean_activation[:, :, head_index]
 
     return corrupted_activation

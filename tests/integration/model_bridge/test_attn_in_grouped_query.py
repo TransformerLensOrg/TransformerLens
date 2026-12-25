@@ -210,6 +210,20 @@ def test_value_patching_sweeps_query_heads():
         torch.testing.assert_close(sweep[1, head], logits[0, -1, 7])
 
 
+@pytest.mark.parametrize("cached_with_flag", [True, False])
+def test_patching_refuses_a_cache_made_with_the_other_setting(cached_with_flag):
+    bridge = _bridge("llama", _hf_model("llama"))
+    bridge.set_use_attn_in(cached_with_flag)
+    _, clean_cache = bridge.run_with_cache(TOKENS[:1])
+    bridge.set_use_attn_in(not cached_with_flag)
+    for sweep in (
+        patching.get_act_patch_attn_head_k_by_pos,
+        patching.get_act_patch_attn_head_v_all_pos,
+    ):
+        with pytest.raises(ValueError, match="same `use_attn_in` setting"):
+            sweep(bridge, TOKENS[1:], clean_cache, lambda logits: logits[0, -1, 7])
+
+
 def test_refuses_one_k_norm_module_per_kv_head():
     config = StableLmConfig(**_GROUPED, qk_layernorm=True)
     config.architectures = ["StableLmForCausalLM"]
