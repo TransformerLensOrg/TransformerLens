@@ -3,6 +3,7 @@ torch-only surface, no nn.Module parentage."""
 from __future__ import annotations
 
 import pytest
+import torch
 import torch.nn as nn
 
 from transformer_lens.config import TransformerBridgeConfig
@@ -77,7 +78,6 @@ class TestRemoteBridgeContract:
             "parameters",
             "state_dict",
             "load_state_dict",
-            "generate",
             "enable_compatibility_mode",
             "W_Q",
             "W_K",
@@ -91,6 +91,15 @@ class TestRemoteBridgeContract:
                 f"RemoteBridge unexpectedly has '{missing}' — "
                 "the type split is meant to strip torch-only surface."
             )
+
+    def test_generate_needs_new_tokens_from_the_driver(self):
+        """generate is the driver's max_new_tokens path, so a driver that returns no
+        new_tokens fails loud instead of returning the prompt."""
+        driver = _stub_driver()
+        bridge = RemoteBridge(_stub_adapter(), tokenizer=None, driver=driver)
+        with pytest.raises(RuntimeError, match="StubDriver returned no new_tokens"):
+            bridge.generate(torch.tensor([[1, 2]]), max_new_tokens=3, stop_at_eos=False)
+        assert len(driver.forward_calls) == 1
 
 
 class TestRemoteBridgeConstruction:

@@ -1,6 +1,7 @@
 # Real-engine tier for the vLLM backend on vLLM's CPU build. Every other vLLM test
 # in CI mocks the engine; this job boots it: the parity report (boot_vllm vs
-# boot_transformers, fp32) and the TP=2 / PP=2 acceptance suites on CPU ranks.
+# boot_transformers, fp32), steered generation against boot_transformers, and the
+# TP=2 / PP=2 acceptance suites on CPU ranks.
 # It covers capture, interventions, the rank layout and logit reconstruction on
 # small ungated models; CUDA graphs, GPU kernels' numerics and gated models still
 # need a GPU run (tests/QUARANTINES.md).
@@ -91,6 +92,8 @@ jobs:
           TL_PARITY_MODELS: HuggingFaceTB/SmolLM2-135M,Qwen/Qwen2.5-0.5B
           TL_PARITY_ALL_LAYERS: "1"
           TL_PARITY_STRICT: "1"
+      - name: Generation acceptance test
+        run: uv run --no-sync pytest tests/acceptance/model_bridge/test_vllm_generate.py -v -rs
       - name: TP=2 / PP=2 acceptance suites
         # One file per pytest process, as each file's docstring asks.
         run: |
