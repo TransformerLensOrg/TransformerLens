@@ -247,10 +247,9 @@ def test_a_tokenizerless_bridge_still_accepts_an_explicit_mask(
 
 
 def test_inputs_embeds_forwards_the_mask_untouched(distilgpt2_bridge, prompt) -> None:
-    """There are no token positions to correct on the embeds path, but processors
-    emit an attention_mask alongside their other outputs and callers pass the lot
-    straight through. Before this parameter existed that mask reached the model via
-    **multimodal_kwargs, so it must still arrive rather than raise.
+    """Processors emit an attention_mask alongside their other outputs and callers pass
+    the lot straight through. Before this parameter existed that mask reached the model
+    via **multimodal_kwargs, so the prompt pass must still get it as given.
     """
     embeds = distilgpt2_bridge.original_model.get_input_embeddings()(prompt)
     mask = torch.ones_like(prompt)

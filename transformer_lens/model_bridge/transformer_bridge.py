@@ -3547,8 +3547,14 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                             if not self.adapter.stateful_decode_takes_attention_mask:
                                 # As in the stateful branch: Mamba's one-token step takes no mask.
                                 forward_kwargs.pop("attention_mask", None)
+                            # As in HF's generate, new tokens go in by id after an inputs_embeds
+                            # prompt too: Falcon-H1 and Gemma 3n treat ids and embeddings differently.
                             logits = self(
-                                current_tokens[:, -1:],
+                                (
+                                    generated_token_ids[-1].unsqueeze(1)
+                                    if generated_token_ids
+                                    else current_tokens[:, -1:]
+                                ),
                                 return_type="logits",
                                 **forward_kwargs,
                             )
@@ -3651,9 +3657,13 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 elif _generate_from_embeds:
                     assert generated_token_ids is not None
                     generated_token_ids.append(sampled_tokens)
-                    embed_fn = self.original_model.get_input_embeddings()  # type: ignore[operator]
-                    assert embed_fn is not None
-                    new_embed = embed_fn(sampled_tokens.unsqueeze(1)).to(current_tokens.dtype)
+                    if _hf_kv_cache is not None:
+                        # The next step reads the token's id; only the length counts here.
+                        new_embed = torch.zeros_like(current_tokens[:, -1:])
+                    else:
+                        embed_fn = self.original_model.get_input_embeddings()  # type: ignore[operator]
+                        assert embed_fn is not None
+                        new_embed = embed_fn(sampled_tokens.unsqueeze(1)).to(current_tokens.dtype)
                     current_tokens = torch.cat([current_tokens, new_embed], dim=1)
                 else:
                     current_tokens = torch.cat([current_tokens, sampled_tokens.unsqueeze(1)], dim=1)
@@ -3891,7 +3901,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             repetition_penalty: HuggingFace-style repetition penalty. Values > 1.0 discourage
                 repetition by dividing positive logits and multiplying negative logits for
                 previously seen tokens. Default 1.0 (no penalty).
-            use_past_kv_cache: If True, use KV caching for faster generation
+            use_past_kv_cache: If True, use KV caching for faster generation. Without it,
+                an inputs_embeds prompt is rerun with the new tokens' embeddings appended,
+                which Falcon-H1 and Gemma 3n do not treat like token ids.
             prepend_bos: Whether to prepend a BOS token when tokenizing string inputs.
                 Defaults to None (uses ``cfg.default_prepend_bos``, typically True).
                 Pass ``prepend_bos=False`` when the input is pre-formatted chat-template
@@ -3952,10 +3964,10 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 a pad id that also occurs as a real token. Passing ``padding_side``
                 instead reads the padding off the pad token, which is enough for the
                 common single-edge case, and raises if this bridge has no tokenizer
-                or pad id to read it from. On the encoder-decoder and inputs_embeds
-                paths the mask is forwarded to the model as-is rather than grown per
-                step, which is what processors emitting one alongside
-                ``pixel_values`` expect.
+                or pad id to read it from. With inputs_embeds the mask covers the
+                prompt's rows of embeddings in the same way. On the encoder-decoder path
+                it is forwarded to the model as-is rather than grown per step, which is
+                what processors emitting one alongside ``pixel_values`` expect.
                 For ordinary decoder-only text generation, the first token is
                 sampled from each row's last attended prompt token, and every
                 row must contain at least one attended token. Stateful models in cached
@@ -4088,6 +4100,24 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 "generate", input_tokens, padding_side, prepend_bos
             )
         initial_attention_mask: Optional[torch.Tensor] = attention_mask
+        embeds_prompt_mask: Optional[torch.Tensor] = None
+        if (
+            initial_attention_mask is not None
+            and initial_attention_mask.ndim == 2
+            and _generate_from_embeds
+            and not _encdec_early
+        ):
+            # Every later step needs the padding too, as in a padded batch of strings.
+            embeds_prompt_mask = _match_mask_to_input(initial_attention_mask, input_tokens).to(
+                self.cfg.device
+            )
+            if embeds_prompt_mask.shape[1] != input_tokens.shape[1]:
+                raise ValueError(
+                    f"attention_mask shape {tuple(initial_attention_mask.shape)} does not "
+                    f"match inputs_embeds of shape {tuple(input_tokens.shape)}. Pass a 0/1 "
+                    "mask covering exactly the prompt; generate() extends it itself."
+                )
+            initial_attention_mask = None
         if initial_attention_mask is not None and (
             _generate_from_embeds
             or getattr(getattr(self.original_model, "config", None), "is_encoder_decoder", False)
@@ -4317,13 +4347,15 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             # would let the model attend to pad positions on the stateful fallback.
             if initial_attention_mask is not None:
                 hf_kwargs["attention_mask"] = initial_attention_mask
-            if is_encoder_decoder or _generate_from_embeds or pixel_values is not None:
+            if is_encoder_decoder or pixel_values is not None:
                 return self.hf_generate(input, **hf_kwargs)
 
             # Reuse the prepared prompt so BOS handling, padding and the returned
             # input tokens all describe the same HF generation call.
             if initial_attention_mask is None and _list_prompt_mask is not None:
                 hf_kwargs["attention_mask"] = _list_prompt_mask
+            elif embeds_prompt_mask is not None:
+                hf_kwargs["attention_mask"] = embeds_prompt_mask
             hf_kwargs["return_dict_in_generate"] = output_logits
             if output_logits:
                 hf_kwargs["output_logits"] = True
@@ -4425,7 +4457,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                     and isinstance(input, list)
                     and not is_encoder_decoder
                     and initial_attention_mask is None
-                    else None
+                    else embeds_prompt_mask
                 ),
                 _generate_from_embeds=_generate_from_embeds,
                 encoder_input=encoder_input if is_encoder_decoder else None,
@@ -5005,7 +5037,8 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         For the standard TransformerLens generation interface, use generate() instead.
 
         Args:
-            input: Text string, list of strings, or tensor of tokens
+            input: Text string, list of strings, tensor of tokens, or float tensor of
+                inputs_embeds
             max_new_tokens: Maximum number of tokens to generate
             stop_at_eos: If True, stop generating tokens when the model outputs eos_token.
                 If False, disable EOS stopping, including the model's configured EOS.
@@ -5145,6 +5178,13 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
 
         if any_flag_set:
             generation_kwargs.setdefault("return_dict_in_generate", True)
+
+        if (
+            input_ids.is_floating_point()
+            and getattr(self.original_model, "main_input_name", None) == "input_ids"
+        ):
+            # HF would read a positional tensor as token ids.
+            generation_kwargs["inputs_embeds"], input_ids = input_ids, None
 
         with torch.no_grad():
             outputs = self.original_model.generate(input_ids, **generation_kwargs)  # type: ignore[operator]
