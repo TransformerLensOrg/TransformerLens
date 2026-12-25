@@ -121,6 +121,18 @@ def test_left_padded_embeds_match_hf(pair, mask, use_cache):
     _assert_same(actual, expected)
 
 
+@pytest.mark.parametrize("pair", ["llama"], indirect=True)
+@pytest.mark.parametrize("length", [4, 6])
+def test_mask_of_another_length_is_refused(pair, length):
+    bridge, reference = pair
+    with pytest.raises(ValueError, match="attention_mask"):
+        _bridge_generate(
+            bridge,
+            _embed(reference, TOKENS),
+            attention_mask=torch.ones(2, length, dtype=torch.long),
+        )
+
+
 @pytest.mark.parametrize("pair", ["falcon_h1"], indirect=True)
 def test_new_tokens_are_scaled_like_token_input(pair):
     """Falcon-H1 scales the embeddings it looks up, and takes inputs_embeds as they are."""

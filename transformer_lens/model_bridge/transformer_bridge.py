@@ -4111,6 +4111,12 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             embeds_prompt_mask = _match_mask_to_input(initial_attention_mask, input_tokens).to(
                 self.cfg.device
             )
+            if embeds_prompt_mask.shape[1] != input_tokens.shape[1]:
+                raise ValueError(
+                    f"attention_mask shape {tuple(initial_attention_mask.shape)} does not "
+                    f"match inputs_embeds of shape {tuple(input_tokens.shape)}. Pass a 0/1 "
+                    "mask covering exactly the prompt; generate() extends it itself."
+                )
             initial_attention_mask = None
         if initial_attention_mask is not None and (
             _generate_from_embeds
