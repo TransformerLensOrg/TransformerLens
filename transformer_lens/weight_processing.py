@@ -716,22 +716,47 @@ class ProcessWeights:
                     if key in state_dict
                 ]
                 if expert_keys:
+                    if ln2_b is not None:
+                        # Folding the gain without folding ln2_b into router/expert biases
+                        # would change the layer's output.
+                        return state_dict
+                    rmsnorm_uses_offset = getattr(cfg, "rmsnorm_uses_offset", False)
+                    acc_dtype = torch.float64 if ln2_w.dtype == torch.float64 else torch.float32
+                    effective_ln2_w = (
+                        (1.0 + ln2_w.to(acc_dtype)) if rmsnorm_uses_offset else ln2_w.to(acc_dtype)
+                    )
                     router_key = ProcessWeights._resolve_state_dict_key(
                         state_dict, f"blocks.{layer}.mlp.W_gate.weight", layer
                     )
-                    if router_key in state_dict:
-                        state_dict[router_key] = state_dict[router_key] * ln2_w[None, :]
-                    for key in expert_keys:
-                        state_dict[key] = state_dict[key] * ln2_w[None, :]
+                    target_keys = ([router_key] if router_key in state_dict else []) + expert_keys
+                    for key in target_keys:
+                        weight = state_dict[key]
+                        mul_dtype = (
+                            torch.float64
+                            if (
+                                weight.dtype == torch.float64
+                                or effective_ln2_w.dtype == torch.float64
+                            )
+                            else torch.float32
+                        )
+                        state_dict[key] = (
+                            weight.to(mul_dtype)
+                            * effective_ln2_w.to(dtype=mul_dtype, device=weight.device)[None, :]
+                        ).to(dtype=weight.dtype)
                     if ln2_w_key is not None:
-                        state_dict[ln2_w_key] = torch.ones_like(ln2_w)
+                        identity_ln2 = (
+                            torch.zeros_like(ln2_w)
+                            if rmsnorm_uses_offset
+                            else torch.ones_like(ln2_w)
+                        )
+                        state_dict[ln2_w_key] = identity_ln2
                         alternate_ln2_w_key = (
                             ln2_w_key.replace("ln_2", "ln2")
                             if "ln_2" in ln2_w_key
                             else ln2_w_key.replace("ln2", "ln_2")
                         )
                         if alternate_ln2_w_key != ln2_w_key and alternate_ln2_w_key in state_dict:
-                            state_dict[alternate_ln2_w_key] = torch.ones_like(ln2_w)
+                            state_dict[alternate_ln2_w_key] = identity_ln2.clone()
                     return state_dict
 
                 # A dense layer of an interleaved stack (Llama4, Laguna, LLaDA2-MoE,

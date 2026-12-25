@@ -307,7 +307,17 @@ def fold_scale_into_moe_block(module: nn.Module, scale: torch.Tensor) -> bool:
         for target, axis in plan:
             shape = [1] * target.ndim
             shape[axis] = d_model
-            target.mul_(scale.reshape(shape).to(dtype=target.dtype, device=target.device))
+            acc_dtype = (
+                torch.float64
+                if (target.dtype == torch.float64 or scale.dtype == torch.float64)
+                else torch.float32
+            )
+            target.copy_(
+                (
+                    target.to(acc_dtype)
+                    * scale.to(dtype=acc_dtype, device=target.device).reshape(shape)
+                ).to(dtype=target.dtype)
+            )
     return True
 
 

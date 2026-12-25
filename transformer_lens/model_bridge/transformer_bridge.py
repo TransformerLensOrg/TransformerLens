@@ -1025,9 +1025,11 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                     # Folding the gain but not the shift would change the block's output.
                     skipped.append(label)
                     continue
-                scale = weight.detach().clone()
+                # Accumulate 1 + offset in fp32/fp64 so small bf16/fp16 offsets do not vanish.
+                acc_dtype = torch.float64 if weight.dtype == torch.float64 else torch.float32
+                scale = weight.detach().to(acc_dtype)
                 if uses_offset:
-                    scale += 1.0
+                    scale = scale + 1.0
                 if not fold_scale_into_moe_block(mlp, scale):
                     skipped.append(label)
                     continue
