@@ -59,6 +59,9 @@ def _fold_layer_scale(scale: Any, linear: torch.nn.Linear) -> None:
 class BeitArchitectureAdapter(ViTArchitectureAdapter):
     """Architecture adapter for BEiT (and DiT) image classifiers."""
 
+    # HF calls the bias module with the patch grid, not with hidden states.
+    component_test_skip_suffixes = ("rel_pos_bias",)
+
     def __init__(self, cfg: Any) -> None:
         super().__init__(cfg)
         self.component_mapping = self._build_beit_mapping(mean_pooling=True)

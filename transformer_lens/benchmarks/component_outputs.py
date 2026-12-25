@@ -323,7 +323,7 @@ class ComponentBenchmarker:
 
         # Test top-level components (embed, pos_embed, ln_final, unembed)
         for comp_name, component in component_mapping.items():
-            if comp_name in skip_components:
+            if comp_name in skip_components or comp_name.endswith(skip_suffixes):
                 continue
 
             if comp_name in block_components:

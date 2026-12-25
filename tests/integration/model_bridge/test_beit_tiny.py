@@ -8,6 +8,7 @@ import pytest
 import torch
 from transformers import BeitConfig, BeitForImageClassification
 
+from transformer_lens.benchmarks.component_benchmark import benchmark_all_components
 from transformer_lens.model_bridge.sources import build_bridge_from_module
 
 N_LAYERS = 2
@@ -240,6 +241,16 @@ class TestBeitTinyHookShapes:
         assert hooks == set(expected)
         for name in sorted(hooks):
             torch.testing.assert_close(cache[name], expected[name], rtol=0, atol=ATOL, msg=name)
+
+
+class TestBeitTinyComponentBenchmark:
+    def test_component_benchmark_passes(self, reference):
+        """As in verify_models, where one component that cannot run fails the model."""
+        bridge = _bridge(reference)
+        hf_model = copy.deepcopy(reference)
+        bridge.adapter.prepare_model(hf_model)
+        result = benchmark_all_components(bridge, hf_model)
+        assert result.passed, result.message
 
 
 class TestBeitTinyLayerScale:
