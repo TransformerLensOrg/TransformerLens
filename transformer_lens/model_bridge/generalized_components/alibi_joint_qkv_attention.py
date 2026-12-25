@@ -115,9 +115,12 @@ class ALiBiJointQKVAttentionBridge(JointQKVAttentionBridge):
         if input_dtype in (torch.float16, torch.bfloat16):
             attn_scores = attn_scores.to(torch.float32)
 
-        # Add ALiBi bias
+        # Before transformers 5.25 FalconModel passes ``alibi`` and also a per-head mask that
+        # already holds the scaled bias; adding both would apply it twice.
+        attention_mask = kwargs.get("attention_mask", None)
         alibi = kwargs.get("alibi", None)
-        if alibi is not None:
+        bias_in_mask = attention_mask is not None and attention_mask.shape[1] == num_heads
+        if alibi is not None and not bias_in_mask:
             kv_len = attn_scores.shape[-1]
             alibi_view = alibi.view(batch_size, num_heads, 1, -1)
             if alibi_view.shape[-1] > kv_len:
@@ -128,7 +131,6 @@ class ALiBiJointQKVAttentionBridge(JointQKVAttentionBridge):
         attn_scores = attn_scores * inv_norm_factor
 
         # Add attention mask
-        attention_mask = kwargs.get("attention_mask", None)
         if attention_mask is not None:
             attention_mask = self._normalize_compatibility_mask_sentinel(attention_mask)
             attn_scores = attn_scores + attention_mask[:, :, :, : attn_scores.shape[-1]]

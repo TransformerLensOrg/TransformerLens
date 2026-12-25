@@ -353,8 +353,8 @@ class TestFalconALiBiCachedGeneration:
         from transformer_lens.model_bridge.sources import build_bridge_from_module
 
         torch.manual_seed(0)
-        # falcon-rw layout: ALiBi + sequential block; eager to match the
-        # bridge's reimplemented attention path.
+        # falcon-rw layout: ALiBi + sequential block. sdpa is the reference: before
+        # transformers 5.25 HF's eager attention adds the ALiBi bias twice.
         hf_config = FalconConfig(
             hidden_size=32,
             num_attention_heads=4,
@@ -364,7 +364,7 @@ class TestFalconALiBiCachedGeneration:
             new_decoder_architecture=False,
             multi_query=False,
             parallel_attn=False,
-            attn_implementation="eager",
+            attn_implementation="sdpa",
         )
         hf_model = FalconForCausalLM(hf_config).eval()
         with torch.no_grad():

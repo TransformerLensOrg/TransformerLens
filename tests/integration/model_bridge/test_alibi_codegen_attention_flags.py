@@ -81,7 +81,9 @@ def _build(name):
     architecture, model_type, kwargs, modules = CASES[name]
     hf_config = AutoConfig.for_model(model_type, **kwargs)
     torch.manual_seed(0)
-    model = AutoModelForCausalLM.from_config(hf_config, attn_implementation="eager").eval()
+    # Before transformers 5.25 HF's eager Falcon attention adds the ALiBi bias twice.
+    attn = "sdpa" if model_type == "falcon" else "eager"
+    model = AutoModelForCausalLM.from_config(hf_config, attn_implementation=attn).eval()
     with torch.no_grad():
         # Non-trivial norm gains and biases.
         for param in model.parameters():
