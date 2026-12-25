@@ -1079,6 +1079,15 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             truncate=truncate,
         )[0]
 
+    def _tokenize_cache_text(self, text: str, forward_kwargs: Dict[str, Any]) -> torch.Tensor:
+        # Forward interprets padding_side on a tensor as pre-padding, not a tokenizer option.
+        padding_side = forward_kwargs.pop("padding_side", None)
+        if padding_side is None:
+            return super()._tokenize_cache_text(text, forward_kwargs)
+        return self.to_tokens(
+            text, prepend_bos=forward_kwargs.pop("prepend_bos", None), padding_side=padding_side
+        )
+
     def _to_tokens_and_mask(
         self,
         input: Union[str, List[str]],

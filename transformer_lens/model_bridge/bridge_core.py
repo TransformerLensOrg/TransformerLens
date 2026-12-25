@@ -587,6 +587,10 @@ class BridgeCore:
         """Subclasses implement against their tokenizer surface."""
         raise NotImplementedError(f"{type(self).__name__} must implement to_tokens()")
 
+    def _tokenize_cache_text(self, text: str, forward_kwargs: Dict[str, Any]) -> Any:
+        """Tokenize a scalar cache input and consume tokenizer-only options."""
+        return self.to_tokens(text, prepend_bos=forward_kwargs.pop("prepend_bos", None))
+
     def close(self) -> None:
         """Release driver-managed resources. Idempotent — safe to call multiple times."""
         self._driver.close()
@@ -1881,16 +1885,14 @@ class BridgeCore:
         target_device = self._input_device()
         if processed_args and isinstance(processed_args[0], str):
             assert self.tokenizer is not None, "Tokenizer must be set to pass string input."
-            prepend_bos = kwargs.pop("prepend_bos", None)
-            input_ids = self.to_tokens(processed_args[0], prepend_bos=prepend_bos)
+            input_ids = self._tokenize_cache_text(processed_args[0], kwargs)
             if target_device is not None:
                 input_ids = input_ids.to(target_device)
             kwargs["input_ids"] = input_ids
             processed_args = processed_args[1:]
         elif "input" in kwargs and isinstance(kwargs["input"], str):
             assert self.tokenizer is not None, "Tokenizer must be set to pass string input."
-            prepend_bos = kwargs.pop("prepend_bos", None)
-            input_ids = self.to_tokens(kwargs["input"], prepend_bos=prepend_bos)
+            input_ids = self._tokenize_cache_text(kwargs["input"], kwargs)
             if target_device is not None:
                 input_ids = input_ids.to(target_device)
             kwargs["input_ids"] = input_ids
