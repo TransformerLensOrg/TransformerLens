@@ -829,21 +829,42 @@ class AttentionBridge(GeneralizedComponent):
             owner=component,
         )
         bias = component.bias
-        w3d = einops.rearrange(
-            weight,
-            "(n_heads d_head) d_model -> n_heads d_model d_head",
-            n_heads=n_heads,
-            d_head=d_head,
-        )
-        out = torch.einsum("bshd,hde->bshe", input_4d, w3d)
-        if bias is not None:
-            b2d = einops.rearrange(bias, "(n_heads d_head) -> n_heads d_head", n_heads=n_heads)
-            assert isinstance(b2d, torch.Tensor)
-            out = out + b2d
+        # Match Conv1D [in, out] (GPT-2 style) vs nn.Linear [out, in] weight layout.
+        if isinstance(component, Conv1D):
+            w3d = einops.rearrange(
+                weight,
+                "d_model (n_heads d_head) -> n_heads d_model d_head",
+                n_heads=n_heads,
+                d_head=d_head,
+            )
+        else:
+            w3d = einops.rearrange(
+                weight,
+                "(n_heads d_head) d_model -> n_heads d_model d_head",
+                n_heads=n_heads,
+                d_head=d_head,
+            )
+        # Use fused baddbmm/bmm so bias addition stays inside the GEMM accumulator,
+        # matching F.linear bit-for-bit in bfloat16/float16 instead of double-rounding.
+        b, s, _, d_model = input_4d.shape
+        x_bmm = input_4d.permute(2, 0, 1, 3).reshape(n_heads, b * s, d_model)
+        w_bmm = w3d.to(dtype=x_bmm.dtype) if w3d.dtype != x_bmm.dtype else w3d
+        if isinstance(bias, torch.Tensor):
+            b_bmm = (
+                bias.to(dtype=x_bmm.dtype)
+                .reshape(n_heads, 1, d_head)
+                .expand(n_heads, b * s, d_head)
+            )
+            out = (
+                torch.baddbmm(b_bmm, x_bmm, w_bmm)
+                .reshape(n_heads, b, s, d_head)
+                .permute(1, 2, 0, 3)
+            )
+        else:
+            out = torch.bmm(x_bmm, w_bmm).reshape(n_heads, b, s, d_head).permute(1, 2, 0, 3)
         # Flatten to 3D for hook_out (matches default-path shape); the
         # hook_conversion reshapes to 4D for the user's fwd_hook, then reverts
         # to 3D if the hook returned a modified tensor. Return 4D always.
-        b, s = out.shape[0], out.shape[1]
         out_flat = out.reshape(b, s, n_heads * d_head)
         out_flat = linear_bridge.hook_out(out_flat)
         return out_flat.reshape(b, s, n_heads, d_head)
@@ -863,14 +884,18 @@ class AttentionBridge(GeneralizedComponent):
         raw-weight paths produce identical logits.
         """
         o = self.o.original_component
-        weight = o.weight
+        assert o is not None, "LinearBridge.original_component not set"
+        weight = require_readable_weight(
+            o.weight,
+            operation="compute per-head attention result",
+            owner=o,
+        )
         bias = getattr(o, "bias", None)
         # HF Conv1D (GPT-2, GPT-J, CodeGen) stores weight as [in, out]; nn.Linear
         # stores [out, in]. When W_O is square (d_model == n_heads*d_head, which
         # is the common case), shape alone is ambiguous — dispatch on module
         # type instead.
-        weight_is_in_out = type(o).__name__ == "Conv1D"
-        if weight_is_in_out:
+        if isinstance(o, Conv1D):
             w_per_head = einops.rearrange(
                 weight,
                 "(n_heads d_head) d_model -> n_heads d_head d_model",
@@ -884,16 +909,66 @@ class AttentionBridge(GeneralizedComponent):
                 n_heads=n_heads,
                 d_head=d_head,
             )
-        per_head = torch.einsum("bshd,hdm->bshm", z_4d, w_per_head)
         scale = getattr(self, "_result_contribution_scale", 1.0)
-        if scale == 1.0:
-            # Keep callable hook replacements on the original unscaled path.
-            per_head = self.hook_result(per_head)
+        low_precision = z_4d.dtype in (torch.float16, torch.bfloat16) and weight.dtype in (
+            torch.float16,
+            torch.bfloat16,
+        )
+        if not low_precision:
+            per_head = torch.einsum("bshd,hdm->bshm", z_4d, w_per_head)
+            if scale == 1.0:
+                # Keep callable hook replacements on the original unscaled path.
+                per_head = self.hook_result(per_head)
+            else:
+                per_head = self._hook_scaled_output(per_head, self.hook_result, scale)
+            summed = per_head.sum(dim=-2)
+            if isinstance(bias, torch.Tensor):
+                summed = summed + bias
+            # attn.o never runs on this path; fire its output hook so aliases of it still fire.
+            return self.o.hook_out(summed)
+
+        # Accumulate per-head matmul, head sum, and bias in fp32 to match F.linear's
+        # single rounding while exposing hook_result in the model's half-precision dtype.
+        per_head_fp32 = torch.einsum("bshd,hdm->bshm", z_4d.float(), w_per_head.float())
+        per_head_low = per_head_fp32.to(z_4d.dtype)
+        has_any_hook = bool(
+            self.hook_result.has_hooks(dir="both")
+            or self.hook_result._forward_hooks
+            or self.hook_result._forward_pre_hooks
+            or self.hook_result._backward_hooks
+            or self.hook_result._backward_pre_hooks
+            or module_hooks._global_forward_hooks
+            or module_hooks._global_forward_pre_hooks
+        )
+        if not has_any_hook:
+            _ = (
+                self.hook_result(per_head_low)
+                if scale == 1.0
+                else self._hook_scaled_output(per_head_low, self.hook_result, scale)
+            )
+            effective_fp32 = per_head_fp32
         else:
-            per_head = self._hook_scaled_output(per_head, self.hook_result, scale)
-        summed = per_head.sum(dim=-2)
-        if bias is not None:
-            summed = summed + bias
+            # Snapshot before invoking hooks so in-place edits are detected and honored,
+            # while untouched elements retain fp32 precision via straight-through selection.
+            before = per_head_low.detach().clone()
+            hooked = (
+                self.hook_result(per_head_low)
+                if scale == 1.0
+                else self._hook_scaled_output(per_head_low, self.hook_result, scale)
+            )
+            hooked_fp32 = hooked.float()
+            if hooked.shape == before.shape and hooked.device == before.device:
+                unchanged = hooked.detach() == before
+                if scale not in (0.0, 1.0):
+                    unchanged = unchanged | (hooked.detach() == ((before * scale) / scale))
+                target_fp32 = torch.where(unchanged, per_head_fp32, hooked_fp32)
+            else:
+                target_fp32 = hooked_fp32
+            effective_fp32 = hooked_fp32 + (target_fp32 - hooked_fp32).detach()
+        summed_fp32 = effective_fp32.sum(dim=-2)
+        if isinstance(bias, torch.Tensor):
+            summed_fp32 = summed_fp32 + bias.float()
+        summed = summed_fp32.to(z_4d.dtype)
         # attn.o never runs on this path; fire its output hook so aliases of it still fire.
         return self.o.hook_out(summed)
 
