@@ -98,16 +98,32 @@ def bootstrap_ci(
         raise ValueError("cannot bootstrap an empty axis")
     gen = generator if generator is not None else derive_generator(0)
     reduce = torch.mean if statistic == "mean" else _sample_median
+    draws_dtype = torch.promote_types(x.dtype, torch.float32)
+    scale: Optional[torch.Tensor] = None
+    if statistic == "mean":
+        moved = moved.to(draws_dtype)
+        # Bound both the resampled sum and the span used by quantile interpolation.
+        divisor = 2.0 ** max(2, n.bit_length())
+        peak = moved.abs().amax(dim=-1, keepdim=True)
+        scale = torch.where(
+            peak > torch.finfo(moved.dtype).max / divisor,
+            torch.full_like(peak, divisor),
+            torch.ones_like(peak),
+        )
+        moved = moved / scale
     stats = []
     for start in range(0, n_resamples, chunk_size):
         count = min(chunk_size, n_resamples - start)
         idx = torch.randint(0, n, (count, n), generator=gen).to(moved.device)
         resampled = moved[..., idx]  # [..., count, n]
         stats.append(reduce(resampled, dim=-1))
-    draws = torch.cat(stats, dim=-1).to(torch.promote_types(x.dtype, torch.float32))
+    draws = torch.cat(stats, dim=-1).to(draws_dtype)
     alpha = (1.0 - confidence) / 2.0
     low = torch.quantile(draws, alpha, dim=-1)
     high = torch.quantile(draws, 1.0 - alpha, dim=-1)
+    if scale is not None:
+        low = low * scale.squeeze(-1)
+        high = high * scale.squeeze(-1)
     return low.to(x.dtype), high.to(x.dtype)
 
 
