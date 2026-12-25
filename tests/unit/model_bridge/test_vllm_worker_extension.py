@@ -335,6 +335,15 @@ class TestBatchedAccumulators:
         ext.tl_reset_accumulators()
         assert ext.tl_read_batched_captures() == {}
 
+    @pytest.mark.parametrize("first_tp_rank", [True, False])
+    def test_reset_can_skip_replicas_until_the_next_reset(self, first_tp_rank):
+        ext = TLWorkerExtension()
+        ext.is_driver_worker = first_tp_rank
+        ext.tl_reset_accumulators(True)
+        assert ext._tl_skip_capture is not first_tp_rank
+        ext.tl_reset_accumulators()
+        assert ext._tl_skip_capture is False
+
     def test_set_batched_interventions_validates_op(self):
         import pytest
 

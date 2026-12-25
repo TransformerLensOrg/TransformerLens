@@ -158,6 +158,7 @@ def register() -> None:
         self._tl_hook_handles = []
         # Batched-mode per-(req_id, hook) accumulators + global spec dict.
         self._tl_accum = {}
+        self._tl_skip_capture = False
         self._tl_intervention_specs = {}
         self._tl_output_affines = {}
         # Specs whose module isn't on this rank (PP layer shards); the boot site
@@ -350,19 +351,20 @@ def _make_batched_hook(
             affine = getattr(worker, "_tl_output_affines", {}).get(canonical_name)
             modified = _apply_op(modified, spec, affine)
 
-        qsl, req_ids = segment_by_request(worker.model_runner)
-        accum: Dict[tuple, list] = worker._tl_accum
-        if qsl is None:
-            # No per-request boundaries available — treat the batch as one request.
-            req_id = req_ids[0] if req_ids else "0"
-            accum.setdefault((req_id, canonical_name), []).append(modified.detach().cpu())
-        else:
-            for i, req_id in enumerate(req_ids):
-                start, end = int(qsl[i]), int(qsl[i + 1])
-                if end <= start:
-                    continue
-                chunk = modified[start:end].detach().cpu()
-                accum.setdefault((req_id, canonical_name), []).append(chunk)
+        if not getattr(worker, "_tl_skip_capture", False):
+            qsl, req_ids = segment_by_request(worker.model_runner)
+            accum: Dict[tuple, list] = worker._tl_accum
+            if qsl is None:
+                # No per-request boundaries available — treat the batch as one request.
+                req_id = req_ids[0] if req_ids else "0"
+                accum.setdefault((req_id, canonical_name), []).append(modified.detach().cpu())
+            else:
+                for i, req_id in enumerate(req_ids):
+                    start, end = int(qsl[i]), int(qsl[i + 1])
+                    if end <= start:
+                        continue
+                    chunk = modified[start:end].detach().cpu()
+                    accum.setdefault((req_id, canonical_name), []).append(chunk)
 
         if residual is not None:
             return (modified - residual, residual)

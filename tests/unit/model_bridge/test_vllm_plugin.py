@@ -61,6 +61,14 @@ class TestBatchedHookInterventionTargeting:
         out = hook(None, None, torch.ones(2, 4) * 3)
         assert torch.equal(out, torch.ones(2, 4) * 3)
 
+    def test_replica_told_to_skip_still_applies_the_edit(self):
+        worker = _worker({"embed.hook_out": {"op": "suppress"}})
+        worker._tl_skip_capture = True
+        hook = _make_batched_hook(worker, "embed.hook_out", torch.zeros(1, dtype=torch.int64))
+
+        assert torch.equal(hook(None, None, torch.ones(2, 4)), torch.zeros(2, 4))
+        assert worker._tl_accum == {}
+
 
 class TestSpecChannel:
     """The driver→worker spec channel must survive process boundaries (env var)."""

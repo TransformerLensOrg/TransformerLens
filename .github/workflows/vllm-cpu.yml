@@ -94,6 +94,7 @@ jobs:
       - name: TP=2 / PP=2 acceptance suites
         # One file per pytest process, as each file's docstring asks.
         run: |
-          for f in test_vllm_multigpu.py test_vllm_multigpu_pos.py test_vllm_multigpu_pp.py; do
+          for f in test_vllm_multigpu.py test_vllm_multigpu_pos.py test_vllm_multigpu_pp.py \
+              test_vllm_multigpu_batched.py; do
             uv run --no-sync pytest "tests/acceptance/model_bridge/$f" -m multigpu -v -rs
           done
