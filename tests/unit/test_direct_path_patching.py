@@ -31,6 +31,9 @@ from transformer_lens.tools.analysis.attribution_patching import (
     Node,
     _ablate_edges,
     _edge_hook_flags,
+    _edge_hook_names,
+    _EdgeGraph,
+    cache_activation_and_gradient,
     capture_writer_outputs,
 )
 
@@ -248,13 +251,19 @@ class TestCausalStructure:
 
 def _ablate_path(model, clean_tokens, corrupted_tokens, src, dst, component):
     """The same path patch through the edge-ablation primitive, one edge per position."""
-    edges = [
+    path = {
         (Node("attn_head_out", pos, *src), Node(f"{component}_input", pos, *dst))
         for pos in range(corrupted_tokens.shape[1])
-    ]
+    }
     with torch.no_grad(), _edge_hook_flags(model):
+        hook_names = _edge_hook_names(model.cfg.n_layers)
+        cache = cache_activation_and_gradient(
+            model, clean_tokens, logit_diff, names_filter=hook_names, compute_gradient=False
+        )
+        graph = _EdgeGraph.from_cache(model, cache)
+        kept = [edge for edge in graph if edge not in path]
         replacement = capture_writer_outputs(model, clean_tokens)
-        return logit_diff(_ablate_edges(model, corrupted_tokens, edges, [], replacement)).item()
+        return logit_diff(_ablate_edges(model, corrupted_tokens, graph, kept, replacement)).item()
 
 
 def _fork_reference(model, clean_tokens, corrupted_tokens, src, dst, component):

@@ -36,13 +36,14 @@ hooks fire before the layer norm, each reader's input is rebuilt exactly.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     Any,
     Callable,
     Collection,
     Iterator,
     Literal,
+    NamedTuple,
     Optional,
     Sequence,
     Union,
@@ -657,6 +658,127 @@ def _reader_hook_names(n_layers: int) -> list[str]:
     return names
 
 
+class _ReaderHook(NamedTuple):
+    """A reader hook point. All its nodes, at every position and head, read the same writers."""
+
+    first: Node  # its node at position 0 (and head 0)
+    slots: int  # its heads, or 1 without a head axis
+    n_writers: int  # it reads the graph's first ``n_writers`` writers
+
+    def node(self, position: int, slot: int) -> Node:
+        head = None if self.first.head is None else slot
+        return replace(self.first, position=position, head=head)
+
+
+class _EdgeGraph(Collection[tuple[Node, Node]]):
+    """The edges :func:`enumerate_edges` lists, held as the writers each reader hook point reads.
+
+    Every position has the same edges, so ``writers`` holds the nodes of position 0 alone, in the
+    order they enter the residual stream.
+    """
+
+    def __init__(
+        self, seq_len: int, writers: Sequence[Node], readers: Sequence[_ReaderHook]
+    ) -> None:
+        self.seq_len = seq_len
+        self.writers = writers
+        self.readers = {reader.first.hook_name: reader for reader in readers}
+        self._writer_index = {(w.kind, w.layer, w.head): i for i, w in enumerate(writers)}
+
+    @classmethod
+    def from_cache(cls, model: Any, cache: GradientCache) -> _EdgeGraph:
+        """The whole graph of ``model``; see :func:`enumerate_edges` for its rules and errors."""
+        n_layers = int(model.cfg.n_layers)
+        _check_required_hooks(
+            cache,
+            _edge_hook_names(n_layers),
+            "edge graph",
+            "Cache with a names_filter that keeps the edge-granularity hook set: "
+            "hook_embed, blocks.*.attn.hook_z, blocks.*.hook_mlp_out, "
+            "blocks.*.attn.hook_result, blocks.*.attn.hook_q_input, "
+            "blocks.*.attn.hook_k_input, blocks.*.attn.hook_v_input, "
+            "blocks.*.hook_mlp_in, and blocks.{n_layers-1}.hook_resid_post.",
+        )
+
+        parallel_attn_mlp = bool(getattr(model.cfg, "parallel_attn_mlp", False))
+        attn_reader_kinds: tuple[NodeKind, NodeKind, NodeKind] = ("q_input", "k_input", "v_input")
+
+        writers = [Node(kind="embed", position=0)]
+        readers: list[_ReaderHook] = []
+        for layer in range(n_layers):
+            n_heads = cache.activations[f"blocks.{layer}.attn.hook_z"].shape[2]
+            for kind in attn_reader_kinds:
+                first = Node(kind=kind, layer=layer, head=0, position=0)
+                readers.append(_ReaderHook(first, n_heads, len(writers)))
+            # A parallel MLP reads the layer input, not the post-attention residual, so this
+            # layer's heads are not writers into it. They still feed every later reader.
+            n_mlp_writers = len(writers) + (0 if parallel_attn_mlp else n_heads)
+            mlp_in = Node(kind="mlp_in", layer=layer, position=0)
+            readers.append(_ReaderHook(mlp_in, 1, n_mlp_writers))
+            writers.extend(
+                Node(kind="attn_head_out", layer=layer, head=head, position=0)
+                for head in range(n_heads)
+            )
+            writers.append(Node(kind="mlp_out", layer=layer, position=0))
+        logits = Node(kind="logits", layer=n_layers - 1, position=0)
+        readers.append(_ReaderHook(logits, 1, len(writers)))
+        return cls(cache.activations["hook_embed"].shape[1], writers, readers)
+
+    def __len__(self) -> int:
+        return sum(self.class_counts().values())
+
+    def __iter__(self) -> Iterator[tuple[Node, Node]]:
+        for position in range(self.seq_len):
+            writers = [replace(writer, position=position) for writer in self.writers]
+            for hook in self.readers.values():
+                for slot in range(hook.slots):
+                    reader = hook.node(position, slot)
+                    for writer in writers[: hook.n_writers]:
+                        yield writer, reader
+
+    def __contains__(self, edge: object) -> bool:
+        return self._cell(cast(tuple[Node, Node], edge)) is not None
+
+    def _cell(self, edge: tuple[Node, Node]) -> Optional[tuple[str, tuple[int, int, int]]]:
+        """An edge's reader hook point and its ``(writer, position, slot)`` there, if it exists."""
+        writer, reader = edge
+        if not (isinstance(writer, Node) and isinstance(reader, Node)):
+            return None
+        name = reader.hook_name
+        hook = self.readers.get(name)
+        index = self._writer_index.get((writer.kind, writer.layer, writer.head))
+        if hook is None or index is None or writer.position != reader.position:
+            return None
+        position, slot = reader.position, reader.head or 0
+        inside = index < hook.n_writers and 0 <= position < self.seq_len and 0 <= slot < hook.slots
+        return (name, (index, position, slot)) if inside else None
+
+    def class_counts(self) -> dict[EdgeClass, int]:
+        """Number of edges per class, in edge order."""
+        counts: dict[EdgeClass, int] = {}
+        for hook in self.readers.values():
+            edge_class = _edge_class((self.writers[0], hook.first))
+            n_edges = self.seq_len * hook.slots * hook.n_writers
+            counts[edge_class] = counts.get(edge_class, 0) + n_edges
+        return counts
+
+    def masks(self, edges: Collection[tuple[Node, Node]]) -> dict[str, torch.Tensor]:
+        """Mark ``edges`` in one ``[writer, position, slot]`` CPU mask per reader hook point."""
+        cells: dict[str, list[tuple[int, int, int]]] = {name: [] for name in self.readers}
+        for edge in edges:
+            cell = self._cell(edge)
+            if cell is None:
+                raise ValueError(f"edge {edge} is not in the graph")
+            cells[cell[0]].append(cell[1])
+        masks: dict[str, torch.Tensor] = {}
+        for name, hook in self.readers.items():
+            shape = (hook.n_writers, self.seq_len, hook.slots)
+            masks[name] = torch.zeros(shape, dtype=torch.bool, device="cpu")
+            if cells[name]:
+                masks[name][tuple(zip(*cells[name]))] = True
+        return masks
+
+
 def enumerate_edges(model: Any, cache: GradientCache) -> list[tuple[Node, Node]]:
     """Enumerate every writer -> reader edge in the residual-stream graph.
 
@@ -695,62 +817,7 @@ def enumerate_edges(model: Any, cache: GradientCache) -> list[tuple[Node, Node]]
         ValueError: if any required hook point is absent from ``cache`` — the
             graph is never silently truncated.
     """
-    n_layers = int(model.cfg.n_layers)
-    _check_required_hooks(
-        cache,
-        _edge_hook_names(n_layers),
-        "edge graph",
-        "Cache with a names_filter that keeps the edge-granularity hook set: "
-        "hook_embed, blocks.*.attn.hook_z, blocks.*.hook_mlp_out, "
-        "blocks.*.attn.hook_result, blocks.*.attn.hook_q_input, "
-        "blocks.*.attn.hook_k_input, blocks.*.attn.hook_v_input, "
-        "blocks.*.hook_mlp_in, and blocks.{n_layers-1}.hook_resid_post.",
-    )
-
-    parallel_attn_mlp = bool(getattr(model.cfg, "parallel_attn_mlp", False))
-
-    seq_len = cache.activations["hook_embed"].shape[1]
-    edges: list[tuple[Node, Node]] = []
-
-    for position in range(seq_len):
-        available: list[Node] = [Node(kind="embed", position=position)]
-        for layer in range(n_layers):
-            n_heads = cache.activations[f"blocks.{layer}.attn.hook_z"].shape[2]
-
-            attn_reader_kinds: tuple[NodeKind, NodeKind, NodeKind] = (
-                "q_input",
-                "k_input",
-                "v_input",
-            )
-            attn_readers = [
-                Node(kind=kind, layer=layer, head=head, position=position)
-                for kind in attn_reader_kinds
-                for head in range(n_heads)
-            ]
-            for reader in attn_readers:
-                edges.extend((writer, reader) for writer in available)
-
-            layer_heads = [
-                Node(kind="attn_head_out", layer=layer, head=head, position=position)
-                for head in range(n_heads)
-            ]
-
-            mlp_reader = Node(kind="mlp_in", layer=layer, position=position)
-            if parallel_attn_mlp:
-                # The MLP reads the layer input, not the post-attention residual,
-                # so this layer's heads are not writers into its MLP. They still
-                # become available to later readers and the logits reader.
-                edges.extend((writer, mlp_reader) for writer in available)
-                available = available + layer_heads
-            else:
-                available = available + layer_heads
-                edges.extend((writer, mlp_reader) for writer in available)
-
-            available = available + [Node(kind="mlp_out", layer=layer, position=position)]
-
-        logits_reader = Node(kind="logits", layer=n_layers - 1, position=position)
-        edges.extend((writer, logits_reader) for writer in available)
-
+    edges = list(_EdgeGraph.from_cache(model, cache))
     _assert_edges_unique(edges)
     return edges
 
@@ -1102,24 +1169,10 @@ def _aggregate_edge_scores_to_writer_nodes(
     return totals
 
 
-def _writer_contribution_slice(writer: Node, tensor: torch.Tensor) -> torch.Tensor:
-    """The writer's ``d_model`` contribution at its position, and head if it has one."""
-    if writer.kind == "attn_head_out":
-        return tensor[0, writer.position, writer.head]
-    return tensor[0, writer.position]
-
-
-def _excluded_writers_by_reader(
-    edges: Sequence[tuple[Node, Node]],
-    circuit: Collection[tuple[Node, Node]],
-) -> dict[Node, list[Node]]:
-    """Group the out-of-circuit writers feeding each reader node, so each gets one hook."""
-    circuit_set = set(circuit)
-    excluded: dict[Node, list[Node]] = {}
-    for writer, reader in edges:
-        if (writer, reader) not in circuit_set:
-            excluded.setdefault(reader, []).append(writer)
-    return excluded
+def _writer_contribution(writer: Node, tensor: torch.Tensor) -> torch.Tensor:
+    """The writer's ``[position, 1, d_model]`` contribution, at its head if it has one."""
+    contribution = tensor[0] if writer.head is None else tensor[0, :, writer.head]
+    return contribution.unsqueeze(1)
 
 
 def _make_writer_capture_hook(name: str, sink: dict[str, torch.Tensor]) -> Callable[..., None]:
@@ -1138,39 +1191,45 @@ def _make_writer_capture_hook(name: str, sink: dict[str, torch.Tensor]) -> Calla
 
 
 def _make_edge_ablation_hook(
-    reader: Node,
-    excluded_writers: Sequence[Node],
+    reader: _ReaderHook,
+    writers: Sequence[Node],
+    excluded: torch.Tensor,
     live_writers: dict[str, torch.Tensor],
     replacement_writers: dict[str, torch.Tensor],
 ) -> Callable[..., torch.Tensor]:
-    """Rebuild one reader's input with its out-of-circuit writers replaced.
+    """Rebuild a reader hook point's inputs with their out-of-circuit writers replaced.
 
     Exact, not approximate: the pre-norm residual is a plain sum of writer contributions.
+    ``excluded`` is a ``[writer, position, slot]`` mask. The writers are replaced one at a time, in
+    edge order: summing them first would round differently.
     """
-    if reader.kind in ("q_input", "k_input", "v_input"):
-        # Node.__post_init__ guarantees a head for the per-head reader kinds.
-        index: tuple[int, ...] = (0, reader.position, cast(int, reader.head))
-    else:
-        index = (0, reader.position)
+    # Found here, on the CPU, so that no writer costs a device sync during the forward.
+    indices = excluded.flatten(1).any(dim=1).nonzero().flatten().tolist()
 
     def hook(tensor: torch.Tensor, *, hook: Any) -> torch.Tensor:
         del hook
         rebuilt = tensor.clone()
-        for writer in excluded_writers:
+        # A view of the first example: [position, slot, d_model].
+        inputs = rebuilt[0].view(*excluded.shape[1:], -1)
+        masks = excluded[indices].unsqueeze(-1).to(tensor.device)
+        for index, mask in zip(indices, masks):
+            writer = writers[index]
             name = _writer_hook_name(writer)
             live = live_writers.get(name)
             replacement = replacement_writers.get(name)
             if live is None or replacement is None:
+                position, slot = excluded[index].nonzero()[0].tolist()
                 raise ValueError(
-                    f"cannot ablate the edge from {writer} into {reader}: no "
-                    f"contribution captured at {name!r}. Enable the writer's hook "
-                    "family before running the ablation."
+                    f"cannot ablate the edge from {replace(writer, position=position)} into "
+                    f"{reader.node(position, slot)}: no contribution captured at {name!r}. "
+                    "Enable the writer's hook family before running the ablation."
                 )
-            rebuilt[index] = (
-                rebuilt[index]
-                - _writer_contribution_slice(writer, live)
-                + _writer_contribution_slice(writer, replacement)
+            updated = (
+                inputs
+                - _writer_contribution(writer, live)
+                + _writer_contribution(writer, replacement)
             )
+            inputs.copy_(torch.where(mask, updated, inputs))
         return rebuilt
 
     return hook
@@ -1179,7 +1238,7 @@ def _make_edge_ablation_hook(
 def _ablate_edges(
     model: Any,
     tokens: torch.Tensor,
-    edges: Sequence[tuple[Node, Node]],
+    graph: _EdgeGraph,
     circuit: Collection[tuple[Node, Node]],
     replacement_writers: dict[str, torch.Tensor],
 ) -> torch.Tensor:
@@ -1187,8 +1246,6 @@ def _ablate_edges(
 
     The caller must have the writer and reader hook families enabled (see :func:`_edge_hook_flags`).
     """
-    excluded_by_reader = _excluded_writers_by_reader(edges, circuit)
-
     live_writers: dict[str, torch.Tensor] = {}
     fwd_hooks: list[tuple[str, Callable[..., Any]]] = [
         (name, _make_writer_capture_hook(name, live_writers))
@@ -1196,10 +1253,13 @@ def _ablate_edges(
     ]
     fwd_hooks.extend(
         (
-            reader.hook_name,
-            _make_edge_ablation_hook(reader, writers, live_writers, replacement_writers),
+            name,
+            _make_edge_ablation_hook(
+                graph.readers[name], graph.writers, ~kept, live_writers, replacement_writers
+            ),
         )
-        for reader, writers in excluded_by_reader.items()
+        for name, kept in graph.masks(circuit).items()
+        if not kept.all()
     )
 
     with torch.no_grad(), model.hooks(fwd_hooks=fwd_hooks):
@@ -1497,8 +1557,7 @@ def faithfulness(
             model, corrupt, metric_fn, names_filter=hook_names, compute_gradient=False
         )
         _check_attention_write_is_head_sum(corrupt_cache, n_layers)
-        edges = enumerate_edges(model, corrupt_cache)
-        graph = set(edges)
+        graph = _EdgeGraph.from_cache(model, corrupt_cache)
         unknown = [edge for edge in kept if edge not in graph]
         if unknown:
             raise ValueError(
@@ -1521,13 +1580,10 @@ def faithfulness(
                 "the clean and corrupt runs produce the same metric, so the recovered "
                 "fraction is undefined; choose a pair the metric separates."
             )
-        ablated_metric = float(metric_fn(_ablate_edges(model, clean, edges, kept, replacements)))
+        ablated_metric = float(metric_fn(_ablate_edges(model, clean, graph, kept, replacements)))
 
         recovered = (ablated_metric - corrupt_metric) / gap
-        class_counts: dict[EdgeClass, int] = {}
-        for edge in edges:
-            edge_class = _edge_class(edge)
-            class_counts[edge_class] = class_counts.get(edge_class, 0) + 1
+        class_counts = graph.class_counts()
 
         kept_classes = {_edge_class(edge) for edge in kept}
         class_recovered: dict[EdgeClass, float] = {}
@@ -1538,7 +1594,7 @@ def faithfulness(
             # Removing a class must not restore edges excluded by the candidate.
             reduced = [edge for edge in kept if _edge_class(edge) != edge_class]
             class_metric = float(
-                metric_fn(_ablate_edges(model, clean, edges, reduced, replacements))
+                metric_fn(_ablate_edges(model, clean, graph, reduced, replacements))
             )
             class_recovered[edge_class] = (class_metric - corrupt_metric) / gap
 
@@ -1547,7 +1603,7 @@ def faithfulness(
         full_metric=clean_metric,
         corrupt_metric=corrupt_metric,
         circuit_size=len(kept),
-        total_edges=len(edges),
+        total_edges=len(graph),
         edge_class_recovered=class_recovered,
         edge_class_counts=class_counts,
     )
