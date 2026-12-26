@@ -44,6 +44,32 @@ def test_lm_cross_entropy_loss_masks_nan_transition() -> None:
     assert torch.isfinite(scalar)
 
 
+@pytest.mark.parametrize("per_token", [False, True])
+def test_lm_cross_entropy_loss_excludes_unused_rows_from_backward(per_token: bool) -> None:
+    # Only the transition from position 1 to 2 is valid.
+    logits = torch.tensor(
+        [[[torch.nan, torch.nan], [0.0, 0.0], [-torch.inf, -torch.inf], [torch.nan, torch.nan]]],
+        requires_grad=True,
+    )
+    tokens = torch.tensor([[0, 1, 0, 1]])
+    mask = torch.tensor([[False, True, True, False]])
+
+    loss = lm_cross_entropy_loss(logits, tokens, mask, per_token=per_token)
+    (gradient,) = torch.autograd.grad(loss.sum(), logits)
+
+    expected = torch.zeros_like(logits)
+    expected[0, 1] = torch.tensor([-0.5, 0.5])
+    torch.testing.assert_close(gradient, expected)
+
+
+def test_lm_cross_entropy_loss_excludes_last_logit_from_backward_without_a_mask() -> None:
+    logits = torch.tensor([[[0.0, 0.0], [torch.nan, torch.nan]]], requires_grad=True)
+    loss = lm_cross_entropy_loss(logits, torch.tensor([[1, 0]]))
+
+    (gradient,) = torch.autograd.grad(loss, logits)
+    torch.testing.assert_close(gradient, torch.tensor([[[-0.5, 0.5], [0.0, 0.0]]]))
+
+
 def test_lm_accuracy_per_token_returns_bool_pos_minus_one() -> None:
     logits = torch.zeros(2, 4, 3)
     tokens = torch.tensor([[0, 1, 2, 0], [2, 1, 0, 2]])
