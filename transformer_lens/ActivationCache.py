@@ -578,6 +578,17 @@ class ActivationCache:
             raise ValueError(f"layer must be >= -1 (-1/None mean n_layers); got {layer}.")
         return layer
 
+    def _require_additive_stream(self) -> None:
+        """Raise when a block norm rescaled the earlier writes, so they no longer sum to the stream."""
+        adapter = getattr(self.model, "adapter", None)
+        if getattr(adapter, "norms_residual_stream", False) is True:
+            raise NotImplementedError(
+                "This model's blocks apply LayerNorm to the whole residual stream after each "
+                "add (post-LN), so the stream is not the sum of the component outputs. Use "
+                "accumulated_resid for the stream at each layer, or stack_activation for the "
+                "raw outputs."
+            )
+
     def _placeholder_masks(self) -> Dict[str, torch.Tensor]:
         """Positions of the prompt's image, video and audio placeholder tokens, by modality.
 
@@ -757,6 +768,7 @@ class ActivationCache:
         """The labels :meth:`decompose_resid` returns for these arguments. Block rows come from
         the block layout alone, so a tool can check them before running the model; the embedding
         rows (``embed``, ``image_embed``, …) need the cached activations."""
+        self._require_additive_stream()
         plan = self._resid_component_plan(
             self._decomposition_layer(layer),
             mode=mode,
@@ -1235,11 +1247,17 @@ class ActivationCache:
         Returns:
             A tensor of the accumulated residual streams. If `return_labels` is True, also returns
             a list of labels for the components (as a tuple in the form `(components, labels)`).
+
+        Raises:
+            NotImplementedError: If the blocks LayerNorm the whole residual stream after each add
+                (BERT, RoBERTa, GPT-1, OPT-350m, post-LN HuBERT and Wav2Vec2), where the components
+                do not sum to the stream.
         """
         if not isinstance(pos_slice, Slice):
             pos_slice = Slice(pos_slice)
         pos_slice = cast(Slice, pos_slice)  # mypy can't seem to infer this
         layer = self._decomposition_layer(layer)
+        self._require_additive_stream()
         plan = self._resid_component_plan(
             layer, mode=mode, mlp_input=mlp_input, incl_embeds=incl_embeds
         )
@@ -2312,8 +2330,12 @@ class ActivationCache:
                 Combined with ``apply_ln=True``, the projection is fused into the analytical
                 cached-scale LN so the same memory benefit holds. Output last-dim is squeezed
                 for a 1D projection; ``num_outputs`` for 2D.
+
+        Raises:
+            NotImplementedError: On post-LN models (BERT, GPT-1), see :meth:`decompose_resid`.
         """
         layer = self._decomposition_layer(layer)
+        self._require_additive_stream()
 
         if not isinstance(pos_slice, Slice):
             pos_slice = Slice(pos_slice)

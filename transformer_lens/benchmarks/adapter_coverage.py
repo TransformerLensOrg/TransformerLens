@@ -1088,6 +1088,8 @@ def _check_residual_sum(bridge: TransformerBridge, cache: Any) -> Dict[str, Any]
         components, labels = cache.decompose_resid(layer=-1, return_labels=True)
     except KeyError as error:
         return {"status": "fail", "reason": f"decomposition needs a hook that is absent: {error}"}
+    except NotImplementedError as error:
+        return {"status": "skip", "reason": str(error)}
     by_layer: Dict[int, List[torch.Tensor]] = {}
     block_terms: Dict[int, List[torch.Tensor]] = {}
     running = torch.zeros_like(components[0])

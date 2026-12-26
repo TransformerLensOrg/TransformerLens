@@ -135,6 +135,10 @@ class ArchitectureAdapter:
     # (Ouro and Raven also feed it back into their recurrence).
     supports_fold_final_ln: bool = False
 
+    # Whether each block LayerNorms the whole residual stream after adding to it (post-LN, as in
+    # BERT). Every norm rescales all earlier writes, so the stream is not a sum of outputs.
+    norms_residual_stream: bool = False
+
     # Whether run_with_cache should request attention tensors from Hugging Face.
     # Set False when an adapter reconstructs those tensors but the HF wrapper
     # rejects output_attentions=True.
