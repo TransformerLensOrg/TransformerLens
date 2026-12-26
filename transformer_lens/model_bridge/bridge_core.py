@@ -231,11 +231,12 @@ class BridgeCore:
     """
 
     hook_aliases: Dict[str, Union[str, List[str]]] = {
-        # Prefer embed_ln.hook_out for post-LN models (Bloom, BERT)
-        "hook_embed": ["embed_ln.hook_out", "embed.hook_out"],
+        # Prefer embed_ln.hook_out for post-LN models (Bloom, BERT). Pre-LN HuBERT and Wav2Vec2
+        # embed audio by projecting features.
+        "hook_embed": ["embed_ln.hook_out", "embed.hook_out", "feat_proj.hook_out"],
         # Rotary models add no positional embedding to the residual stream, so they
         # have none; their cos/sin tables are rotary_emb.hook_cos / hook_sin.
-        "hook_pos_embed": "pos_embed.hook_out",
+        "hook_pos_embed": ["pos_embed.hook_out", "conv_pos_embed.hook_out"],
         "hook_unembed": "unembed.hook_out",
     }
 

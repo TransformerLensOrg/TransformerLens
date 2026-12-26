@@ -95,6 +95,8 @@ class HubertArchitectureAdapter(ArchitectureAdapter):
 
     def _build_component_mapping(self, prefix: str) -> dict:
         """Build component mapping. prefix="" for HubertModel, "hubert." for HubertForCTC."""
+        # HF runs encoder.layer_norm before the blocks on post-LN models, after them on pre-LN.
+        encoder_norm = "ln_final" if self._do_stable_layer_norm else "embed_ln"
         p = prefix
         mapping: dict[str, Any] = {
             "audio_feature_extractor": AudioFeatureExtractorBridge(
@@ -106,7 +108,7 @@ class HubertArchitectureAdapter(ArchitectureAdapter):
             "conv_pos_embed": ConvPosEmbedBridge(
                 name=f"{p}encoder.pos_conv_embed",
             ),
-            "embed_ln": NormalizationBridge(
+            encoder_norm: NormalizationBridge(
                 name=f"{p}encoder.layer_norm",
                 config=self.cfg,
                 use_native_layernorm_autograd=True,

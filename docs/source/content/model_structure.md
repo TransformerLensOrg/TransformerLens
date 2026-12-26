@@ -106,8 +106,8 @@ Each row is checked against a tiny GPT-2 bridge and a tiny Gemma 3 bridge by `te
 
 | Legacy name | Resolves to | Note |
 | --- | --- | --- |
-| `hook_embed` | `embed.hook_out` | |
-| `hook_pos_embed` | `pos_embed.hook_out` | absent on rotary models |
+| `hook_embed` | `embed.hook_out` | `feat_proj.hook_out` on pre-LayerNorm HuBERT and Wav2Vec2 |
+| `hook_pos_embed` | `pos_embed.hook_out` | absent on rotary models; `conv_pos_embed.hook_out` on HuBERT and Wav2Vec2 |
 | `hook_unembed` | `unembed.hook_out` | |
 | `blocks.{i}.hook_resid_pre` | `blocks.{i}.hook_in` | |
 | `blocks.{i}.hook_resid_mid` | `blocks.{i}.ln2.hook_in` | the residual sum, not `blocks.{i}.attn.hook_out`; `blocks.{i}.mlp.hook_in` when there is no `ln2` |

@@ -1217,7 +1217,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
         resid = frames + self.conv_pos_embed(frames)
         # Post-LN encoders (do_stable_layer_norm=False: hubert-base,
         # wav2vec2-base) normalize before the blocks; stable-LN encoders
-        # (wav2vec2-large and kin) apply this same module AFTER the blocks —
+        # (wav2vec2-large and kin) apply that norm AFTER the blocks, as ln_final —
         # HF's Wav2Vec2EncoderStableLayerNorm.forward. Mirror the real order or
         # every stable-LN activation is silently wrong.
         stable_ln = self._audio_encoder_is_stable_layer_norm()
@@ -1237,7 +1237,7 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
             output = block(resid, attention_mask=additive_attention_mask)
             resid = output[0] if isinstance(output, tuple) else output
         if stable_ln:
-            resid = self.embed_ln(resid)
+            resid = self.ln_final(resid)
         return resid
 
     def _audio_encoder_is_stable_layer_norm(self) -> bool:
@@ -1264,10 +1264,9 @@ class TransformerBridge(BridgeCore, HookIntrospectionMixin, nn.Module):
                 "encoder_output is an audio-encoder entry point; this bridge is not an "
                 "audio model. Use start_at_layer for residual re-entry on text models."
             )
+        norm = "ln_final" if self._audio_encoder_is_stable_layer_norm() else "embed_ln"
         missing = [
-            name
-            for name in ("conv_pos_embed", "embed_ln", "blocks")
-            if self._modules.get(name) is None
+            name for name in ("conv_pos_embed", norm, "blocks") if self._modules.get(name) is None
         ]
         if missing:
             raise NotImplementedError(
