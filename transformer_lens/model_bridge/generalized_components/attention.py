@@ -599,7 +599,10 @@ class AttentionBridge(GeneralizedComponent):
         return attn_weights
 
     def _masked_softmax(
-        self, attn_scores: torch.Tensor, dtype: torch.dtype | None = None
+        self,
+        attn_scores: torch.Tensor,
+        dtype: torch.dtype | None = None,
+        attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Softmax over keys that zeroes fully masked rows in compatibility mode.
 
@@ -607,10 +610,17 @@ class AttentionBridge(GeneralizedComponent):
         the leading pads of a left-padded row) softmaxes to NaN. Zeroing that NaN
         afterwards only fixes the forward: softmax's backward still multiplies by
         the NaN output and leaks it into Q/K and the residual stream.
+
+        Given HF's ``attention_mask``, zeroes them outside compatibility mode too when the
+        mask is one HF hands to sdpa (boolean, or -inf), which returns zero for such a query.
         """
-        if not self.compatibility_mode:
+        if not self.compatibility_mode and attention_mask is None:
             return torch.nn.functional.softmax(attn_scores, dim=-1, dtype=dtype)
         fully_masked = torch.isneginf(attn_scores).all(dim=-1, keepdim=True)
+        if attention_mask is not None and attention_mask.dtype == torch.bool:
+            q_len, kv_len = attn_scores.shape[-2:]
+            visible = attention_mask[..., -q_len:, :kv_len].any(dim=-1, keepdim=True)
+            fully_masked = fully_masked | ~visible
         pattern = torch.nn.functional.softmax(
             attn_scores.masked_fill(fully_masked, 0.0), dim=-1, dtype=dtype
         )
