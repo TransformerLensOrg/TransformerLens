@@ -10,6 +10,7 @@ import pytest
 import torch
 import transformers
 
+from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.model_bridge.sources import build_bridge_from_module
 
 CONFIG: dict[str, Any] = dict(
@@ -28,12 +29,16 @@ CONFIG: dict[str, Any] = dict(
 AUDIO = torch.randn(1, 64, generator=torch.Generator().manual_seed(0))
 
 
-def _run(architecture: str, stable: bool = True) -> tuple[Any, Any]:
+def _hf_model(architecture: str, stable: bool) -> tuple[Any, Any]:
     torch.manual_seed(0)
     config_class = "HubertConfig" if architecture.startswith("Hubert") else "Wav2Vec2Config"
     config = getattr(transformers, config_class)(**CONFIG, do_stable_layer_norm=stable)
     config._attn_implementation = "eager"
-    hf_model = getattr(transformers, architecture)(config).eval()
+    return getattr(transformers, architecture)(config).eval(), config
+
+
+def _run(architecture: str, stable: bool = True) -> tuple[Any, Any]:
+    hf_model, config = _hf_model(architecture, stable)
     bridge = build_bridge_from_module(hf_model, architecture, hf_config=config)
     with torch.no_grad():
         return bridge, bridge.run_with_cache(AUDIO)[1]
@@ -73,7 +78,28 @@ def test_the_residual_stream_decomposes(pre_ln: Any) -> None:
     torch.testing.assert_close(cache.decompose_resid().sum(0), stream)
 
 
-def test_post_layernorm_variant_keeps_its_embedding_norm() -> None:
-    bridge, cache = _run("HubertModel", stable=False)
+@pytest.mark.parametrize("architecture", ["HubertModel", "Wav2Vec2Model"])
+def test_post_layernorm_variant_keeps_its_embedding_norm(architecture: str) -> None:
+    bridge, cache = _run(architecture, stable=False)
     assert "ln_final" not in bridge._modules
-    torch.testing.assert_close(cache["hook_embed"], cache["blocks.0.hook_resid_pre"])
+    entering = cache["blocks.0.hook_resid_pre"]
+    torch.testing.assert_close(cache["hook_embed"], entering)
+    try:
+        rows = cache.decompose_resid(layer=0)
+    except NotImplementedError:
+        return  # Refusing is right too: the block norms rescale every earlier write.
+    torch.testing.assert_close(rows.sum(0), entering)
+
+
+@pytest.mark.parametrize("architecture", ["HubertModel", "HubertForCTC", "Wav2Vec2Model"])
+def test_layout_comes_from_the_model_when_the_tl_config_omits_it(architecture: str) -> None:
+    hf_model, _ = _hf_model(architecture, stable=True)
+    with torch.no_grad():
+        expected = hf_model(AUDIO, output_hidden_states=True).hidden_states[-1]
+    tl_config = TransformerBridgeConfig(
+        d_model=16, d_head=4, n_heads=4, n_layers=2, n_ctx=64, d_mlp=32, d_vocab=12, act_fn="gelu"
+    )
+    bridge = build_bridge_from_module(hf_model, architecture, tl_config=tl_config)
+    with torch.no_grad():
+        frames = bridge.run_with_cache(AUDIO)[1]["feat_proj.hook_out"]
+        torch.testing.assert_close(bridge.encoder_output(frames), expected)

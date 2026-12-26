@@ -564,7 +564,8 @@ class ActivationCache:
 
     def _pos_embed_in_resid(self) -> bool:
         """Whether ``hook_pos_embed`` is a residual term: shortformer feeds it to attention only."""
-        if not self.has_pos_embed:
+        # An embedding norm runs after the positions are added, so hook_embed already has them.
+        if not self.has_pos_embed or getattr(self.model, "embed_ln", None) is not None:
             return False
         kind = getattr(getattr(self.model, "cfg", None), "positional_embedding_type", None)
         return not (isinstance(kind, str) and kind.lower() == "shortformer")
