@@ -137,7 +137,7 @@ class TestVisionAttentionForwardEquivalence:
     def test_padding_masks_are_applied(self, reference, pixel_values, attn_implementation):
         """HF passes additive masks to an eager module and boolean ones to an sdpa module."""
         if isinstance(reference.config, SiglipVisionConfig):
-            pytest.skip("HF's SigLIP vision model takes no attention mask")
+            pytest.skip("HF's SigLIP vision model takes no 2D attention mask")
         reference = copy.deepcopy(reference)
         reference.set_attn_implementation(attn_implementation)
         with torch.no_grad():
@@ -148,6 +148,32 @@ class TestVisionAttentionForwardEquivalence:
             output = _bridge(reference)(pixel_values, attention_mask=mask)
         assert (expected - unmasked).abs().max() > 1e-2
         torch.testing.assert_close(output, expected)
+
+    @pytest.mark.parametrize(
+        "attn_implementation, visible, hidden",
+        [
+            ("eager", 0.0, torch.finfo(torch.float32).min),
+            ("sdpa", True, False),
+            ("sdpa", 0.0, -torch.inf),
+        ],
+        ids=["eager", "sdpa-boolean", "sdpa-additive"],
+    )
+    def test_fully_masked_queries_match_hf(
+        self, reference, pixel_values, attn_implementation, visible, hidden
+    ):
+        """For a query that may see no key, HF's eager attention averages the values; sdpa gives 0."""
+        reference = copy.deepcopy(reference)
+        reference.set_attn_implementation(attn_implementation)
+        with torch.no_grad():
+            n_tokens = reference(pixel_values).last_hidden_state.shape[1]
+            mask = torch.full((2, 1, n_tokens, n_tokens), visible)
+            mask[0] = hidden
+            expected = reference(pixel_values, attention_mask=mask).last_hidden_state
+            output, cache = _bridge(reference).run_with_cache(pixel_values, attention_mask=mask)
+        torch.testing.assert_close(output, expected)
+        masked, valid = cache[PATTERN].sum(dim=-1)
+        torch.testing.assert_close(valid, torch.ones_like(valid))
+        torch.testing.assert_close(masked, torch.full_like(masked, attn_implementation == "eager"))
 
     def test_dinov2_softmaxes_in_the_models_dtype(self, pixel_values):
         torch.manual_seed(0)
