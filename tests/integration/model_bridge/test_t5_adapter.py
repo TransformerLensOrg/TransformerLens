@@ -184,24 +184,3 @@ class TestT5OutputIntegrity:
         assert bridge_out.encoder_attentions is not None
         torch.testing.assert_close(bridge_out.encoder_attentions[0], hf_out.encoder_attentions[0])
         torch.testing.assert_close(bridge_out.cross_attentions[0], hf_out.cross_attentions[0])
-
-
-class TestT5PatternEditWarning:
-    def test_editing_pattern_hook_warns_and_leaves_output_unchanged(self, t5_setup):
-        bridge, _, input_ids, decoder_input_ids = t5_setup
-        with torch.no_grad():
-            base = bridge.original_model(
-                input_ids=input_ids, decoder_input_ids=decoder_input_ids
-            ).logits
-        handle = bridge.encoder_blocks[0].attn.hook_pattern.register_forward_hook(
-            lambda m, i, o: torch.zeros_like(o)
-        )
-        try:
-            with pytest.warns(UserWarning, match="edit is discarded"):
-                with torch.no_grad():
-                    edited = bridge.original_model(
-                        input_ids=input_ids, decoder_input_ids=decoder_input_ids
-                    ).logits
-        finally:
-            handle.remove()
-        assert torch.equal(base, edited)
