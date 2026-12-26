@@ -348,6 +348,7 @@ class JointQKVAttentionBridge(AttentionBridge):
         self._reorder_and_upcast_attn = getattr(
             original_component, "reorder_and_upcast_attn", False
         )
+        self._scale_attn_weights = getattr(original_component, "scale_attn_weights", True)
 
         # split_qkv_matrix reads original_component's raw weight/bias once, here,
         # to build independent q/k/v slices - not a live view, so under Accelerate
@@ -513,8 +514,8 @@ class JointQKVAttentionBridge(AttentionBridge):
             k = k.repeat_interleave(n_rep, dim=1)
             v = v.repeat_interleave(n_rep, dim=1)
 
-        # Attention scale: 1/sqrt(d_head) with optional inverse-layer scaling
-        scale = head_dim ** (-0.5)
+        # Attention scale: 1/sqrt(d_head) unless HF turns it off, optional inverse-layer scaling
+        scale = head_dim ** (-0.5) if getattr(self, "_scale_attn_weights", True) else 1.0
         if (
             hasattr(self.config, "scale_attn_by_inverse_layer_idx")
             and self.config.scale_attn_by_inverse_layer_idx

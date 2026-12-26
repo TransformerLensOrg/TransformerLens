@@ -2,6 +2,7 @@
 
 import copy
 
+import pytest
 import torch
 
 from transformer_lens.model_bridge.generalized_components.joint_qkv_attention import (
@@ -602,3 +603,36 @@ class TestJointQKVAttention:
 
         assert tensor_attributes() - before == set()
         copy.deepcopy(bridge)
+
+    @pytest.mark.parametrize("scale_attn_weights", [True, False])
+    @pytest.mark.parametrize("architecture", ["GPT2LMHeadModel", "GPTBigCodeForCausalLM"])
+    def test_attention_scores_follow_scale_attn_weights(self, architecture, scale_attn_weights):
+        """HF skips the 1/sqrt(d_head) factor when scale_attn_weights is False."""
+        import transformers
+
+        from transformer_lens.model_bridge.sources._bridge_builder import (
+            build_bridge_from_module,
+        )
+
+        model_class = getattr(transformers, architecture)
+        hf_config = model_class.config_class(
+            n_layer=2,
+            n_head=2,
+            n_embd=32,
+            n_positions=8,
+            vocab_size=16,
+            scale_attn_weights=scale_attn_weights,
+            # Large enough weights that the attention pattern is far from uniform
+            initializer_range=0.5,
+            attn_implementation="eager",
+        )
+        hf_model = model_class(hf_config).eval()
+        tokens = torch.randint(0, 16, (2, 6))
+        with torch.no_grad():
+            expected = hf_model(tokens, output_attentions=True)
+            bridge = build_bridge_from_module(hf_model, architecture, hf_config=hf_config)
+            logits, cache = bridge.run_with_cache(tokens)
+
+        for layer, pattern in enumerate(expected.attentions):
+            torch.testing.assert_close(cache["pattern", layer], pattern, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(logits, expected.logits, rtol=1e-4, atol=1e-4)
