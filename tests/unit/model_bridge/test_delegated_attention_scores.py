@@ -11,8 +11,8 @@ import pytest
 import torch
 from transformers import (
     AutoModelForCausalLM,
-    GPTJConfig,
     GPTNeoConfig,
+    NanoChatConfig,
     OPTConfig,
     StaticCache,
     XGLMConfig,
@@ -242,12 +242,23 @@ def test_nothing_is_reconstructed_unless_the_hook_is_used(bridge: Any) -> None:
 
 
 def test_other_bridges_that_run_hf_attention_are_unchanged() -> None:
-    """GPT-J rotates Q and K inside HF, so the hook still carries the returned weights."""
-    config = GPTJConfig(vocab_size=64, n_positions=32, n_embd=32, n_layer=2, n_head=4, rotary_dim=4)
+    """NanoChat rotates Q and K inside HF, so the hook still carries the returned weights."""
+    config = NanoChatConfig(
+        vocab_size=64,
+        max_position_embeddings=32,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        bos_token_id=0,
+        eos_token_id=1,
+        pad_token_id=1,
+    )
     config._attn_implementation = "eager"
     hf = AutoModelForCausalLM.from_config(config).eval()
     bridge = build_bridge_from_module(
-        hf, "GPTJForCausalLM", hf_config=copy.deepcopy(config), device="cpu"
+        hf, "NanoChatForCausalLM", hf_config=copy.deepcopy(config), device="cpu"
     ).eval()
     with torch.no_grad():
         _, cache = bridge.run_with_cache(TOKENS)
