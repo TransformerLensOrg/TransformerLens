@@ -11,6 +11,7 @@ import torch
 import transformers
 
 from transformer_lens.benchmarks.adapter_coverage import _check_residual_sum
+from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.model_bridge import TransformerBridge
 from transformer_lens.model_bridge.sources import build_bridge_from_module
 
@@ -105,3 +106,23 @@ def test_pre_layernorm_hubert_is_not_refused() -> None:
     written = cache.decompose_resid(incl_embeds=False).sum(0)
     stream_change = cache["blocks.1.hook_resid_post"] - cache["blocks.0.hook_resid_pre"]
     torch.testing.assert_close(written, stream_change)
+
+
+@pytest.mark.parametrize("family", ["Hubert", "Wav2Vec2"])
+def test_pre_layernorm_audio_is_not_refused_with_a_bare_tl_config(family: str) -> None:
+    """A hand-written tl_config need not name the layout; the wrapped model's config has it."""
+    torch.manual_seed(0)
+    config = getattr(transformers, f"{family}Config")(**AUDIO, do_stable_layer_norm=True)
+    config._attn_implementation = "eager"
+    hf_model = getattr(transformers, f"{family}Model")(config).eval()
+    tl_config = TransformerBridgeConfig(
+        d_model=16, d_head=4, n_heads=4, n_layers=2, n_ctx=64, d_mlp=32, act_fn="gelu"
+    )
+    bridge = build_bridge_from_module(hf_model, f"{family}Model", tl_config=tl_config)
+    with torch.no_grad():
+        cache: Any = bridge.run_with_cache(torch.randn(1, 64))[1]
+    written = cache.decompose_resid(incl_embeds=False).sum(0)
+    stream_change = cache["blocks.1.hook_resid_post"] - cache["blocks.0.hook_resid_pre"]
+    torch.testing.assert_close(written, stream_change)
+    assert cache.decompose_resid_labels(incl_embeds=False)
+    cache.get_full_resid_decomposition()
