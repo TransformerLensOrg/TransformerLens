@@ -3,7 +3,9 @@
 This module provides the architecture adapter for BERT models.
 """
 
-from typing import Any
+from typing import Any, Optional
+
+import torch
 
 from transformer_lens.conversion_utils.conversion_steps import RearrangeTensorConversion
 from transformer_lens.conversion_utils.param_processing_conversion import (
@@ -21,6 +23,66 @@ from transformer_lens.model_bridge.generalized_components import (
     PosEmbedBridge,
     UnembeddingBridge,
 )
+
+
+class _BertAttentionBridge(AttentionBridge):
+    """Runs the eager steps of HF's BertSelfAttention itself, so hook_attn_scores holds the
+    pre-softmax scores and edits to it or hook_pattern reach the output.
+
+    HF's BertAttention still calls that module, then applies the output projection, dropout
+    and residual norm.
+    """
+
+    computes_attention_itself: bool = True
+
+    def set_original_component(self, original_component: torch.nn.Module) -> None:
+        """Set HF's BertAttention and replace the forward of its self-attention.
+
+        Running the attention as that module's own forward keeps the forward hooks on it
+        firing, which HF records output_attentions with.
+        """
+        super().set_original_component(original_component)
+        self_attention: Any = original_component.self
+        # True only with config.is_decoder, as in BertLMHeadModel.
+        self.is_causal = self_attention.is_causal
+        self._layer_idx = self_attention.layer_idx
+        self_attention.forward = self._attend
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> Any:
+        attention: Any = self.original_component
+        output, pattern = attention(self.hook_in(hidden_states), attention_mask, **kwargs)
+        return self.hook_out(output), pattern
+
+    def _attend(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """HF's eager attention up to the output projection, returning z and the pattern."""
+        attention: Any = self.original_component
+        heads = (*hidden_states.shape[:-1], -1, attention.self.attention_head_size)
+        q = self.q(hidden_states).reshape(heads).transpose(1, 2)
+        k = self.k(hidden_states).reshape(heads).transpose(1, 2)
+        v = self.v(hidden_states).reshape(heads).transpose(1, 2)
+        cache = self._kv_cache_from_kwargs(kwargs)
+        # With cross-attention layers HF passes one cache holding both kinds.
+        cache = getattr(cache, "self_attention_cache", cache)
+        k, v = self._update_kv_cache(k, v, cache=cache)
+        scores = torch.matmul(q, k.transpose(2, 3)) * attention.self.scaling
+        scores = self._apply_reconstruct_attention_mask(
+            scores, attention_mask, seq_len=k.shape[-2], q_seq_len=q.shape[-2]
+        )
+        scores = self.hook_attn_scores(scores)
+        pattern = self._masked_softmax(scores, attention_mask=attention_mask)
+        pattern = self.hook_pattern(attention.self.dropout(pattern))
+        z = torch.matmul(pattern, v).transpose(1, 2).contiguous()
+        return z.reshape(*hidden_states.shape[:-1], -1), pattern
 
 
 class BertArchitectureAdapter(ArchitectureAdapter):
@@ -118,7 +180,7 @@ class BertArchitectureAdapter(ArchitectureAdapter):
                         config=self.cfg,
                         use_native_layernorm_autograd=True,
                     ),
-                    "attn": AttentionBridge(
+                    "attn": _BertAttentionBridge(
                         name="attention",
                         config=self.cfg,
                         submodules={
