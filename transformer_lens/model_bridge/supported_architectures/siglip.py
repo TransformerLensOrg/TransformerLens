@@ -4,11 +4,11 @@ from typing import Any, Dict
 
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
-    AttentionBridge,
     BlockBridge,
     LinearBridge,
     MLPBridge,
     NormalizationBridge,
+    VisionAttentionBridge,
 )
 from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
@@ -62,9 +62,10 @@ class SiglipArchitectureAdapter(ArchitectureAdapter):
                     "ln1": NormalizationBridge(
                         name="layer_norm1", config=self.cfg, use_native_layernorm_autograd=True
                     ),
-                    "attn": AttentionBridge(
+                    "attn": VisionAttentionBridge(
                         name="self_attn",
                         config=self.cfg,
+                        dropout_attr="dropout",
                         submodules={
                             "q": LinearBridge(name="q_proj"),
                             "k": LinearBridge(name="k_proj"),

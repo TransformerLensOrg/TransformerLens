@@ -148,6 +148,9 @@ def _hf_tensors(reference: Any, inputs: dict) -> dict[str, torch.Tensor]:
         expected[f"{b}.attn.o.hook_in"] = heads(expected[f"{b}.attn.o.hook_in"])
         expected[f"{b}.attn.hook_z"] = expected[f"{b}.attn.o.hook_in"]
         expected[f"{b}.attn.hook_pattern"] = seen[f"{b}.attn"][1][1]
+        q, k = expected[f"{b}.attn.hook_q"], expected[f"{b}.attn.hook_k"]
+        scores = torch.einsum("bqhd,bkhd->bhqk", q, k) * q.shape[-1] ** -0.5
+        expected[f"{b}.attn.hook_attn_scores"] = scores
         expected[f"{b}.hook_resid_pre"] = expected[f"{b}.hook_in"]
         expected[f"{b}.hook_resid_mid"] = expected[f"{b}.ln2.hook_in"]
         expected[f"{b}.hook_resid_post"] = expected[f"{b}.hook_out"]
@@ -194,10 +197,8 @@ class TestSiglipTinyHookShapes:
     def test_every_hook_holds_the_tensor_of_the_hf_module_it_names(self, reference, inputs, run):
         _, cache = run
         expected = _hf_tensors(reference, inputs)
-        # AttentionBridge fires hook_attn_scores on HF's post-softmax weights, as for ViT.
-        hooks = {name for name in cache if not name.endswith("hook_attn_scores")}
-        assert hooks == set(expected)
-        for name in sorted(hooks):
+        assert set(cache) == set(expected)
+        for name in sorted(expected):
             torch.testing.assert_close(cache[name], expected[name], msg=name)
 
 

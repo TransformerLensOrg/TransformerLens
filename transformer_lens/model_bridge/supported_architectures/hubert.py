@@ -5,7 +5,11 @@ Encoder blocks are structurally identical to BERT (post-LN by default,
 pre-LN when do_stable_layer_norm=True).
 """
 
-from typing import Any
+from typing import Any, Optional
+
+import torch
+import transformers
+from packaging import version
 
 from transformer_lens.conversion_utils.conversion_steps import RearrangeTensorConversion
 from transformer_lens.conversion_utils.param_processing_conversion import (
@@ -13,12 +17,12 @@ from transformer_lens.conversion_utils.param_processing_conversion import (
 )
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
-    AttentionBridge,
     BlockBridge,
     LinearBridge,
     MLPBridge,
     NormalizationBridge,
     UnembeddingBridge,
+    VisionAttentionBridge,
 )
 from transformer_lens.model_bridge.generalized_components.audio_feature_extractor import (
     AudioFeatureExtractorBridge,
@@ -29,6 +33,24 @@ from transformer_lens.model_bridge.generalized_components.base import (
 from transformer_lens.model_bridge.generalized_components.conv_pos_embed import (
     ConvPosEmbedBridge,
 )
+
+# Before transformers 5.16, the encoder layer unpacks a third value, which is always None.
+_RETURNS_THIRD_VALUE = version.parse(transformers.__version__).release < (5, 16)
+
+
+class _HubertAttentionBridge(VisionAttentionBridge):
+    """HuBERT's and Wav2Vec2's attention, which HF softmaxes in the dtype of the scores."""
+
+    softmax_dtype: Optional[torch.dtype] = None
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> Any:
+        output = super().forward(hidden_states, attention_mask, **kwargs)
+        return (*output, None) if _RETURNS_THIRD_VALUE else output
 
 
 class HubertArchitectureAdapter(ArchitectureAdapter):
@@ -129,9 +151,10 @@ class HubertArchitectureAdapter(ArchitectureAdapter):
                         config=self.cfg,
                         use_native_layernorm_autograd=True,
                     ),
-                    "attn": AttentionBridge(
+                    "attn": _HubertAttentionBridge(
                         name="attention",
                         config=self.cfg,
+                        dropout_attr="dropout",
                         submodules={
                             "q": LinearBridge(name="q_proj"),
                             "k": LinearBridge(name="k_proj"),
