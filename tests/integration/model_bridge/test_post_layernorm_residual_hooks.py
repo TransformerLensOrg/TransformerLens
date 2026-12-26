@@ -11,6 +11,7 @@ import pytest
 import torch
 import transformers
 
+from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.model_bridge import TransformerBridge
 from transformer_lens.model_bridge.sources import build_bridge_from_module
 
@@ -151,3 +152,22 @@ def test_pre_layernorm_variants_keep_ln2_hook_in(architecture: str, options: dic
     options = {**options, "do_layer_norm_before": True} if "OPT" in architecture else options
     bridge = _build(architecture, CONFIGS[architecture][0], options)
     assert bridge.blocks[0].hook_aliases["hook_resid_mid"] == "ln2.hook_in"
+
+
+@pytest.mark.parametrize("family", ["Hubert", "Wav2Vec2"])
+def test_pre_layernorm_audio_resid_mid_with_a_bare_tl_config(family: str) -> None:
+    """A hand-written tl_config need not name the layout; the wrapped model's config has it."""
+    torch.manual_seed(0)
+    config = getattr(transformers, f"{family}Config")(**ENCODER, **AUDIO, do_stable_layer_norm=True)
+    config._attn_implementation = "eager"
+    hf_model = getattr(transformers, f"{family}Model")(config).eval()
+    tl_config = TransformerBridgeConfig(
+        d_model=16, d_head=4, n_heads=4, n_layers=N_LAYERS, n_ctx=64, d_mlp=32, act_fn="gelu"
+    )
+    bridge = build_bridge_from_module(hf_model, f"{family}Model", tl_config=tl_config)
+    with torch.no_grad():
+        cache: Any = bridge.run_with_cache(torch.randn(1, 64))[1]
+    pre, attn_out, mid = (
+        cache[f"blocks.0.{name}"] for name in ("hook_resid_pre", "hook_attn_out", "hook_resid_mid")
+    )
+    torch.testing.assert_close(mid, pre + attn_out)
