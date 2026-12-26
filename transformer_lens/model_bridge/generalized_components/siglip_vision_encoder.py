@@ -8,9 +8,6 @@ from typing import Any, Dict, Optional
 import torch
 
 from transformer_lens.hook_points import HookPoint
-from transformer_lens.model_bridge.generalized_components.attention import (
-    AttentionBridge,
-)
 from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
 )
@@ -18,6 +15,9 @@ from transformer_lens.model_bridge.generalized_components.linear import LinearBr
 from transformer_lens.model_bridge.generalized_components.mlp import MLPBridge
 from transformer_lens.model_bridge.generalized_components.normalization import (
     NormalizationBridge,
+)
+from transformer_lens.model_bridge.generalized_components.vision_attention import (
+    VisionAttentionBridge,
 )
 from transformer_lens.model_bridge.generalized_components.vision_encoder import (
     vision_attention_config,
@@ -63,9 +63,10 @@ class SiglipVisionEncoderLayerBridge(GeneralizedComponent):
             "ln1": NormalizationBridge(
                 name="layer_norm1", config=config, use_native_layernorm_autograd=True
             ),
-            "attn": AttentionBridge(
+            "attn": VisionAttentionBridge(
                 name="self_attn",
                 config=vision_attention_config(config),
+                dropout_attr="dropout",
                 submodules={
                     "q": LinearBridge(name="q_proj"),
                     "k": LinearBridge(name="k_proj"),

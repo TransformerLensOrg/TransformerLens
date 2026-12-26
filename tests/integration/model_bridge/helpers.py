@@ -1,7 +1,9 @@
 """Shared helpers for bridge integration tests."""
 
 import copy
+from contextlib import contextmanager
 
+import pytest
 import torch
 
 
@@ -43,3 +45,26 @@ def assert_bridge_matches_hf(bridge, *args, atol: float = 1e-5, **kwargs) -> Non
     hf_logits = hf_out.logits if hasattr(hf_out, "logits") else hf_out
     max_diff = (bridge_out - hf_logits).abs().max().item()
     assert max_diff < atol, f"Bridge vs HF max diff = {max_diff}"
+
+
+@contextmanager
+def patched_hf_softmax(edit_scores=None, edit_pattern=None, call=0):
+    """Record, and optionally edit, what HF's eager attention softmaxes.
+
+    Yields a list that collects the tensor each softmax call receives, in order. On call
+    number ``call``, ``edit_scores`` replaces that tensor and ``edit_pattern`` the result.
+    """
+    seen: list[torch.Tensor] = []
+    softmax = torch.nn.functional.softmax
+
+    def patched(scores, *args, **kwargs):
+        edited = len(seen) == call
+        if edited and edit_scores is not None:
+            scores = edit_scores(scores)
+        seen.append(scores.detach().clone())
+        pattern = softmax(scores, *args, **kwargs)
+        return edit_pattern(pattern) if edited and edit_pattern is not None else pattern
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(torch.nn.functional, "softmax", patched)
+        yield seen

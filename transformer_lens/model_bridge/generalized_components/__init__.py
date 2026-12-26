@@ -140,6 +140,9 @@ from transformer_lens.model_bridge.generalized_components.t5gemma_decoder_block 
 from transformer_lens.model_bridge.generalized_components.unembedding import (
     UnembeddingBridge,
 )
+from transformer_lens.model_bridge.generalized_components.vision_attention import (
+    VisionAttentionBridge,
+)
 from transformer_lens.model_bridge.generalized_components.vision_projection import (
     VisionProjectionBridge,
 )
@@ -208,6 +211,7 @@ __all__ = [
     "OpaqueBlockBridge",
     "SSMBlockBridge",
     "SSMMixerBridge",
+    "VisionAttentionBridge",
     "VisionProjectionBridge",
     "VisionEmbeddingsBridge",
     "VisionClassifierHeadBridge",

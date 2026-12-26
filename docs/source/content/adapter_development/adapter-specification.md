@@ -191,6 +191,7 @@ For models with non-standard weight layouts (e.g., combined QKV), define custom 
 | `PositionEmbeddingsAttentionBridge` | Attention that receives position embeddings (RoPE models) |
 | `JointQKVAttentionBridge` | Combined QKV single linear layer (GPT-2 style) |
 | `JointQKVPositionEmbeddingsAttentionBridge` | Combined QKV with position embeddings |
+| `VisionAttentionBridge` | Plain bidirectional attention of a vision encoder (ViT, SigLIP, DINOv2) |
 
 ### MLP
 

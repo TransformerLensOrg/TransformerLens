@@ -11,12 +11,12 @@ from packaging import version
 
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
-    AttentionBridge,
     BlockBridge,
     JointGateUpMLPBridge,
     LinearBridge,
     MLPBridge,
     NormalizationBridge,
+    VisionAttentionBridge,
 )
 from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
@@ -46,12 +46,10 @@ class _Dinov2BlockBridge(BlockBridge):
         return self.ls2.original_component.lambda1
 
 
-class _Dinov2AttentionBridge(AttentionBridge):
-    """Runs DINOv2's unmasked dot-product attention itself (HF's eager steps), so
-    hook_attn_scores holds the pre-softmax scores and edits to it or hook_pattern
-    reach the output."""
+class _Dinov2AttentionBridge(VisionAttentionBridge):
+    """DINOv2's attention, whose softmax HF leaves in the dtype of the scores."""
 
-    computes_attention_itself: bool = True
+    softmax_dtype: Optional[torch.dtype] = None
 
     def forward(
         self,
@@ -59,29 +57,18 @@ class _Dinov2AttentionBridge(AttentionBridge):
         attention_mask: Optional[torch.Tensor] = None,
         **kwargs: Any,
     ) -> Any:
-        attention: Any = self.original_component
-        # Before transformers 5.18 the projections sit on attention.attention / .output.
-        self_attention = attention if _FLAT_LAYOUT else attention.attention
-        hidden_states = self.hook_in(hidden_states)
-        heads = (*hidden_states.shape[:-1], self._get_n_heads(), -1)
-        q = self.q(hidden_states).reshape(heads).transpose(1, 2)
-        k = self.k(hidden_states).reshape(heads).transpose(1, 2)
-        v = self.v(hidden_states).reshape(heads).transpose(1, 2)
-        scores = torch.matmul(q, k.transpose(2, 3)) * self_attention.scaling
-        if attention_mask is not None:
-            scores = scores + attention_mask
-        scores = self.hook_attn_scores(scores)
-        pattern = torch.nn.functional.softmax(scores, dim=-1)
-        dropout = self_attention.attention_dropout if _FLAT_LAYOUT else self_attention.dropout_prob
-        pattern = torch.nn.functional.dropout(pattern, p=dropout, training=self_attention.training)
-        pattern = self.hook_pattern(pattern)
-        z = torch.matmul(pattern, v).transpose(1, 2).contiguous()
-        output = self.o(z.reshape(*hidden_states.shape[:-1], -1))
-        if not _FLAT_LAYOUT:
-            output = attention.output.dropout(output)
-        output = self.hook_out(output)
-        # From 5.18 Dinov2Layer unpacks (output, weights).
+        output, pattern = super().forward(hidden_states, attention_mask, **kwargs)
+        # From transformers 5.18 Dinov2Layer unpacks (output, weights).
         return (output, pattern) if _FLAT_LAYOUT else output
+
+    def _attend(
+        self, hidden_states: torch.Tensor, attention_mask: Optional[torch.Tensor] = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        output, pattern = super()._attend(hidden_states, attention_mask)
+        if not _FLAT_LAYOUT:
+            attention: Any = self.original_component
+            output = attention.output.dropout(output)
+        return output, pattern
 
 
 class Dinov2ArchitectureAdapter(ArchitectureAdapter):
@@ -155,6 +142,10 @@ class Dinov2ArchitectureAdapter(ArchitectureAdapter):
                     "attn": _Dinov2AttentionBridge(
                         name="attention",
                         config=self.cfg,
+                        # Before transformers 5.18 it sits on the nested self-attention.
+                        dropout_attr=(
+                            "attention_dropout" if _FLAT_LAYOUT else "attention.dropout_prob"
+                        ),
                         submodules=(
                             {
                                 "q": LinearBridge(name="q_proj"),
