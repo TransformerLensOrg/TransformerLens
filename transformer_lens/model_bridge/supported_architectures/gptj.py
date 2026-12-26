@@ -29,10 +29,18 @@ class _GPTJAttentionBridge(AttentionBridge):
 
     def set_original_component(self, original_component: torch.nn.Module) -> None:
         """Set the HF module and replace the method that turns Q, K and V into the output."""
+        from transformers.models.gptj.modeling_gptj import GPTJAttention
+
         super().set_original_component(original_component)
-        setattr(original_component, "_attn", self._attend)
+        if type(original_component).forward is GPTJAttention.forward:
+            setattr(original_component, "_attn", self._attend)
+        else:
+            # HF's FlashAttention class has its own forward, which never calls _attn.
+            self.computes_attention_itself = False
 
     def forward(self, hidden_states: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        if not self.computes_attention_itself:
+            return super().forward(hidden_states, *args, **kwargs)
         attention: Any = self.original_component
         output, pattern = attention(self.hook_in(hidden_states), *args, **kwargs)
         return self.hook_out(output), pattern

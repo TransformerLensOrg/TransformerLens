@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 import torch
 from transformers import GPTJConfig, GPTJForCausalLM
+from transformers.models.gptj import modeling_gptj
 from transformers.utils.output_capturing import maybe_install_capturing_hooks
 
 from tests.integration.model_bridge.helpers import patched_hf_softmax
@@ -205,3 +206,25 @@ class TestHooks:
         result = patching.get_act_patch_attn_head_pattern_all_pos(bridge, corrupted, cache, metric)
         assert result.shape == (N_LAYERS, N_HEADS)
         assert (result - metric(bridge(corrupted))).abs().max() > 1e-3
+
+    @torch.no_grad()
+    def test_flash_attention_still_refuses_pattern_patching(self, monkeypatch):
+        """HF's FlashAttention class never calls _attn, so an edit there cannot reach the output."""
+        clean, corrupted = TOKENS[:1], TOKENS[:1].flip(-1)
+        _, eager_cache = _bridge(_model(4).eval()).run_with_cache(clean)
+        # HF's own Flash class, with a stand-in for the GPU kernel: loading it needs flash-attn.
+        monkeypatch.setitem(
+            modeling_gptj.GPTJ_ATTENTION_CLASSES, "eager", modeling_gptj.GPTJFlashAttention2
+        )
+        monkeypatch.setattr(
+            modeling_gptj, "_flash_attention_forward", lambda q, k, v, *a, **kw: v, raising=False
+        )
+        flash = _bridge(_model(4).eval())
+
+        hook = (f"{SITES[0]}.hook_pattern", lambda pattern, hook: torch.zeros_like(pattern))
+        with pytest.warns(UserWarning, match="edit is discarded"):
+            flash.run_with_hooks(corrupted, fwd_hooks=[hook])
+        with pytest.raises(ValueError, match="attention pattern cannot be patched"):
+            patching.get_act_patch_attn_head_pattern_all_pos(
+                flash, corrupted, eager_cache, lambda logits: logits[0, -1, 0]
+            )
