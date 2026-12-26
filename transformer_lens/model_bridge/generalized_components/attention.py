@@ -190,11 +190,14 @@ class AttentionBridge(GeneralizedComponent):
             self._layer_idx = int(layer_idx_raw)
 
     def _share_forward_hooks(self, hf_attention: torch.nn.Module) -> None:
-        """Fire the HF module's forward hooks when this bridge runs.
+        """Fire the HF module's forward hooks and pre-hooks when this bridge runs.
 
         For bridges whose forward never calls that module, so its hooks would never fire.
-        transformers records output_attentions with one.
+        transformers records output_attentions with one. Pre-hooks are shared too because a
+        forward hook may rely on its pre-hook having run, as a timer's does.
         """
+        self._forward_pre_hooks = hf_attention._forward_pre_hooks
+        self._forward_pre_hooks_with_kwargs = hf_attention._forward_pre_hooks_with_kwargs
         self._forward_hooks = hf_attention._forward_hooks
         self._forward_hooks_with_kwargs = hf_attention._forward_hooks_with_kwargs
         self._forward_hooks_always_called = hf_attention._forward_hooks_always_called

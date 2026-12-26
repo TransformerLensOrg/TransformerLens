@@ -107,6 +107,27 @@ def test_output_attentions_and_hidden_states_match_unbridged(model_type):
         torch.testing.assert_close(got, want)
 
 
+@pytest.mark.parametrize("model_type", ["llama", "gpt2", "gpt_neox", "deepseek_v3"])
+def test_paired_hooks_on_a_preloaded_attention_module_both_fire(model_type):
+    """As in a profiler, whose forward hook pops the start time its pre-hook pushed."""
+    hf_model = _hf_model(model_type)
+    started: list[int] = []
+    timed: list[int] = []
+    for name, module in hf_model.named_modules():
+        if name.rpartition(".")[2] in ("self_attn", "attn", "attention"):
+            module.register_forward_pre_hook(lambda *_: started.append(1))
+            module.register_forward_hook(lambda *_: timed.append(started.pop()))
+    bridge = TransformerBridge.boot_transformers(
+        "tiny-random", hf_model=hf_model, tokenizer=_tokenizer(), device="cpu"
+    )
+
+    with torch.no_grad():
+        bridge(TOKENS, output_attentions=False)
+
+    assert len(timed) == N_LAYERS
+    assert not started
+
+
 def _boot_by_name(model_type, path, **kwargs):
     """Boot from a saved checkpoint, which loads the config with output_attentions on."""
     _hf_model(model_type).save_pretrained(path)
