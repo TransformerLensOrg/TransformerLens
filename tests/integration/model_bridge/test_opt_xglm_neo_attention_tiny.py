@@ -14,10 +14,11 @@ from transformers import (
     XGLMConfig,
     XGLMForCausalLM,
 )
+from transformers.models.gpt_neo.modeling_gpt_neo import GPTNeoFlashAttention2
 from transformers.utils.output_capturing import maybe_install_capturing_hooks
 
 from tests.integration.model_bridge.helpers import patched_hf_softmax
-from transformer_lens import patching
+from transformer_lens import ActivationCache, patching
 from transformer_lens.model_bridge.sources import build_bridge_from_module
 
 N_LAYERS = 2
@@ -141,16 +142,16 @@ class TestForwardEquivalence:
         assert logits.isfinite().all()
         _assert_matches(logits, _logits(reference, inputs))
 
-    def test_sdpa_masks_are_understood(self, reference, inputs):
-        """A module wrapped with sdpa passes boolean masks, or none for a causal decoder."""
+    @pytest.mark.parametrize("backend", ["sdpa", "flash_attention_2"])
+    def test_other_backends_get_eager_attention(self, reference, inputs, backend):
+        """Their masks are boolean, 2D under FlashAttention, or missing."""
         if not isinstance(reference, OPTForCausalLM):
-            pytest.skip("HF has no sdpa attention for XGLM and GPT-Neo")
-        reference = copy.deepcopy(reference)
-        reference.set_attn_implementation("sdpa")
-        logits = _logits(_bridge(reference).original_model, inputs)
-        # A padded query sees nothing, which sdpa and eager handle differently.
-        visible = inputs.get("attention_mask", torch.ones_like(TOKENS)).bool()
-        _assert_matches(logits[visible], _logits(reference, inputs)[visible])
+            pytest.skip("HF picks no backend at run time for XGLM and GPT-Neo")
+        model = copy.deepcopy(reference)
+        # HF's own setter refuses FlashAttention without its package.
+        model.config._attn_implementation = backend
+        logits = _logits(_bridge(model).original_model, inputs)
+        _assert_matches(logits, _logits(reference, inputs))
 
     def test_training_mode_applies_hfs_attention_dropout(self, reference):
         reference = copy.deepcopy(reference)
@@ -247,3 +248,14 @@ class TestHooks:
         result = patching.get_act_patch_attn_head_pattern_all_pos(bridge, corrupted, cache, metric)
         assert result.shape == (N_LAYERS, N_HEADS)
         assert (result - metric(bridge(corrupted))).abs().max() > 1e-3
+
+    def test_pattern_patching_is_refused_for_gpt_neo_flash_attention(self):
+        """HF's FlashAttention class computes the attention itself, so the hooks never fire."""
+        model = MODELS["gpt-neo"]().eval()
+        for block in model.transformer.h:
+            # Building the class needs the flash-attn package; the refusal comes before it runs.
+            block.attn.attention.__class__ = GPTNeoFlashAttention2
+        bridge = _bridge(model)
+        cache = ActivationCache({}, bridge)
+        with pytest.raises(ValueError, match="cannot be patched"):
+            patching.get_act_patch_attn_head_pattern_all_pos(bridge, TOKENS, cache, torch.sum)

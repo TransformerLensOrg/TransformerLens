@@ -33,8 +33,14 @@ class _GPTNeoAttentionBridge(AttentionBridge):
 
     def set_original_component(self, original_component: torch.nn.Module) -> None:
         """Set the HF module and replace the method that turns Q, K and V into the output."""
+        from transformers.models.gpt_neo.modeling_gpt_neo import GPTNeoSelfAttention
+
         super().set_original_component(original_component)
-        setattr(original_component, "_attn", self._attend)
+        if type(original_component).forward is GPTNeoSelfAttention.forward:
+            setattr(original_component, "_attn", self._attend)
+        else:
+            # HF's FlashAttention class has its own forward, which never calls _attn.
+            self.computes_attention_itself = False
 
     def forward(self, hidden_states: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         attention: Any = self.original_component

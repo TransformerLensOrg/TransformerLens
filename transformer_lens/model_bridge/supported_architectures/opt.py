@@ -201,6 +201,8 @@ class OptArchitectureAdapter(ArchitectureAdapter):
         self.cfg.final_rms = False
         self.cfg.gated_mlp = False
         self.cfg.attn_only = False
+        # The bridge computes eager attention itself, so HF must build eager's masks.
+        self.cfg.attn_implementation = "eager"
 
         # OPT models were trained with BOS tokens (inherits default_prepend_bos = True)
 
