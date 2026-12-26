@@ -115,6 +115,8 @@ class TestRobertaComponentMapping:
         blocks = adapter.component_mapping["blocks"]
         assert blocks.hook_aliases["hook_mlp_in"] == "mlp.in.hook_in"
         assert blocks.hook_aliases["hook_mlp_out"] == "mlp.out.hook_out"
+        assert blocks.hook_aliases["hook_attn_out"] == "attn.o.hook_out"
+        assert blocks.hook_aliases["hook_resid_mid"] == "ln1.hook_out"
 
 
 class TestRobertaAdapterConfig:

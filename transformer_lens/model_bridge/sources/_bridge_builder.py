@@ -50,6 +50,8 @@ _HF_PASSTHROUGH_ATTRS = [
     "decoder_ffn_dim",
     # Marian
     "scale_embedding",
+    # HuBERT / Wav2Vec2 (pre-LN or post-LN)
+    "do_stable_layer_norm",
     # Granite
     "position_embedding_type",
     "logits_scaling",
@@ -396,6 +398,11 @@ def build_bridge_from_module(
         if model_name != "external" or not getattr(bridge_config, "model_name", None):
             bridge_config.model_name = model_name
         bridge_config.dtype = dtype
+        # HuBERT / Wav2Vec2 adapters pick pre-LN or post-LN from this field as they are built.
+        if not hasattr(bridge_config, "do_stable_layer_norm"):
+            stable = getattr(getattr(model, "config", None), "do_stable_layer_norm", None)
+            if stable is not None:
+                setattr(bridge_config, "do_stable_layer_norm", stable)
     else:
         bridge_config = build_bridge_config_from_hf(hf_config, architecture, model_name, dtype)
 

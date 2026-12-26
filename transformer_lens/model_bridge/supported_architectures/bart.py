@@ -31,7 +31,7 @@ class BartFamilyArchitectureAdapter(ArchitectureAdapter):
     # layernorm_embedding after the token+position embeds (BART, MBart).
     has_layernorm_embedding: bool = False
     # Trailing per-stack layer_norm — the pre-LN members (MBart, Pegasus,
-    # Blenderbot, M2M100, Whisper).
+    # Blenderbot, M2M100, Whisper). The post-LN members (BART, LED, Marian) have none.
     has_final_stack_norm: bool = False
     # Output projection; Whisper names it proj_out.
     unembed_name: str = "lm_head"
@@ -121,12 +121,17 @@ class BartFamilyArchitectureAdapter(ArchitectureAdapter):
             },
         )
 
+    def _resid_mid_alias(self) -> Dict[str, str]:
+        """Post-LN: ln2 follows the next sublayer, which reads ln1's output instead."""
+        return {} if self.has_final_stack_norm else {"hook_resid_mid": "ln1.hook_out"}
+
     def _encoder_block(self) -> BlockBridge:
         return BlockBridge(
             name="model.encoder.layers",
             hook_alias_overrides={
                 "hook_mlp_in": "mlp.in.hook_in",
                 "hook_mlp_out": "mlp.out.hook_out",
+                **self._resid_mid_alias(),
             },
             submodules={
                 "attn": self._encoder_attention(),
@@ -147,6 +152,7 @@ class BartFamilyArchitectureAdapter(ArchitectureAdapter):
                 "hook_v_input": "self_attn.hook_v_input",
                 "hook_mlp_in": "mlp.in.hook_in",
                 "hook_mlp_out": "mlp.out.hook_out",
+                **self._resid_mid_alias(),
             },
             submodules={
                 "self_attn": self._attention("self_attn"),

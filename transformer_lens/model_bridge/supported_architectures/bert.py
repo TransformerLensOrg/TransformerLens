@@ -106,6 +106,13 @@ class BertArchitectureAdapter(ArchitectureAdapter):
                 hook_alias_overrides={
                     "hook_mlp_out": "mlp.out.hook_out",
                     "hook_mlp_in": "mlp.in.hook_in",
+                    # HF's attention module adds the residual and applies ln1 itself, so
+                    # attn.hook_out is the whole stream; its output dense is attention's
+                    # own contribution.
+                    "hook_attn_out": "attn.o.hook_out",
+                    # Post-norm: ln2.hook_in is the sum after the MLP. The MLP and the
+                    # residual add both read ln1's output.
+                    "hook_resid_mid": "ln1.hook_out",
                 },
                 submodules={
                     "ln1": NormalizationBridge(
