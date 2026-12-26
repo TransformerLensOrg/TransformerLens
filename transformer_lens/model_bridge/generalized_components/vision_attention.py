@@ -76,7 +76,7 @@ class VisionAttentionBridge(AttentionBridge):
         scores = torch.matmul(q, k.transpose(2, 3)) * q.shape[-1] ** -0.5
         scores = self._apply_reconstruct_attention_mask(scores, attention_mask, seq_len=k.shape[-2])
         scores = self.hook_attn_scores(scores)
-        pattern = self._masked_softmax(scores, dtype=self.softmax_dtype).to(q.dtype)
+        pattern = self._masked_softmax(scores, self.softmax_dtype, attention_mask).to(q.dtype)
         pattern = torch.nn.functional.dropout(
             pattern,
             p=attrgetter(self.dropout_attr)(hf_attention),
