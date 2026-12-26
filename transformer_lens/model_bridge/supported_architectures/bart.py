@@ -84,7 +84,9 @@ class _BartAttentionBridge(AttentionBridge):
         )
         scores = self.hook_attn_scores(scores)
         pattern = torch.nn.functional.dropout(
-            self._masked_softmax(scores), p=attention.dropout, training=attention.training
+            self._masked_softmax(scores, attention_mask=attention_mask),
+            p=attention.dropout,
+            training=attention.training,
         )
         pattern = self.hook_pattern(pattern)
         z = torch.matmul(pattern, v).transpose(1, 2).contiguous()

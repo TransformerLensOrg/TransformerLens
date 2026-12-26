@@ -169,6 +169,38 @@ class TestBartAttentionForwardEquivalence:
         output = _logits(_bridge(reference).original_model, masks)
         torch.testing.assert_close(output, _logits(reference, masks))
 
+    @pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+    @pytest.mark.parametrize(
+        "site, masks, n_blind",
+        [
+            (
+                "self_attn",
+                {"decoder_attention_mask": torch.tensor([[1, 1, 1, 1, 1], [0, 0, 1, 1, 1]])},
+                2,
+            ),
+            ("cross_attn", {"attention_mask": torch.tensor([[1] * 6, [0] * 6])}, 5),
+        ],
+        ids=["left-padded-decoder", "whole-source-hidden"],
+    )
+    def test_fully_masked_queries_match_hf(
+        self, reference, attn_implementation, site, masks, n_blind
+    ):
+        """For a query that may see no key, HF's eager attention averages the values; sdpa gives 0."""
+        if attn_implementation == "sdpa" and isinstance(reference, LEDForConditionalGeneration):
+            pytest.skip("HF has no sdpa attention for LED")
+        if site == "cross_attn" and isinstance(reference, WhisperForConditionalGeneration):
+            pytest.skip("Whisper does not mask the audio in cross-attention")
+        reference = copy.deepcopy(reference)
+        reference.set_attn_implementation(attn_implementation)
+        bridge = _bridge(reference)
+        patterns = []
+        hook = (f"decoder_blocks.0.{site}.hook_pattern", lambda p, hook: patterns.append(p))
+        with bridge.hooks(fwd_hooks=[hook]):
+            output = _logits(bridge.original_model, masks)
+        torch.testing.assert_close(output, _logits(reference, masks))
+        blind = patterns[0][1, :, :n_blind].sum(dim=-1)
+        torch.testing.assert_close(blind, torch.full_like(blind, attn_implementation == "eager"))
+
     def test_training_mode_applies_hfs_attention_dropout(self, reference):
         reference = copy.deepcopy(reference)
         bridge = _bridge(reference)
