@@ -2,6 +2,7 @@
 
 import copy
 import warnings
+from contextlib import suppress
 from typing import Any, Callable
 
 import pytest
@@ -146,6 +147,19 @@ class TestForwardEquivalence:
         output = _logits(_bridge(reference).original_model, masks)
         torch.testing.assert_close(output, _logits(reference, masks))
 
+    @pytest.mark.parametrize("implementation", ["eager", "sdpa"])
+    def test_an_example_with_every_encoder_token_masked(self, reference, implementation):
+        """HF masks T5 with a finite minimum, under sdpa too, so the weights are uniform, not 0."""
+        reference = copy.deepcopy(reference)
+        # Where a model has no sdpa attention, HF raises or only warns and stays on eager.
+        with suppress(ValueError):
+            reference.set_attn_implementation(implementation)
+        if reference.config._attn_implementation != implementation:
+            pytest.skip("this transformers version has no sdpa attention for this model")
+        masks = {"attention_mask": torch.tensor([[1, 1, 1, 1, 0, 0], [0, 0, 0, 0, 0, 0]])}
+        output = _logits(_bridge(reference).original_model, masks)
+        torch.testing.assert_close(output, _logits(reference, masks))
+
     def test_training_mode_applies_hfs_attention_dropout(self, reference):
         reference = copy.deepcopy(reference)
         for module in reference.modules():
@@ -230,7 +244,10 @@ def test_the_layout_since_transformers_5_15(causal, mask_kind):
         attention.is_causal = mask_kind == "none"
     if mask_kind != "none":
         visible[1, :, :, 4] = False
-    additive = torch.zeros(visible.shape, dtype=torch.float64).masked_fill(~visible, -torch.inf)
+        # A query that sees nothing: HF's finite mask value gives it uniform weights, not 0.
+        visible[1, :, 2] = False
+    additive = torch.zeros(visible.shape, dtype=torch.float64)
+    additive = additive.masked_fill(~visible, torch.finfo(torch.float64).min)
     with torch.no_grad():
         expected = attention(hidden_states, mask=additive)
 
