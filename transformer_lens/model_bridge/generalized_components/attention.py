@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional, Tuple
 import einops
 import torch
 from torch.nn.modules import module as module_hooks
+from transformers import EncoderDecoderCache
 from transformers.pytorch_utils import Conv1D
 
 logger = logging.getLogger(__name__)
@@ -508,6 +509,37 @@ class AttentionBridge(GeneralizedComponent):
         k, v = past_key_values.update(k, v, layer_idx + cycle_offset)
         return k, v
 
+    def _project_kv(
+        self,
+        hidden_states: torch.Tensor,
+        key_value_states: Optional[torch.Tensor] = None,
+        cache: Any = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """K and V as [batch, heads, pos, d_head] for a self- or cross-attention.
+
+        Cross-attention projects the encoder's states once and then reads them from the
+        ``EncoderDecoderCache``, as HF does.
+        """
+        is_cross_attention = key_value_states is not None
+        layer_idx: Any = self._layer_idx
+        layer_cache = cache
+        if isinstance(cache, EncoderDecoderCache):
+            layer_cache = (
+                cache.cross_attention_cache if is_cross_attention else cache.self_attention_cache
+            )
+            if is_cross_attention and cache.is_updated.get(layer_idx):
+                cached: Any = layer_cache.layers[layer_idx]
+                return cached.keys, cached.values
+        states = hidden_states if key_value_states is None else key_value_states
+        heads = (*states.shape[:-1], self._get_n_heads(), -1)
+        k = self.k(states).reshape(heads).transpose(1, 2)
+        v = self.v(states).reshape(heads).transpose(1, 2)
+        if layer_cache is not None:
+            k, v = self._update_kv_cache(k, v, past_key_values=layer_cache)
+            if is_cross_attention and isinstance(cache, EncoderDecoderCache):
+                cache.is_updated[layer_idx] = True
+        return k, v
+
     def _reshape_qkv_to_heads(
         self,
         q: torch.Tensor,
@@ -599,7 +631,10 @@ class AttentionBridge(GeneralizedComponent):
         return attn_weights
 
     def _masked_softmax(
-        self, attn_scores: torch.Tensor, dtype: torch.dtype | None = None
+        self,
+        attn_scores: torch.Tensor,
+        dtype: torch.dtype | None = None,
+        attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Softmax over keys that zeroes fully masked rows in compatibility mode.
 
@@ -607,10 +642,17 @@ class AttentionBridge(GeneralizedComponent):
         the leading pads of a left-padded row) softmaxes to NaN. Zeroing that NaN
         afterwards only fixes the forward: softmax's backward still multiplies by
         the NaN output and leaks it into Q/K and the residual stream.
+
+        Given HF's ``attention_mask``, zeroes them outside compatibility mode too when the
+        mask is one HF hands to sdpa (boolean, or -inf), which returns zero for such a query.
         """
-        if not self.compatibility_mode:
+        if not self.compatibility_mode and attention_mask is None:
             return torch.nn.functional.softmax(attn_scores, dim=-1, dtype=dtype)
         fully_masked = torch.isneginf(attn_scores).all(dim=-1, keepdim=True)
+        if attention_mask is not None and attention_mask.dtype == torch.bool:
+            q_len, kv_len = attn_scores.shape[-2:]
+            visible = attention_mask[..., -q_len:, :kv_len].any(dim=-1, keepdim=True)
+            fully_masked = fully_masked | ~visible
         pattern = torch.nn.functional.softmax(
             attn_scores.masked_fill(fully_masked, 0.0), dim=-1, dtype=dtype
         )

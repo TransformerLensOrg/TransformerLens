@@ -1,7 +1,9 @@
 """BART adapter and the shared BART-family encoder-decoder base (BART, Marian,
 MBart, Pegasus, Blenderbot, M2M100/NLLB, Whisper); per-member differences are declarative."""
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
+
+import torch
 
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
@@ -17,6 +19,78 @@ from transformer_lens.model_bridge.generalized_components import (
 from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
 )
+
+
+class _BartAttentionBridge(AttentionBridge):
+    """Runs the eager steps of HF's BartAttention itself, so hook_attn_scores holds the
+    pre-softmax scores and edits to it or hook_pattern reach the output.
+
+    Covers encoder and decoder self-attention and cross-attention, with their caches.
+    """
+
+    computes_attention_itself: bool = True
+
+    def __init__(self, *args: Any, scales_queries: bool = False, **kwargs: Any):
+        """Initialize the attention bridge.
+
+        Args:
+            *args: As for AttentionBridge
+            scales_queries: Scale the queries rather than the scores, which rounds
+                differently. Follows the wrapped HF module.
+            **kwargs: As for AttentionBridge
+        """
+        super().__init__(*args, **kwargs)
+        self.scales_queries = scales_queries
+
+    def set_original_component(self, original_component: torch.nn.Module) -> None:
+        """Set the HF module and replace its forward.
+
+        Running the attention as the module's own forward keeps the forward hooks on it
+        firing, which HF records output_attentions with.
+        """
+        # Under sdpa HF passes a causal decoder no mask and relies on this flag. Set it before
+        # wrapping: afterwards the assignment would go to the HF module.
+        self.is_causal = getattr(original_component, "is_causal", False)
+        super().set_original_component(original_component)
+        setattr(original_component, "forward", self._attend)
+
+    def forward(self, hidden_states: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        attention: Any = self.original_component
+        output, *rest = attention(self.hook_in(hidden_states), *args, **kwargs)
+        return self.hook_out(output), *rest
+
+    def _attend(
+        self,
+        hidden_states: torch.Tensor,
+        key_value_states: Optional[torch.Tensor] = None,
+        past_key_values: Any = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> tuple[Any, ...]:
+        """HF's eager attention, returning the projected output and the pattern."""
+        attention: Any = self.original_component
+        scaling = attention.scaling
+        q = self.q(hidden_states)
+        if self.scales_queries:
+            q = q * scaling
+        q = q.reshape(*hidden_states.shape[:-1], self._get_n_heads(), -1).transpose(1, 2)
+        cache = self._kv_cache_from_kwargs({"past_key_values": past_key_values, **kwargs})
+        k, v = self._project_kv(hidden_states, key_value_states, cache)
+        scores = torch.matmul(q, k.transpose(2, 3))
+        if not self.scales_queries:
+            scores = scores * scaling
+        scores = self._apply_reconstruct_attention_mask(
+            scores, attention_mask, seq_len=k.shape[-2], q_seq_len=q.shape[-2]
+        )
+        scores = self.hook_attn_scores(scores)
+        pattern = torch.nn.functional.dropout(
+            self._masked_softmax(scores, attention_mask=attention_mask),
+            p=attention.dropout,
+            training=attention.training,
+        )
+        pattern = self.hook_pattern(pattern)
+        z = torch.matmul(pattern, v).transpose(1, 2).contiguous()
+        return self.o(z.reshape(*hidden_states.shape[:-1], -1)), pattern
 
 
 class BartFamilyArchitectureAdapter(ArchitectureAdapter):
@@ -35,6 +109,9 @@ class BartFamilyArchitectureAdapter(ArchitectureAdapter):
     has_final_stack_norm: bool = False
     # Output projection; Whisper names it proj_out.
     unembed_name: str = "lm_head"
+    # HF scales the queries instead of the scores (Whisper, LED).
+    attention_scales_queries: bool = False
+    attention_bridge_cls: type[_BartAttentionBridge] = _BartAttentionBridge
 
     def __init__(self, cfg: Any) -> None:
         """Validate the config, set family flags, and build the mapping."""
@@ -90,7 +167,7 @@ class BartFamilyArchitectureAdapter(ArchitectureAdapter):
         return NormalizationBridge(name=name, config=self.cfg, use_native_layernorm_autograd=True)
 
     def _attention(self, name: str, *, is_cross_attention: bool = False) -> AttentionBridge:
-        return AttentionBridge(
+        return self.attention_bridge_cls(
             name=name,
             config=self.cfg,
             submodules={
@@ -100,6 +177,7 @@ class BartFamilyArchitectureAdapter(ArchitectureAdapter):
                 "o": LinearBridge(name="out_proj"),
             },
             is_cross_attention=is_cross_attention,
+            scales_queries=self.attention_scales_queries,
         )
 
     def _encoder_attention(self) -> AttentionBridge:
@@ -191,8 +269,6 @@ class BartFamilyArchitectureAdapter(ArchitectureAdapter):
         Moving it into the bias UnembeddingBridge injects is numerically
         identity; zeroing the buffer keeps the (re-run) fold idempotent.
         """
-        import torch
-
         model = getattr(bridge, "original_model", None)
         buf = getattr(model, "final_logits_bias", None)
         lm_head = getattr(model, "lm_head", None)
