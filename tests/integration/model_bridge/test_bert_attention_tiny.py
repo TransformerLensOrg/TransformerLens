@@ -178,6 +178,24 @@ class TestBertAttentionForwardEquivalence:
             expected = reference(TOKENS, attention_mask=attention_mask).logits
         torch.testing.assert_close(output, expected)
 
+    @pytest.mark.parametrize("attn_implementation", ["eager", "sdpa"])
+    def test_queries_that_may_see_no_key_match_hf(self, reference, attn_implementation):
+        """HF's eager attention averages the values for such a query; its sdpa gives 0."""
+        reference = copy.deepcopy(reference)
+        reference.set_attn_implementation(attn_implementation)
+        inputs = dict(
+            # Left padding hides every key from a decoder's leading pads, full padding from any query.
+            attention_mask=torch.tensor([[0, 0, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0]]),
+            # The bridge would otherwise number a left-padded row from its first real token.
+            position_ids=torch.arange(6).expand(2, 6),
+        )
+        with torch.no_grad():
+            output, cache = _bridge(reference).run_with_cache(TOKENS, **inputs)
+            expected = reference(TOKENS, **inputs).logits
+        torch.testing.assert_close(output, expected)
+        masked = cache[PATTERN][1].sum(dim=-1)
+        torch.testing.assert_close(masked, torch.full_like(masked, attn_implementation == "eager"))
+
     @pytest.mark.parametrize("add_cross_attention", [False, True])
     def test_a_decoder_fills_and_reads_its_cache(self, add_cross_attention):
         torch.manual_seed(0)

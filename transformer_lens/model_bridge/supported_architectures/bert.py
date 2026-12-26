@@ -79,7 +79,8 @@ class _BertAttentionBridge(AttentionBridge):
             scores, attention_mask, seq_len=k.shape[-2], q_seq_len=q.shape[-2]
         )
         scores = self.hook_attn_scores(scores)
-        pattern = self.hook_pattern(attention.self.dropout(self._masked_softmax(scores)))
+        pattern = self._masked_softmax(scores, attention_mask=attention_mask)
+        pattern = self.hook_pattern(attention.self.dropout(pattern))
         z = torch.matmul(pattern, v).transpose(1, 2).contiguous()
         return z.reshape(*hidden_states.shape[:-1], -1), pattern
 
