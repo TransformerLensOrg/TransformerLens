@@ -11,12 +11,12 @@ from transformer_lens.conversion_utils.param_processing_conversion import (
 )
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
-    AttentionBridge,
     BlockBridge,
     LinearBridge,
     MLPBridge,
     NormalizationBridge,
     UnembeddingBridge,
+    VisionAttentionBridge,
 )
 from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
@@ -90,7 +90,7 @@ class ASTArchitectureAdapter(ArchitectureAdapter):
                 submodules={
                     "ln1": NormalizationBridge(name="layernorm_before", config=self.cfg),
                     "ln2": NormalizationBridge(name="layernorm_after", config=self.cfg),
-                    "attn": AttentionBridge(
+                    "attn": VisionAttentionBridge(
                         name="attention",
                         config=self.cfg,
                         submodules={
