@@ -12,8 +12,6 @@ Tests cover:
   same output as the earlier layout (embed_positions, scale_attn)
 """
 
-from unittest.mock import MagicMock
-
 import pytest
 import torch
 
@@ -66,7 +64,7 @@ def _make_original_attention(
     ).float()
     embed_positions = torch.cat((torch.sin(sinusoid_inp), torch.cos(sinusoid_inp)), dim=1)
 
-    attn = MagicMock(spec=torch.nn.Module)
+    attn = torch.nn.Module()
     attn.embed_positions = embed_positions
     attn.rotary_dim = rotary_dim
     attn.scale_attn = float(head_dim) ** 0.5

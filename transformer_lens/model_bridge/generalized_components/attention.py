@@ -189,6 +189,19 @@ class AttentionBridge(GeneralizedComponent):
         if layer_idx_raw is not None:
             self._layer_idx = int(layer_idx_raw)
 
+    def _share_forward_hooks(self, hf_attention: torch.nn.Module) -> None:
+        """Fire the HF module's forward hooks and pre-hooks when this bridge runs.
+
+        For bridges whose forward never calls that module, so its hooks would never fire.
+        transformers records output_attentions with one. Pre-hooks are shared too because a
+        forward hook may rely on its pre-hook having run, as a timer's does.
+        """
+        self._forward_pre_hooks = hf_attention._forward_pre_hooks
+        self._forward_pre_hooks_with_kwargs = hf_attention._forward_pre_hooks_with_kwargs
+        self._forward_hooks = hf_attention._forward_hooks
+        self._forward_hooks_with_kwargs = hf_attention._forward_hooks_with_kwargs
+        self._forward_hooks_always_called = hf_attention._forward_hooks_always_called
+
     def _apply_ln1_per_head(self, x: torch.Tensor) -> torch.Tensor:
         """Apply ln1 to [B, S, H, D] with H folded into the batch. Identity if ln1 unwired.
 
@@ -1274,3 +1287,19 @@ class AttentionBridge(GeneralizedComponent):
     def b_O(self) -> Optional[torch.Tensor]:
         """Get b_O bias from linear bridge."""
         return self.o.bias
+
+
+def needs_hf_attentions(hf_model: torch.nn.Module) -> bool:
+    """Whether the bridge's attention hooks rely on asking HF for ``output_attentions``.
+
+    They don't where the bridge computes attention itself. Asking anyway makes HF hold every
+    layer's pattern until the forward ends, so only ask if a module the bridge wraps in the same
+    model returns its weights on request. Models with no such bridge are always asked.
+    """
+    bridges = [module for module in hf_model.modules() if isinstance(module, AttentionBridge)]
+    if not any(bridge.computes_attention_itself for bridge in bridges):
+        return True
+    return any(
+        not bridge.computes_attention_itself and bridge._output_attentions_is_optional()
+        for bridge in bridges
+    )
