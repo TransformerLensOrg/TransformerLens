@@ -42,11 +42,11 @@ from transformer_lens.model_bridge.architecture_adapter import (
     ResidualLayout,
 )
 from transformer_lens.model_bridge.generalized_components import (
-    AttentionBridge,
     BlockBridge,
     LinearBridge,
     MLPBridge,
     NormalizationBridge,
+    VisionAttentionBridge,
 )
 from transformer_lens.model_bridge.generalized_components.vision_classifier_head import (
     VisionClassifierHeadBridge,
@@ -138,7 +138,7 @@ class ViTArchitectureAdapter(ArchitectureAdapter):
                         config=self.cfg,
                         use_native_layernorm_autograd=True,
                     ),
-                    "attn": AttentionBridge(
+                    "attn": VisionAttentionBridge(
                         name="attention",
                         config=self.cfg,
                         submodules={
