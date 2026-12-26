@@ -26,7 +26,8 @@ def lm_cross_entropy_loss(
         logits (torch.Tensor): Logits. Shape [batch, pos, d_vocab]
         tokens (torch.Tensor[int64]): Input tokens. Shape [batch, pos]
         attention_mask (torch.Tensor[int64 or bool], optional): Attention mask. Shape [batch, pos].
-            Used to mask out padding tokens. Defaults to None.
+            A prediction is ignored if either token in the pair is masked. Ignored predictions
+            contribute zero gradient to their logits, even for non-finite logits. Defaults to None.
         per_token (bool, optional): If True, return one loss per next-token prediction with
             shape ``[batch, seq - 1]``. By default, return the mean over valid predictions.
 
@@ -34,12 +35,7 @@ def lm_cross_entropy_loss(
         The per-token losses or their mean. The mean is computed and returned in at least
         float32 (float32 for half-precision logits), since a float16 sum can overflow.
     """
-    log_probs = F.log_softmax(logits, dim=-1)
-    # Use torch.gather to find the log probs of the correct tokens
-    # Offsets needed because we're predicting the NEXT token (this means the final logit is meaningless)
-    # None and [..., 0] needed because the tensor used in gather must have the same rank.
-    predicted_log_probs = log_probs[..., :-1, :].gather(dim=-1, index=tokens[..., 1:, None])[..., 0]
-
+    next_token_mask = None
     if attention_mask is not None:
         assert attention_mask.shape == tokens.shape, (
             "attention_mask must have the same shape as tokens, "
@@ -48,10 +44,25 @@ def lm_cross_entropy_loss(
         # Ignore token positions which are masked out or where the next token is masked out
         # (generally padding tokens)
         next_token_mask = torch.logical_and(attention_mask[:, :-1], attention_mask[:, 1:])
-        predicted_log_probs = predicted_log_probs.masked_fill(~next_token_mask, 0.0)
         n_tokens = next_token_mask.sum().item()
     else:
-        n_tokens = predicted_log_probs.numel()
+        n_tokens = tokens[..., 1:].numel()
+
+    # log_softmax backward uses the saved output even for zero upstream gradients.
+    # Exclude unused rows first so NaNs there cannot leak into the logits' gradients.
+    if torch.is_grad_enabled() and logits.requires_grad:
+        prediction_logits = logits[..., :-1, :]
+        if next_token_mask is not None and n_tokens < next_token_mask.numel():
+            prediction_logits = prediction_logits.masked_fill(~next_token_mask[..., None], 0.0)
+        log_probs = F.log_softmax(prediction_logits, dim=-1)
+    else:
+        # Avoid materializing a sliced or masked copy of the logits during inference.
+        log_probs = F.log_softmax(logits, dim=-1)[..., :-1, :]
+
+    # Each row predicts the next token. Masked rows contribute zero loss.
+    predicted_log_probs = log_probs.gather(dim=-1, index=tokens[..., 1:, None])[..., 0]
+    if next_token_mask is not None:
+        predicted_log_probs = predicted_log_probs.masked_fill(~next_token_mask, 0.0)
     if per_token:
         return -predicted_log_probs
     # The sum can overflow in float16 even when the mean fits.
