@@ -138,12 +138,24 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
             "unembed": UnembeddingBridge(name="backbone.output_layer.linear"),
         }
 
-    def _requires_cpu_safe_attention_backend(self) -> bool:
+    def _requires_cpu_safe_attention_backend(self, model_kwargs: dict | None = None) -> bool:
         """Return whether this load must avoid BD3LM's CUDA-only flex mask path."""
         selected_device = getattr(self.cfg, "device", None)
-        return not torch.cuda.is_available() or (
+        if not torch.cuda.is_available() or (
             selected_device is not None and str(selected_device).lower().startswith("cpu")
-        )
+        ):
+            return True
+
+        device_map = (model_kwargs or {}).get("device_map")
+        cpu_offload_targets = {"cpu", "disk"}
+        if isinstance(device_map, str):
+            return device_map.strip().lower() in cpu_offload_targets
+        if isinstance(device_map, dict):
+            return any(
+                isinstance(target, str) and target.strip().lower() in cpu_offload_targets
+                for target in device_map.values()
+            )
+        return False
 
     def prepare_loading(self, model_name: str, model_kwargs: dict) -> None:
         """Prepare BD3LM's config and dynamic class before from_pretrained runs.
@@ -156,7 +168,7 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
         Modeling code also has a custom __getattr__ that fails to delegate back
         to PreTrainedModel, raising AttributeError on all_tied_weights_keys.
         """
-        if self._requires_cpu_safe_attention_backend():
+        if self._requires_cpu_safe_attention_backend(model_kwargs):
             hf_config = model_kwargs.get("config")
             if hf_config is not None:
                 setattr(hf_config, "attn_backend", "sdpa")

@@ -307,18 +307,22 @@ class TestBD3LMArchitectureAdapterSetup:
     """Tests the architecture setup and monkeypatches."""
 
     @pytest.mark.parametrize(
-        ("cuda_available", "device", "expected_backend"),
+        ("cuda_available", "device", "device_map", "expected_backend"),
         [
-            (False, "cpu", "sdpa"),
-            (True, "cpu", "sdpa"),
-            (True, "cuda:0", "flex"),
+            (False, "cpu", None, "sdpa"),
+            (True, "cpu", None, "sdpa"),
+            (True, "cuda:0", None, "flex"),
+            (True, None, "cpu", "sdpa"),
+            (True, None, {"": "cpu"}, "sdpa"),
+            (True, None, {"": "disk"}, "sdpa"),
         ],
     )
     def test_prepare_loading_selects_backend_before_model_construction(
         self,
         monkeypatch: pytest.MonkeyPatch,
         cuda_available: bool,
-        device: str,
+        device: str | None,
+        device_map: str | dict[str, str] | None,
         expected_backend: str,
     ) -> None:
         monkeypatch.setattr(torch.cuda, "is_available", lambda: cuda_available)
@@ -332,7 +336,7 @@ class TestBD3LMArchitectureAdapterSetup:
         hf_config = MagicMock()
         hf_config.attn_backend = "flex"
 
-        adapter.prepare_loading("fake/model", {"config": hf_config})
+        adapter.prepare_loading("fake/model", {"config": hf_config, "device_map": device_map})
 
         assert hf_config.attn_backend == expected_backend
         if expected_backend == "sdpa":
