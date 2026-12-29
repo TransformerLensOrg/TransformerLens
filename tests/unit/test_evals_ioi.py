@@ -136,3 +136,62 @@ def test_ioi_eval_reads_logits_before_the_first_answer_token():
     result = ioi_eval(PositionSensitiveModel(), dataset=dataset, batch_size=1, tokenizer=tokenizer)
 
     assert result == {"Logit Difference": 2.0, "Accuracy": 1.0}
+
+
+def test_ioi_dataset_skips_bos_for_a_tokenizer_without_one():
+    """A tokenizer with no BOS (e.g. Qwen2) must not get None prepended."""
+    tokenizer = _make_tokenizer()
+    tokenizer.bos_token_id = None
+    dataset = IOIDataset(tokenizer, num_samples=2, prepend_bos=True, seed=0)
+
+    assert dataset[0]["prompt"].tolist() == [1, 2, 3]
+
+
+class _RecordingModel:
+    """Returns zero logits and keeps the first prompt it was given."""
+
+    def __init__(self, default_prepend_bos):
+        self.cfg = MagicMock(default_prepend_bos=default_prepend_bos)
+        self.first_prompt = None
+
+    def __call__(self, tokens, return_type):
+        if self.first_prompt is None:
+            self.first_prompt = tokens[0].tolist()
+        return torch.zeros(tokens.shape[0], tokens.shape[1], 32)
+
+
+def _make_two_token_name_tokenizer():
+    """Prompt tokens [10, 20], names differ in their first token."""
+    tok = MagicMock()
+    tok.bos_token_id = 0
+    tok.encode.side_effect = lambda text, add_special_tokens=True: (
+        [30 if text.strip() == "John" else 31] if text.startswith(" ") else [10, 20]
+    )
+    return tok
+
+
+def test_ioi_eval_follows_the_model_prepend_bos_default():
+    tokenizer = _make_two_token_name_tokenizer()
+
+    with_bos = _RecordingModel(default_prepend_bos=True)
+    ioi_eval(with_bos, batch_size=1, num_samples=2, tokenizer=tokenizer)
+    without_bos = _RecordingModel(default_prepend_bos=False)
+    ioi_eval(without_bos, batch_size=1, num_samples=2, tokenizer=tokenizer)
+    overridden = _RecordingModel(default_prepend_bos=False)
+    ioi_eval(overridden, batch_size=1, num_samples=2, tokenizer=tokenizer, prepend_bos=True)
+
+    assert with_bos.first_prompt == [0, 10, 20]
+    assert without_bos.first_prompt == [10, 20]
+    assert overridden.first_prompt == [0, 10, 20]
+
+
+def test_ioi_eval_runs_with_a_tokenizer_without_bos():
+    """Regression: ioi_eval on a BOS-less tokenizer used to raise a TypeError."""
+    tokenizer = _make_two_token_name_tokenizer()
+    tokenizer.bos_token_id = None
+    model = _RecordingModel(default_prepend_bos=True)
+
+    result = ioi_eval(model, batch_size=1, num_samples=2, tokenizer=tokenizer)
+
+    assert model.first_prompt == [10, 20]
+    assert set(result) == {"Logit Difference", "Accuracy"}
