@@ -1,6 +1,9 @@
 """Utility types and functions for benchmarking."""
 
+import codecs
 import functools
+import io
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
@@ -15,6 +18,25 @@ TINY_TEST_MODEL_PATTERNS = (
     "trl-internal-testing/tiny",
     "peft-internal-testing/tiny",
 )
+
+
+def ensure_utf8_stdio() -> None:
+    """Switch stdout and stderr to UTF-8 when they use another encoding.
+
+    Benchmark output prints ✓, ⚠ and 🟢. On Windows, output piped or redirected
+    to a file uses the ANSI code page (e.g. cp1252), so the first such print
+    raises UnicodeEncodeError, and verify_models records a passing model as
+    FAILED with that error as its note.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if not isinstance(stream, io.TextIOWrapper):
+            continue
+        try:
+            if codecs.lookup(stream.encoding).name == "utf-8":
+                continue
+        except LookupError:
+            pass
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
 @contextmanager

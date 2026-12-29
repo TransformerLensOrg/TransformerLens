@@ -1535,6 +1535,10 @@ def _print_summary(progress: VerificationProgress) -> None:
 
 def main() -> None:
     """CLI entry point for batch model verification."""
+    from transformer_lens.benchmarks.utils import ensure_utf8_stdio
+
+    # Before any output: a print error would be recorded as the model's failure.
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Batch verify models in the TransformerLens registry",
         formatter_class=argparse.RawDescriptionHelpFormatter,

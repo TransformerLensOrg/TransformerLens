@@ -61,6 +61,7 @@ from transformer_lens.benchmarks.utils import (
     PhaseReferenceData,
     build_modality_input,
     compare_tensors,
+    ensure_utf8_stdio,
     format_results,
     forward_is_stochastic,
     pin_forward_noise,
@@ -1874,6 +1875,7 @@ def main():
     """Run benchmarks from command line."""
     import argparse
 
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Run TransformerBridge benchmarks")
     parser.add_argument(
         "--model",
