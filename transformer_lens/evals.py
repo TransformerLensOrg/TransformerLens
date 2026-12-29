@@ -410,7 +410,8 @@ class IOIDataset(Dataset):
             num_samples: Number of samples to generate.
             symmetric: If True, generate both orderings of each name pair.
             prepend_bos: If True, prepend one BOS token to each prompt. Tokenizer-added special
-                tokens are disabled, so False leaves the prompt without a BOS.
+                tokens are disabled, so False leaves the prompt without a BOS. A tokenizer with
+                no BOS token (e.g. Qwen2) gets none either way.
             seed: Optional random seed for reproducibility. If None, the current
                 random state is used (samples will vary across runs).
         """
@@ -435,7 +436,8 @@ class IOIDataset(Dataset):
     def __getitem__(self, idx):
         sample = self.samples[idx]
         prompt = self.tokenizer.encode(sample["text"], add_special_tokens=False)
-        if self.prepend_bos:
+        # Some tokenizers (e.g. Qwen2) have no BOS token; prepending None would crash.
+        if self.prepend_bos and self.tokenizer.bos_token_id is not None:
             prompt = [self.tokenizer.bos_token_id] + prompt
 
         return {
@@ -485,7 +487,15 @@ class IOIDataset(Dataset):
 
 
 @torch.inference_mode()
-def ioi_eval(model, dataset=None, batch_size=8, num_samples=1000, tokenizer=None, symmetric=False):
+def ioi_eval(
+    model,
+    dataset=None,
+    batch_size=8,
+    num_samples=1000,
+    tokenizer=None,
+    symmetric=False,
+    prepend_bos: Optional[bool] = None,
+):
     """Evaluate the Model on the Indirect Object Identification Task.
 
     Args:
@@ -495,6 +505,8 @@ def ioi_eval(model, dataset=None, batch_size=8, num_samples=1000, tokenizer=None
         num_samples: Number of samples to use.
         tokenizer: Tokenizer to use.
         symmetric: Whether to use the symmetric version of the task.
+        prepend_bos: Whether the default dataset prepends a BOS token. Defaults to
+            model.cfg.default_prepend_bos. Ignored when dataset is given.
 
     Returns:
         Average logit difference and accuracy.
@@ -503,7 +515,12 @@ def ioi_eval(model, dataset=None, batch_size=8, num_samples=1000, tokenizer=None
         tokenizer = model.tokenizer
 
     if dataset is None:
-        dataset = IOIDataset(tokenizer, num_samples=num_samples, symmetric=symmetric)
+        prepend_bos = utils.override_or_use_default_value(
+            model.cfg.default_prepend_bos, override=prepend_bos
+        )
+        dataset = IOIDataset(
+            tokenizer, num_samples=num_samples, symmetric=symmetric, prepend_bos=prepend_bos
+        )
 
     def collate(samples):
         prompts = [sample["prompt"] for sample in samples]
