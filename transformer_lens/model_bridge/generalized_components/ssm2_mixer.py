@@ -8,6 +8,9 @@ from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
 )
+from transformer_lens.model_bridge.generalized_components.block import (
+    VARIANT_SUBMODULE_NAMES,
+)
 from transformer_lens.model_bridge.generalized_components.depthwise_conv1d import (
     route_causal_conv1d,
 )
@@ -280,8 +283,17 @@ class SSM2MixerBridge(SSMStateHookMixin, GeneralizedComponent):
         if self.config is None:
             raise RuntimeError("SSM2MixerBridge.config must be set")
 
-        in_proj_key = f"blocks.{layer_idx}.mixer.in_proj.hook_out"
-        conv1d_key = f"blocks.{layer_idx}.mixer.conv1d.hook_out"
+        # Adapters differ in the slot they mount the mixer on (Falcon-H1: ``.mamba``).
+        slot = next(
+            (
+                name
+                for name in VARIANT_SUBMODULE_NAMES
+                if f"blocks.{layer_idx}.{name}.in_proj.hook_out" in cache
+            ),
+            "mixer",
+        )
+        in_proj_key = f"blocks.{layer_idx}.{slot}.in_proj.hook_out"
+        conv1d_key = f"blocks.{layer_idx}.{slot}.conv1d.hook_out"
         if in_proj_key not in cache or conv1d_key not in cache:
             raise RuntimeError(
                 f"SSD reconstruction needs {in_proj_key!r} and {conv1d_key!r} in "
@@ -308,6 +320,10 @@ class SSM2MixerBridge(SSMStateHookMixin, GeneralizedComponent):
         time_step_limit = _mamba_dim("time_step_limit", "time_step_limit", (0.0, float("inf")))
 
         in_proj_out = cache[in_proj_key].float()  # [batch, seq, proj_size]
+        # Falcon-H1 scales in_proj's output after the hook; conv1d's already includes it.
+        mup_vector = getattr(oc, "mup_vector", None)
+        if mup_vector is not None:
+            in_proj_out = in_proj_out * mup_vector.to(in_proj_out)
         conv1d_out = cache[conv1d_key].float()  # [batch, conv_dim, seq + kernel - 1]
         batch_size, seq_len = in_proj_out.shape[0], in_proj_out.shape[1]
 

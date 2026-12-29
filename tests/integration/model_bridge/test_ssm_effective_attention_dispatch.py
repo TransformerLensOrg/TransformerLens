@@ -11,6 +11,9 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tests.integration.model_bridge.test_ssm_hybrid_resid_decomposition import (
+    _falcon_h1,
+)
 from transformer_lens.model_bridge.bridge import TransformerBridge
 from transformer_lens.model_bridge.generalized_components import (
     SSM2MixerBridge,
@@ -414,3 +417,69 @@ class TestComputeSsmStateDispatch:
         )
         with pytest.raises(TypeError, match="gated-delta-net"):
             cache.compute_ssm_state(layer=attn_layer)
+
+
+# ---------------------------------------------------------------------------
+# Falcon-H1 — its Mamba-2 branch sits in the ``.mamba`` slot and HF scales
+# in_proj's output by mup_vector, after in_proj.hook_out.
+# ---------------------------------------------------------------------------
+
+
+class TestFalconH1Reconstruction:
+    """The reconstructions reproduce the SSM output that HF feeds to out_proj."""
+
+    TOKENS = torch.tensor([[1, 5, 9, 13, 17, 21, 25], [2, 4, 6, 8, 10, 12, 14]])
+
+    @pytest.fixture(scope="class")
+    def bridge(self):
+        return _falcon_h1()
+
+    @pytest.fixture(scope="class", params=[True, False], ids=["use_cache", "no_cache"])
+    def cache(self, request, bridge):
+        with torch.no_grad():
+            _, cache = bridge.run_with_cache(self.TOKENS, use_cache=request.param)
+        return cache
+
+    def _inputs_and_output(self, bridge, cache, layer):
+        """Per-head x and C, the output gate, and HF's gated SSM output."""
+        mixer = bridge.blocks[layer].mamba
+        oc = mixer.original_component
+        batch, seq = self.TOKENS.shape
+        prefix = f"blocks.{layer}.mamba"
+        conv = cache[f"{prefix}.conv1d.hook_out"][..., :seq]
+        x, _, C = (
+            torch.nn.functional.silu(conv)
+            .transpose(1, 2)
+            .split([oc.intermediate_size, oc.ssm_state_size, oc.ssm_state_size], dim=-1)
+        )
+        projected = cache[f"{prefix}.in_proj.hook_out"] * oc.mup_vector
+        gate = torch.nn.functional.silu(projected[..., : oc.intermediate_size])
+        x = x.reshape(batch, seq, oc.num_heads, oc.head_dim)
+        return x, C, gate, cache[f"{prefix}.out_proj.hook_in"]
+
+    @staticmethod
+    def _gated_output(y, x, gate, mixer):
+        y = y + mixer.D[None, None, :, None] * x
+        return y.flatten(2) * gate
+
+    @pytest.mark.parametrize("layer", [0, 2])
+    def test_effective_attention(self, bridge, cache, layer):
+        x, _, gate, expected = self._inputs_and_output(bridge, cache, layer)
+        M = cache.compute_ssm_effective_attention(layer=layer, include_dt_scaling=True)
+        y = torch.einsum("bhij,bjhd->bihd", M, x)
+        actual = self._gated_output(y, x, gate, bridge.blocks[layer].mamba)
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-4)
+
+    @pytest.mark.parametrize("layer", [0, 2])
+    def test_ssm_state(self, bridge, cache, layer):
+        x, C, gate, expected = self._inputs_and_output(bridge, cache, layer)
+        S = cache.compute_ssm_state(layer=layer)  # [batch, heads, seq, head_dim, state]
+        y = torch.einsum("bts,bhtds->bthd", C, S)
+        actual = self._gated_output(y, x, gate, bridge.blocks[layer].mamba)
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-4)
+
+    def test_all_layers_stack(self, bridge, cache):
+        n_layers = bridge.cfg.n_layers
+        assert cache.ssm_layers() == list(range(n_layers))
+        assert cache.compute_ssm_effective_attention().shape == (n_layers, 2, 4, 7, 7)
+        assert cache.compute_ssm_state().shape == (n_layers, 2, 4, 7, 32, 16)
