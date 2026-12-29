@@ -106,33 +106,25 @@ class GatedMLPBridge(MLPBridge):
             Output hidden states
         """
         if hasattr(self, "_use_processed_weights") and self._use_processed_weights:
-            W_gate, b_gate = self._processed_projection("gate")
-            W_in, b_in = self._processed_projection("in")
-            W_out, b_out = self._processed_projection("out")
             hidden_states = args[0]
             hidden_states = self.hook_in(hidden_states)
-            gate_output = torch.nn.functional.linear(hidden_states, W_gate, b_gate)
-            if hasattr(self, "gate") and hasattr(self.gate, "hook_out"):
-                gate_output = self.gate.hook_out(gate_output)
-            linear_output = torch.nn.functional.linear(hidden_states, W_in, b_in)
+            # Route through the LinearBridge submodules (as AttentionBridge does for
+            # q/k/v/o) so projection hooks fire and custom linear subclasses such as
+            # BitNet's AutoBitLinear keep their forward behavior.
             # _modules lookup: dynamo's guard codegen chokes on getattr(self, "in").
-            in_module: Any = self._modules.get("in")
-            if in_module is not None and hasattr(in_module, "hook_out"):
-                linear_output = in_module.hook_out(linear_output)
+            gate_module: Any = self._modules["gate"]
+            in_module: Any = self._modules["in"]
+            out_module: Any = self._modules["out"]
+            gate_output = gate_module(hidden_states)
+            linear_output = in_module(hidden_states)
             act_fn = resolve_activation_fn(self.config)
             # This path bypasses the HF forward, so the scalars it applies inline
             # (Falcon-H1's MLP multipliers) are re-applied here, after the hooks
             # that expose the raw projections.
             gate_scale = getattr(self, "_gate_pre_activation_scale", 1.0)
             activated = act_fn(gate_output * gate_scale if gate_scale != 1.0 else gate_output)
-            hidden = activated * linear_output
-            if hasattr(self, "out") and hasattr(self.out, "hook_in"):
-                hidden = self.out.hook_in(hidden)
-            output = torch.nn.functional.linear(hidden, W_out, b_out)
-            # The functional path bypasses the wrapped `out` projection, so fire
-            # its hook_out here — it is the down-projection output.
-            if hasattr(self, "out") and hasattr(self.out, "hook_out"):
-                output = self.out.hook_out(output)
+            hidden = self._pre_output_projection(activated * linear_output)
+            output = out_module(hidden)
             output_scale = getattr(self, "_neuron_contribution_scale", 1.0)
             if output_scale != 1.0:
                 output = output * output_scale
@@ -149,10 +141,14 @@ class GatedMLPBridge(MLPBridge):
         output = self.hook_out(output)
         return output
 
-    def _processed_projection(self, name: str) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-        """Current weight and bias of a projection, still attached to autograd so they train."""
-        projection = getattr(self, name)
-        return projection.weight, projection.bias
+    def _pre_output_projection(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Transform the gated activation before ``out`` on the processed-weights path.
+
+        Identity by default. Override when the HF MLP applies more between the gating
+        product and ``down_proj`` (BitNet's ``ffn_sub_norm``); ``hook_post`` sees the result,
+        as it does on the HF path, where it is ``out.hook_in``.
+        """
+        return hidden
 
     def set_processed_weights(
         self, weights: Mapping[str, torch.Tensor | None], verbose: bool = False

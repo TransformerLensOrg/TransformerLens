@@ -1,11 +1,13 @@
 """BitNet b1.58 (``BitNetForCausalLM``) adapter: llama layout plus attn/ffn
-sub-layer RMSNorms (attn_sub_norm reapplied by an adapter-local attention bridge)."""
+sub-layer RMSNorms (attn_sub_norm and ffn_sub_norm reapplied by adapter-local
+attention and MLP bridges on the processed-weights path)."""
 
 from typing import Any
 
 import torch
 
 from transformer_lens.model_bridge.generalized_components import (
+    GatedMLPBridge,
     PositionEmbeddingsAttentionBridge,
 )
 from transformer_lens.model_bridge.supported_architectures.llama import (
@@ -29,14 +31,31 @@ class _BitNetAttentionBridge(PositionEmbeddingsAttentionBridge):
         return attn_output
 
 
+class _BitNetMLPBridge(GatedMLPBridge):
+    """Applies BitNet's ffn_sub_norm before the down projection.
+
+    The generic processed-weights path goes straight from ``act(gate) * up`` to
+    down_proj; BitNet inserts an RMSNorm in between.
+    """
+
+    def _pre_output_projection(self, hidden: torch.Tensor) -> torch.Tensor:
+        oc = self.original_component
+        sub_norm = getattr(oc, "ffn_sub_norm", None) if oc is not None else None
+        if isinstance(sub_norm, torch.nn.Module):
+            hidden = sub_norm(hidden)
+        return hidden
+
+
 class BitNetArchitectureAdapter(LlamaArchitectureAdapter):
     """Architecture adapter for BitNetForCausalLM models."""
 
     _attention_bridge_cls = _BitNetAttentionBridge
+    _gated_mlp_bridge_cls = _BitNetMLPBridge
     _testing_eager = "config"
 
-    # Sub-layer norms are incompatible with HT-style processed-weight
-    # attention, so compatibility-mode equivalence (Phase 3) is out of scope.
+    # Sub-layer norms sit between activations and output projections, so LN
+    # folding and writing-weight centering stay disabled and full Phase 3
+    # weight-processing equivalence remains out of scope.
     applicable_phases: list[int] = [1, 2, 4]
 
     def __init__(self, cfg: Any) -> None:
