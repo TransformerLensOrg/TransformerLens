@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 import pytest
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM
@@ -142,3 +144,32 @@ def test_model_specific_extra_kwargs_are_not_filtered(bridge, monkeypatch, name)
     bridge.run_with_hooks(_tokens(), **{name: extra})
     bridge.run_with_cache(_tokens(), names_filter=HOOK, **{name: extra})
     assert seen == [extra, extra, extra]
+
+
+@pytest.mark.parametrize("method", ["forward", "run_with_hooks", "run_with_cache"])
+def test_misspelled_kwarg_warns_with_the_correct_spelling(bridge, method):
+    tokens = _tokens()
+    with pytest.warns(UserWarning, match="'atention_mask'.*Did you mean 'attention_mask'"):
+        getattr(bridge, method)(tokens, atention_mask=torch.ones_like(tokens))
+
+
+def test_unrelated_unknown_kwarg_warns_without_a_suggestion(bridge):
+    with pytest.warns(UserWarning, match="'not_an_argument'") as caught:
+        bridge(_tokens(), not_an_argument=1)
+    assert not any("Did you mean" in str(w.message) for w in caught)
+
+
+def test_accepted_kwargs_do_not_warn(bridge):
+    tokens = _tokens()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        bridge(
+            tokens,
+            attention_mask=torch.ones_like(tokens),
+            position_ids=torch.arange(4)[None],
+            use_cache=False,
+            logits_to_keep=1,
+            output_attentions=True,
+            output_hidden_states=True,
+            return_dict=True,
+        )
