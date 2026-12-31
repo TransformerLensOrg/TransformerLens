@@ -1,12 +1,15 @@
 """HuggingFace transformers Driver."""
 from __future__ import annotations
 
+import warnings
+from difflib import get_close_matches
 from functools import cached_property
 from inspect import Parameter, signature
 from typing import Any, Iterator, Mapping
 
 import torch
 from torch import nn
+from transformers.utils.generic import TransformersKwargs
 
 from transformer_lens.model_bridge.driver_protocol import (
     ForwardResult,
@@ -14,6 +17,20 @@ from transformer_lens.model_bridge.driver_protocol import (
     TensorLike,
 )
 from transformer_lens.model_bridge.sources._driver_base import DriverBase
+
+# Names the bridge adds itself, whether or not the wrapped model reads them.
+_BRIDGE_KWARGS = frozenset(
+    {
+        "attention_mask",
+        "cache_position",
+        "labels",
+        "past_key_values",
+        "position_ids",
+        "shortformer_pos_embed",
+        "token_type_ids",
+        "use_cache",
+    }
+)
 
 
 class TransformersDriver(DriverBase):
@@ -41,6 +58,31 @@ class TransformersDriver(DriverBase):
             and cache.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
             and "past_key_values" not in params
         )
+
+    @cached_property
+    def _known_kwargs(self) -> frozenset[str]:
+        """Every name some forward in the wrapped model declares, plus HF's shared kwargs."""
+        # HF's decorators consume return_dict before any forward sees it.
+        known = {"return_dict", *TransformersKwargs.__annotations__}
+        for module in self._model.modules():
+            try:
+                known.update(signature(module.forward).parameters)
+            except (TypeError, ValueError):
+                continue
+        return frozenset(known)
+
+    def _warn_unknown_kwargs(self, kwargs: Mapping[str, Any]) -> None:
+        """HF forwards that take ``**kwargs`` drop a misspelled name without an error."""
+        for name in kwargs:
+            if name in _BRIDGE_KWARGS or name in self._known_kwargs:
+                continue
+            close = get_close_matches(name, self._known_kwargs, n=1, cutoff=0.8)
+            hint = f" Did you mean {close[0]!r}?" if close else ""
+            warnings.warn(
+                f"{type(self._model).__name__} does not declare the keyword argument "
+                f"{name!r}, so it probably has no effect.{hint}",
+                stacklevel=2,
+            )
 
     def forward(
         self,
@@ -74,6 +116,7 @@ class TransformersDriver(DriverBase):
         # Recent HF models renamed the argument; the bridge's public name stays unchanged.
         if "past_key_values" in kwargs and self._uses_cache_keyword:
             kwargs.setdefault("cache", kwargs.pop("past_key_values"))
+        self._warn_unknown_kwargs(kwargs)
         if input_ids is not None:
             raw = self._model(input_ids, **kwargs)
         else:
