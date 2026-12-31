@@ -469,7 +469,19 @@ class FactoredMatrix:
         return self.U * self.S[..., None, :]
 
     def unsqueeze(self, k: int) -> FactoredMatrix:
-        return FactoredMatrix(self.A.unsqueeze(k), self.B.unsqueeze(k))
+        """Insert a size-1 axis at position ``k`` of the product, as ``AB.unsqueeze(k)`` would, without forming the product."""
+        if not -self.ndim - 1 <= k <= self.ndim:
+            raise IndexError(
+                f"Dimension out of range (expected to be in range of [{-self.ndim - 1}, {self.ndim}], but got {k})"
+            )
+        position = k if k >= 0 else k + self.ndim + 1
+        if position <= self.ndim - 2:
+            return FactoredMatrix(self.A.unsqueeze(position), self.B.unsqueeze(position))
+        # A new axis next to the matrix rows/columns is not the same axis in both
+        # factors; __getitem__ already reshapes them for that case.
+        if position == self.ndim - 1:
+            return self[..., None, :]
+        return self[..., None]
 
     @property
     def pair(
