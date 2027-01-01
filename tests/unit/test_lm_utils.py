@@ -52,3 +52,16 @@ def test_lm_accuracy_per_token_returns_bool_pos_minus_one() -> None:
 
     assert accuracy.dtype is torch.bool
     assert accuracy.shape == (2, 3)
+
+
+@pytest.mark.parametrize("per_token", [False, True])
+def test_lm_cross_entropy_loss_vmap_over_masks(per_token: bool) -> None:
+    logits = torch.tensor([[[1.0, 0.0], [0.0, 2.0], [3.0, 0.0], [0.0, 0.0]]])
+    tokens = torch.tensor([[0, 1, 0, 0]])
+    masks = torch.tensor([[[1, 1, 1, 1]], [[0, 1, 1, 1]], [[1, 1, 0, 1]]])
+
+    def loss(mask: torch.Tensor) -> torch.Tensor:
+        return lm_cross_entropy_loss(logits, tokens, mask, per_token=per_token)
+
+    expected = torch.stack([loss(mask) for mask in masks])
+    torch.testing.assert_close(torch.vmap(loss)(masks), expected)
