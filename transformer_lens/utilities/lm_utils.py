@@ -40,6 +40,7 @@ def lm_cross_entropy_loss(
     # None and [..., 0] needed because the tensor used in gather must have the same rank.
     predicted_log_probs = log_probs[..., :-1, :].gather(dim=-1, index=tokens[..., 1:, None])[..., 0]
 
+    next_token_mask = None
     if attention_mask is not None:
         assert attention_mask.shape == tokens.shape, (
             "attention_mask must have the same shape as tokens, "
@@ -49,11 +50,10 @@ def lm_cross_entropy_loss(
         # (generally padding tokens)
         next_token_mask = torch.logical_and(attention_mask[:, :-1], attention_mask[:, 1:])
         predicted_log_probs = predicted_log_probs.masked_fill(~next_token_mask, 0.0)
-        n_tokens = next_token_mask.sum().item()
-    else:
-        n_tokens = predicted_log_probs.numel()
     if per_token:
         return -predicted_log_probs
+    # Keep the count on device so each mask can have its own denominator under vmap.
+    n_tokens = next_token_mask.sum() if next_token_mask is not None else predicted_log_probs.numel()
     # The sum can overflow in float16 even when the mean fits.
     sum_dtype = torch.promote_types(predicted_log_probs.dtype, torch.float32)
     total = predicted_log_probs.sum(dtype=sum_dtype)
