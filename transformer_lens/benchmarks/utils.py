@@ -1,9 +1,10 @@
 """Utility types and functions for benchmarking."""
 
+import functools
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Collection, Dict, Iterator, List, Optional, Union
+from typing import Any, Callable, Collection, Dict, Iterator, List, Optional, Union
 
 import torch
 
@@ -23,9 +24,57 @@ def deterministic_rng(seed: int = 42) -> Iterator[None]:
     Benchmarks that sample need reproducible verdicts, but a bare manual_seed
     rewrites the process-global stream for every benchmark that follows.
     """
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(seed)
-        yield
+    # Sampling draws from the logits' device, so seed CUDA and MPS too; only the
+    # generators snapshotted here are seeded, so each one is restored afterwards.
+    cuda_devices = list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+    mps_state = torch.mps.get_rng_state() if torch.backends.mps.is_available() else None
+    # fork_rng defaults to the current accelerator since torch 2.13, so name CUDA explicitly.
+    with torch.random.fork_rng(devices=cuda_devices, device_type="cuda"):
+        try:
+            torch.default_generator.manual_seed(seed)
+            if cuda_devices:
+                torch.cuda.manual_seed_all(seed)
+            if mps_state is not None:
+                torch.mps.manual_seed(seed)
+            yield
+        finally:
+            if mps_state is not None:
+                torch.mps.set_rng_state(mps_state)
+
+
+# Result name the suite emits when it had to seed a model's forwards.
+SEEDED_FORWARD_RESULT = "seeded_forward"
+
+
+def forward_is_stochastic(run_forward: Callable[[], torch.Tensor], atol: float = 1e-5) -> bool:
+    """True when two forwards of the same input disagree."""
+    with torch.no_grad():
+        first, second = run_forward(), run_forward()
+    return not torch.allclose(first, second, atol=atol, rtol=0.0, equal_nan=True)
+
+
+def pin_forward_noise(model: torch.nn.Module, seed: int = 0) -> Callable[[], None]:
+    """Run every forward of ``model`` under one seed; returns a function that undoes it.
+
+    Models that draw random state at inference (Huginn's initial latent) only match
+    a reference when both forwards see the same draw. The seed is scoped to the
+    forward, so sampling that follows it keeps its own RNG stream.
+    """
+    inner = model.forward
+
+    @functools.wraps(inner)
+    def pinned(*args: Any, **kwargs: Any) -> Any:
+        with deterministic_rng(seed):
+            return inner(*args, **kwargs)
+
+    # Shadows the class method on this instance only.
+    setattr(model, "forward", pinned)
+
+    def undo() -> None:
+        if model.__dict__.get("forward") is pinned:
+            del model.__dict__["forward"]
+
+    return undo
 
 
 def is_tiny_test_model(model_name: str) -> bool:
@@ -40,9 +89,6 @@ BRIDGE_EXPECTED_MISSING_PATTERNS = [
     "mlp.hook_post",
     "hook_mlp_in",
     "hook_mlp_out",
-    "attn.hook_rot_q",
-    "attn.hook_rot_k",
-    "hook_pos_embed",
     "embed.ln.hook_scale",
     "embed.ln.hook_normalized",
     "attn.hook_q",
@@ -123,6 +169,12 @@ def build_modality_input(
         return torch.randn(
             batch_size, num_channels, image_size, image_size, device=device, dtype=dtype
         )
+
+    if getattr(cfg, "is_audio_seq2seq", False):
+        # Whisper-style log-mel window [batch, n_mels, 2 * n_frames]: conv2 has stride 2.
+        n_mels = _from_config("num_mel_bins", 80)
+        n_frames = _from_config("max_source_positions", 1500)
+        return torch.randn(batch_size, n_mels, 2 * n_frames, device=device, dtype=dtype)
 
     if getattr(cfg, "is_audio_model", False):
         # num_mel_bins is what distinguishes a spectrogram encoder from a waveform one.

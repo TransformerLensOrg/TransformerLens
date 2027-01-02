@@ -18,8 +18,9 @@ Adapter decisions:
   not expressible through the static hook names — it needs the model's native
   ``iterate_one_step``/``predict_from_latents`` interface. Deliberately not
   mapped: ``transformer.adapter`` and ``HuginnDynamicCache``'s slot layout.
-- ``applicable_phases = []``: ``initialize_state`` uses ``torch.randn_like``,
-  so the forward is non-deterministic unless seeded — integration tests pin
+- ``initialize_state`` uses ``torch.randn_like``, so two forwards of the same
+  tokens differ (max logit gap ~0.1) unless seeded. ``verify_models`` detects
+  this and runs every compared forward under one seed; integration tests pin
   the seed around both the bridge and HF calls.
 - Only bias anywhere is ``qk_bias``; weight processing must tolerate missing
   biases via ``ProcessWeights._safe_get_tensor()``.
@@ -55,11 +56,7 @@ class RavenArchitectureAdapter(ArchitectureAdapter):
     full set of adapter decisions.
     """
 
-    # Huginn is off the transformer-shaped verify_models path: post-residual
-    # sandwich norms, runtime recurrence count, and a random initial latent
-    # state make the phases non-meaningful. Correctness lives in the
-    # integration tests (seed pinned before bridge and HF calls).
-    applicable_phases: list[int] = []
+    applicable_phases: list[int] = [1, 2, 3, 4]
     # HuginnDynamicCache decode freezes K/V from earlier stochastic calls (fresh
     # randn latent per forward), so cached logits can't seed-match the full HF
     # forward we verify against; full-prefix recompute per step is exact.

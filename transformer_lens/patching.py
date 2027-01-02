@@ -4,6 +4,7 @@ A module for patching activations in a transformer model, and measuring the effe
 the output. This implements the activation patching technique for a range of types of activation.
 The structure is to have a single :func:`generic_activation_patch` function that does everything,
 and to have a range of specialised functions for specific types of activation.
+:func:`get_act_patch_direct_path` patches a head's output into a later Q-head or K/V-group input.
 
 Context:
 
@@ -50,17 +51,22 @@ within the model, rather than just the end.
 from __future__ import annotations
 
 import itertools
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import (
+    Any,
     Callable,
     Dict,
+    Iterable,
+    Iterator,
     List,
     Mapping,
     Optional,
     Sequence,
     Tuple,
     Union,
+    cast,
     overload,
 )
 
@@ -133,9 +139,14 @@ class PatchingResult:
         has_metric_axis: Whether ``values`` carries a leading metric axis.
         patch_type_names: Names of the ``patch_type`` axis entries when the
             result came from a ``*_every`` helper (``"out"``, ``"q"``, ...).
-            GQA ``k``/``v`` sweeps are zero-padded to ``n_heads`` there, so the
-            padded cells appear as zero-valued rows in ``index_df`` and
-            :meth:`to_dataframe`.
+            GQA ``k``/``v`` sweeps are zero-padded to ``n_heads`` there.
+        valid: Bool mask over the swept cells (``values`` without the metric and
+            batch axes), ``False`` on GQA-padded ``k``/``v`` cells that no sweep
+            ran; ``None`` when nothing was padded. Padded cells stay zero in
+            ``values`` and :meth:`mean` (matching the tensor return), are ``NaN``
+            in every statistic, and are left out of :meth:`to_dataframe`;
+            ``index_df`` keeps the full grid, aligned with ``valid.flatten()``;
+            ``stat[..., valid]`` selects the live cells under any metric axis.
     """
 
     values: torch.Tensor
@@ -146,6 +157,7 @@ class PatchingResult:
     baseline: Optional[torch.Tensor] = None
     has_metric_axis: bool = False
     patch_type_names: Optional[List[str]] = None
+    valid: Optional[torch.Tensor] = None
 
     def __getitem__(self, metric_name: str) -> "PatchingResult":
         """One metric's result, with the metric axis dropped."""
@@ -163,7 +175,18 @@ class PatchingResult:
             baseline=None if self.baseline is None else self.baseline[i],
             has_metric_axis=False,
             patch_type_names=self.patch_type_names,
+            valid=self.valid,
         )
+
+    def _mask_invalid(self, t: torch.Tensor) -> torch.Tensor:
+        """``NaN`` on padded cells, so no statistic reports a patch that never ran."""
+        if self.valid is None:
+            return t
+        lead = 1 if self.has_metric_axis else 0
+        cells = tuple(self.valid.shape)
+        assert tuple(t.shape[lead : lead + len(cells)]) == cells
+        mask = self.valid.reshape((1,) * lead + cells + (1,) * (t.ndim - lead - len(cells)))
+        return torch.where(mask.to(t.device), t, torch.nan)
 
     def _require_per_example(self, what: str) -> None:
         if self.reduced:
@@ -176,7 +199,7 @@ class PatchingResult:
     def stderr(self) -> torch.Tensor:
         """Standard error of the batch mean per cell."""
         self._require_per_example("stderr")
-        return standard_error(self.values, dim=-1)
+        return self._mask_invalid(standard_error(self.values, dim=-1))
 
     def _broadcast_baseline(self) -> torch.Tensor:
         if self.baseline is None:
@@ -190,7 +213,7 @@ class PatchingResult:
 
     def effect(self) -> torch.Tensor:
         """``values - baseline``: the change each patch makes to the corrupted run, per example."""
-        return self.values - self._broadcast_baseline()
+        return self._mask_invalid(self.values - self._broadcast_baseline())
 
     def normalized(self, clean_baseline: torch.Tensor) -> torch.Tensor:
         """``(values - corrupted) / (clean - corrupted)`` per example.
@@ -211,7 +234,7 @@ class PatchingResult:
                 f"got {tuple(clean.shape)}"
             )
         clean = clean.reshape(corrupted.shape)
-        return (self.values - corrupted) / (clean - corrupted)
+        return self._mask_invalid((self.values - corrupted) / (clean - corrupted))
 
     def bootstrap_ci(
         self,
@@ -229,7 +252,7 @@ class PatchingResult:
         """
         self._require_per_example("bootstrap_ci")
         data = self.effect() if of_effect else self.values
-        return bootstrap_ci(
+        low, high = bootstrap_ci(
             data,
             dim=-1,
             statistic=statistic,
@@ -237,6 +260,7 @@ class PatchingResult:
             n_resamples=n_resamples,
             generator=derive_generator(seed, "bootstrap", statistic),
         )
+        return self._mask_invalid(low), self._mask_invalid(high)
 
     def permutation_pvalue(
         self,
@@ -251,22 +275,26 @@ class PatchingResult:
         examples, Monte Carlo above that.
         """
         self._require_per_example("permutation_pvalue")
-        return sign_flip_permutation_pvalue(
+        pvalue = sign_flip_permutation_pvalue(
             self.effect(),
             dim=-1,
             n_permutations=n_permutations,
             generator=derive_generator(seed, "permutation"),
             alternative=alternative,
         )
+        return self._mask_invalid(pvalue)
 
     def to_dataframe(self) -> pd.DataFrame:
-        """Long form: one row per (metric, swept cell, example) with the value."""
+        """Long form: one row per (metric, swept cell, example); padded cells are left out."""
         rows = []
         n_metrics = len(self.metric_names)
         values = self.values if self.has_metric_axis else self.values.unsqueeze(0)
         flat_cells = values.reshape(n_metrics, len(self.index_df), -1).detach().cpu()
+        live = None if self.valid is None else self.valid.flatten().tolist()
         for m, name in enumerate(self.metric_names):
             for c, (_, index_row) in enumerate(self.index_df.iterrows()):
+                if live is not None and not live[c]:
+                    continue
                 for b in range(flat_cells.shape[-1]):
                     row = {"metric": name, **index_row.to_dict()}
                     if self.patch_type_names is not None and "patch_type" in row:
@@ -431,7 +459,7 @@ def generic_activation_patch(
         index_df *optional*: The dataframe of indices
         Or a :class:`PatchingResult` when ``reduce="none"``, ``baseline=True`` or a metric mapping was given.
     """
-    # Lazy import: tools.analysis imports this module's neighbours at package import.
+    # Lazy import: the tools.analysis package imports this module, so top level would be circular.
     from transformer_lens.tools.analysis._model_state import require_eval_mode
 
     require_eval_mode(model, operation="activation patching")
@@ -481,6 +509,8 @@ def generic_activation_patch(
         assert index_axis_names is None
         index_axis_max_range = index_df.max().to_list()
         flattened_output = True
+
+    _check_attention_hook_patchable(model, activation_name, index_df.iloc[:, 0].unique().tolist())
 
     batch_size = int(corrupted_tokens.shape[0])
     per_example = reduce != "scalar"
@@ -564,6 +594,34 @@ def generic_activation_patch(
         else (baseline_values if has_metric_axis else baseline_values[0]),
         has_metric_axis=has_metric_axis,
     )
+
+
+_POST_HOC_HOOK_NOUNS = {"pattern": "attention pattern", "attn_scores": "attention scores"}
+
+
+def _check_attention_hook_patchable(
+    model: Any, activation_name: str, layers: Iterable[int]
+) -> None:
+    """Refuse patching an attention hook that fires after the attention already used it."""
+    from transformer_lens.model_bridge.generalized_components.attention import (
+        AttentionBridge,
+    )
+
+    noun = _POST_HOC_HOOK_NOUNS.get(activation_name)
+    blocks = getattr(model, "blocks", None)
+    if noun is None or blocks is None:
+        return
+    for layer in layers:
+        attn = getattr(blocks[layer], "attn", None)
+        if isinstance(attn, AttentionBridge) and attn.hook_fires_post_hoc(
+            f"hook_{activation_name}"
+        ):
+            raise ValueError(
+                f"Cannot patch blocks.{layer}.attn.hook_{activation_name}: this "
+                f"architecture's {noun} cannot be patched because its attention is computed "
+                "inside the wrapped Hugging Face module, so the hook fires after the attention "
+                "output was already computed and any patch would leave the metric unchanged."
+            )
 
 
 # %%
@@ -1039,8 +1097,8 @@ def _stack_patch_types(
     ``axis_order`` (``head_index`` / ``dest_pos`` renamed to ``head`` / ``pos``)
     and the head axis zero-padded to ``n_heads`` for GQA ``k``/``v`` sweeps,
     keeping the metric axis first and the batch axis last. ``index_df`` is
-    rebuilt from the padded grid so it stays one row per cell of ``values``;
-    padded GQA cells therefore appear as zero-valued rows.
+    rebuilt from the padded grid so it stays one row per cell of ``values``, and
+    ``valid`` marks the padded cells (``None`` when no sweep was padded).
     """
     if all(isinstance(r, torch.Tensor) for r in results):
         return torch.stack([r for r in results if isinstance(r, torch.Tensor)], dim=0)
@@ -1053,6 +1111,7 @@ def _stack_patch_types(
             raise ValueError("every sweep must use the same metrics and reduce mode to be stacked")
     head_axis = list(axis_order).index("head") if "head" in axis_order else None
     values = []
+    widths = []
     for r in typed:
         names = [_RESULT_AXIS_RENAMES.get(n, n) for n in r.axis_names]
         if sorted(names) != sorted(axis_order):
@@ -1062,6 +1121,7 @@ def _stack_patch_types(
         tail = list(range(lead + len(names), r.values.ndim))
         v = r.values.permute(*perm, *tail)
         pad = 0 if head_axis is None else n_heads - v.shape[lead + head_axis]
+        widths.append(n_heads - pad)
         if head_axis is not None and pad > 0:
             pad_shape = list(v.shape)
             pad_shape[lead + head_axis] = pad
@@ -1070,6 +1130,11 @@ def _stack_patch_types(
     stacked = torch.stack(values, dim=1 if first.has_metric_axis else 0)
     lead = 1 if first.has_metric_axis else 0
     cell_shape = list(stacked.shape[lead : lead + 1 + len(axis_order)])
+    valid = None
+    if head_axis is not None and min(widths) < n_heads:
+        valid = torch.ones(cell_shape, dtype=torch.bool, device=stacked.device)
+        for type_i, width in enumerate(widths):
+            valid[type_i].narrow(head_axis, width, n_heads - width).fill_(False)
     return PatchingResult(
         values=stacked,
         axis_names=["patch_type", *axis_order],
@@ -1079,6 +1144,7 @@ def _stack_patch_types(
         baseline=first.baseline,
         has_metric_axis=first.has_metric_axis,
         patch_type_names=list(type_names),
+        valid=valid,
     )
 
 
@@ -1111,6 +1177,7 @@ def get_act_patch_attn_head_all_pos_every(
     Returns:
         patched_output (torch.Tensor): The tensor of the patching metric for each patch. Has shape [5, n_layers, n_heads]
     """
+    _check_attention_hook_patchable(model, "pattern", range(model.cfg.n_layers))
     results = _run_sweeps(
         (
             get_act_patch_attn_head_out_all_pos,
@@ -1153,6 +1220,7 @@ def get_act_patch_attn_head_by_pos_every(
     Returns:
         patched_output (torch.Tensor): The tensor of the patching metric for each patch. Has shape [5, n_layers, pos, n_heads]
     """
+    _check_attention_hook_patchable(model, "pattern", range(model.cfg.n_layers))
     results = _run_sweeps(
         (
             get_act_patch_attn_head_out_by_pos,
@@ -1214,3 +1282,220 @@ def get_act_patch_block_every(
     return _stack_patch_types(
         results, axis_order=("layer", "pos"), n_heads=0, type_names=_BLOCK_TYPES
     )
+
+
+# %%
+def _check_direct_path_support(model: Any, src_layers: Sequence[int], component: str) -> int:
+    """Validate the path structure and return the uniform destination head count."""
+    # Lazy import: the tools.analysis package imports this module, so top level would be circular.
+    from transformer_lens.tools.analysis.attribution_patching import (
+        _attention_write_obstruction,
+    )
+
+    cfg = model.cfg
+    src_layer = min(src_layers)
+    for layer in range(src_layer, cfg.n_layers):
+        if getattr(model.blocks[layer], "attn", None) is None:
+            raise ValueError(
+                f"blocks.{layer} has no `attn` component (an SSM, mixer, linear-attention or "
+                "AltUp block), and direct path patching needs one in every block from "
+                f"src_layer={src_layer} on."
+            )
+        if layer in src_layers and callable(
+            getattr(model.blocks[layer].attn, "head_results_from_cache", None)
+        ):
+            raise ValueError(
+                f"blocks.{layer}.attn routes each token to its own output projections (a "
+                "mixture of attention heads) and has no static W_O, so a source head's residual "
+                "write is not hook_z @ W_O and direct path patching is unsupported here."
+            )
+    detail = _attention_write_obstruction(model, set(src_layers))
+    if detail is not None:
+        raise ValueError(
+            "per-head attention outputs are normalized or scaled before the residual add on "
+            f"this architecture ({detail}), so a source head's residual write is not "
+            "hook_z @ W_O and direct path patching is unsupported here."
+        )
+    if component == "q":
+        return cfg.n_heads
+    n_heads = cfg.n_heads
+    scalar_kv = getattr(cfg, "n_key_value_heads", None)
+    per_layer_kv = getattr(cfg, "per_layer_num_key_value_heads", None) or []
+    # Only destinations are K/V-patched; the source is read via hook_z and W_O, per query head.
+    destination_counts = []
+    # A last-layer source has no destinations, but its zero result still needs the KV axis.
+    for layer in range(min(src_layer + 1, cfg.n_layers - 1), cfg.n_layers):
+        kv = per_layer_kv[layer] if layer < len(per_layer_kv) else None
+        if kv is None:
+            kv = scalar_kv
+        destination_counts.append(n_heads if kv is None else kv)
+    if len(set(destination_counts)) > 1:
+        raise ValueError(
+            f"component={component!r} is unsupported here: destination layers disagree on KV count "
+            f"({destination_counts}). A rectangular direct-path result requires a uniform "
+            "n_key_value_heads across destination layers."
+        )
+    return destination_counts[0]
+
+
+@contextmanager
+def _split_qkv_input(model: Any) -> Iterator[None]:
+    """Enable the per-head pre-norm Q/K/V forks, restoring the caller's flags on exit."""
+    saved_split = bool(getattr(model.cfg, "use_split_qkv_input", False))
+    saved_attn_in = bool(getattr(model.cfg, "use_attn_in", False))
+    try:
+        # The two forks are mutually exclusive, so use_attn_in must go off first.
+        if saved_attn_in:
+            model.set_use_attn_in(False)
+        if not saved_split:
+            model.set_use_split_qkv_input(True)
+        yield
+    finally:
+        model.set_use_split_qkv_input(saved_split)
+        if saved_attn_in:
+            model.set_use_attn_in(True)
+
+
+def _make_direct_path_hook(
+    delta: Float[torch.Tensor, "batch pos d_model"], dst_head: int, fired: List[bool]
+) -> Callable[..., torch.Tensor]:
+    """Add the source head's clean-minus-corrupted write to one head's fork input."""
+
+    def hook_fn(
+        fork_input: Float[torch.Tensor, "batch pos n_heads d_model"], hook
+    ) -> Float[torch.Tensor, "batch pos n_heads d_model"]:
+        fired.append(True)
+        patched = fork_input.clone()
+        patched[:, :, dst_head] += delta
+        return patched
+
+    return hook_fn
+
+
+def get_act_patch_direct_path(
+    model: TransformerLensModel,
+    corrupted_tokens: torch.Tensor,
+    clean_cache: ActivationCache,
+    corrupted_cache: ActivationCache,
+    patching_metric: Callable[[torch.Tensor], torch.Tensor],
+    src_layer: int,
+    src_head: int,
+    component: Literal["q", "k", "v"] = "q",
+    verbose: bool = True,
+) -> Float[torch.Tensor, "n_layers n_dest_heads"]:
+    """Patch one source head's output into later Q-head or K/V-group inputs alone.
+
+    Direct path patching (Wang et al. 2022) isolates the edge A -> B: A's clean-minus-corrupted
+    write (``z @ W_O``) is added at every position to B's own pre-``ln1`` copy of the residual,
+    while every other reader still sees A's corrupted output. The result is the exact edge
+    intervention, folded LayerNorm or not.
+
+    The sweep temporarily enables ``cfg.use_split_qkv_input`` (restoring the caller's flags on
+    exit), which costs about ``n_heads + 2 * n_kv_heads`` times the usual ``ln1`` activation memory.
+
+    Args:
+        model: A ``TransformerBridge`` whose attention exposes the pre-Q/K/V fork.
+        corrupted_tokens: Token ids for the corrupted run, ``[batch, pos]``.
+        clean_cache: Cache of the clean run; must hold ``blocks.{src_layer}.attn.hook_z``.
+        corrupted_cache: Cache of the corrupted run; must hold the same ``hook_z``.
+        patching_metric: Maps the patched logits to a scalar.
+        src_layer: Layer of the source head.
+        src_head: Index of the source head.
+        component: Destination input: ``"q"`` (default), ``"k"`` or ``"v"``. K/V destinations
+            are native KV heads; on GQA/MQA each is shared by a group of query heads.
+
+    Returns:
+        ``[n_layers, n_dest_heads]``: ``n_dest_heads`` is ``n_heads`` for Q and the uniform
+        destination KV count for K/V (``n_heads`` on MHA). ``results[l, h]`` measures the path
+        into that head/group. Source indices remain query-head indices. Rows ``l <= src_layer``
+        are 0.0 placeholders, not measurements.
+
+    Raises:
+        ValueError: if a block from ``src_layer`` on has no attention, if the source block
+            normalises, scales or joins its attention output before the residual add (post-norm,
+            scaled-residual or parallel-mixer blocks), if K/V destination layers disagree on
+            KV count, or if any module is in training mode.
+        NotImplementedError: if a destination layer's attention has no pre-Q/K/V fork.
+    """
+    # Lazy import: the tools.analysis package imports this module, so top level would be circular.
+    from transformer_lens.tools.analysis._model_state import require_eval_mode
+
+    n_dest_heads = _check_direct_path_support(model, [src_layer], component)
+    require_eval_mode(model, operation="get_act_patch_direct_path()")
+
+    n_layers = model.cfg.n_layers
+    results = torch.zeros(n_layers, n_dest_heads, device=model.cfg.device)
+    dst_pairs = [(dl, dh) for dl in range(src_layer + 1, n_layers) for dh in range(n_dest_heads)]
+
+    bridge = cast(Any, model)
+    W_O = bridge.blocks[src_layer].attn.W_O[src_head]
+    z_name = f"blocks.{src_layer}.attn.hook_z"
+    clean_write = clean_cache[z_name][:, :, src_head] @ W_O
+    delta = clean_write - corrupted_cache[z_name][:, :, src_head] @ W_O
+
+    with _split_qkv_input(bridge):
+        for dst_layer, dst_head in tqdm(
+            dst_pairs,
+            desc=f"Direct path patch ({src_layer},{src_head}) → * [{component}]",
+            disable=not verbose,
+        ):
+            hook_name = f"blocks.{dst_layer}.attn.hook_{component}_input"
+            fired: List[bool] = []
+            logits = model.run_with_hooks(
+                corrupted_tokens,
+                fwd_hooks=[(hook_name, _make_direct_path_hook(delta, dst_head, fired))],
+            )
+            # Without a fork the hook never fires and the metric would silently be unpatched.
+            if not fired:
+                raise NotImplementedError(
+                    f"{hook_name} did not fire: blocks.{dst_layer}.attn has no pre-Q/K/V fork, so "
+                    "direct path patching cannot reach that head's input."
+                )
+            results[dst_layer, dst_head] = patching_metric(logits).item()
+    return results
+
+
+def get_act_patch_direct_path_all_sources(
+    model: TransformerLensModel,
+    corrupted_tokens: torch.Tensor,
+    clean_cache: ActivationCache,
+    corrupted_cache: ActivationCache,
+    patching_metric: Callable[[torch.Tensor], torch.Tensor],
+    component: Literal["q", "k", "v"] = "q",
+    verbose: bool = True,
+) -> Float[torch.Tensor, "n_layers n_heads n_layers n_dest_heads"]:
+    """Run :func:`get_act_patch_direct_path` from every source head.
+
+    ``results[sl, sh, dl, dh]`` is the metric with the path from query/output head ``(sl, sh)``
+    into Q head or K/V group ``(dl, dh)`` patched, and 0.0 where ``dl <= sl``. The destination
+    axis is ``n_heads`` for Q and the uniform destination KV count for K/V. Destination layers
+    with different KV counts are refused before any forward. One forward per (source, destination)
+    pair, so it suits small models or targeted sub-sweeps.
+    """
+    # Lazy import: the tools.analysis package imports this module, so top level would be circular.
+    from transformer_lens.tools.analysis._model_state import require_eval_mode
+
+    n_dest_heads = _check_direct_path_support(model, range(model.cfg.n_layers), component)
+    require_eval_mode(model, operation="get_act_patch_direct_path_all_sources()")
+
+    n_layers = model.cfg.n_layers
+    n_heads = model.cfg.n_heads
+    results = torch.zeros(n_layers, n_heads, n_layers, n_dest_heads, device=model.cfg.device)
+    src_pairs = [(sl, sh) for sl in range(n_layers) for sh in range(n_heads)]
+    for src_layer, src_head in tqdm(
+        src_pairs,
+        desc=f"Direct path patch — all sources [{component}]",
+        disable=not verbose,
+    ):
+        results[src_layer, src_head] = get_act_patch_direct_path(
+            model=model,
+            corrupted_tokens=corrupted_tokens,
+            clean_cache=clean_cache,
+            corrupted_cache=corrupted_cache,
+            patching_metric=patching_metric,
+            src_layer=src_layer,
+            src_head=src_head,
+            component=component,
+            verbose=False,
+        )
+    return results

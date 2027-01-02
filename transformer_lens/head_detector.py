@@ -32,6 +32,8 @@ CACHE_WITH_SEQ_LIST_ERR = (
     "and let each prompt be run separately."
 )
 
+EMPTY_SEQ_LIST_ERR = "`seq` is an empty list; pass at least one prompt."
+
 SEQ_LEN_ERR = "The sequence must be non-empty and must fit within the model's context window."
 
 DET_PAT_NOT_SQUARE_ERR = "The detection pattern must be a lower triangular matrix of shape (sequence_length, sequence_length); sequence_length=%d; got detection pattern of shape %s"
@@ -85,17 +87,18 @@ def detect_head(
 
     Args:
         model: Model being used.
-        seq: String or list of strings being fed to the model.
-        head_name: Name of an existing head in HEAD_NAMES we want to check. Must pass either a
-            head_name or a detection_pattern, but not both!
-        detection_pattern: (sequence_length, sequence_length)nTensor representing what attention
+        seq: String or list of strings being fed to the model. A list is scored one prompt at a
+            time and averaged; with a tensor `detection_pattern`, every prompt in it must tokenise
+            to the pattern's sequence length.
+        detection_pattern: (sequence_length, sequence_length) Tensor representing what attention
             pattern corresponds to the head we're looking for or the name of a pre-specified head.
             Currently available heads are: `["previous_token_head", "duplicate_token_head",
             "induction_head"]`.
         heads: If specific attention heads is given here, all other heads' score is set to -1.
             Useful for IOI-style circuit analysis. Heads can be specified as a list of tuples (layer,
             head) or a dictionary mapping a layer to heads within that layer that we want to
-            analyze. cache: Include the cache to save time if you want.
+            analyze.
+        cache: Include the cache to save time if you want.
         exclude_bos: Exclude attention paid to the beginning of sequence token.
         exclude_current_token: Exclude attention paid to the current token.
         error_measure: `"mul"` for using element-wise multiplication. `"abs"` for using absolute
@@ -105,38 +108,44 @@ def detect_head(
         Tensor representing the score for each attention head.
     """
 
-    cfg = model.cfg
-    tokens = model.to_tokens(seq).to(cfg.device)
-    seq_len = tokens.shape[-1]
-
     # Validate error_measure
 
     assert error_measure in get_args(
         ErrorMeasure
     ), f"Invalid error_measure={error_measure}; valid values are {get_args(ErrorMeasure)}"
 
+    if isinstance(seq, list):
+        # One cache cannot serve multiple prompts, and each prompt needs its own
+        # batch dimension removed before its score can be averaged.
+        if cache is not None:
+            raise ValueError(CACHE_WITH_SEQ_LIST_ERR)
+        if not seq:
+            raise ValueError(EMPTY_SEQ_LIST_ERR)
+        batch_scores = [
+            detect_head(
+                model,
+                batch_seq,
+                detection_pattern,
+                heads=heads,
+                exclude_bos=exclude_bos,
+                exclude_current_token=exclude_current_token,
+                error_measure=error_measure,
+            )
+            for batch_seq in seq
+        ]
+        return torch.stack(batch_scores).mean(0)
+
+    cfg = model.cfg
+    # Without truncation, so a sequence longer than the context window keeps
+    # its length and is rejected below rather than cut silently to n_ctx.
+    tokens = model.to_tokens(seq, truncate=False).to(cfg.device)
+    seq_len = tokens.shape[-1]
+    # Checked before anything is sized from tokens, so an over-long prompt fails fast.
+    assert 1 < seq_len <= cfg.n_ctx, SEQ_LEN_ERR
+
     # Validate detection pattern if it's a string
     if isinstance(detection_pattern, str):
         assert detection_pattern in HEAD_NAMES, INVALID_HEAD_NAME_ERR % detection_pattern
-        if isinstance(seq, list):
-            # Every other argument is forwarded below. `cache` deliberately is
-            # not, because one cache holds the activations of one prompt and
-            # cannot serve the rest. Say so rather than dropping it quietly.
-            if cache is not None:
-                raise ValueError(CACHE_WITH_SEQ_LIST_ERR)
-            batch_scores = [
-                detect_head(
-                    model,
-                    batch_seq,
-                    detection_pattern,
-                    heads=heads,
-                    exclude_bos=exclude_bos,
-                    exclude_current_token=exclude_current_token,
-                    error_measure=error_measure,
-                )
-                for batch_seq in seq
-            ]
-            return torch.stack(batch_scores).mean(0)
         detection_pattern = cast(
             torch.Tensor,
             eval(f"get_{detection_pattern}_detection_pattern(tokens.cpu())"),
@@ -148,8 +157,6 @@ def detect_head(
             "Using detection pattern with values other than 0 or 1 with error_measure 'mul'"
         )
 
-    # Validate inputs and detection pattern shape
-    assert 1 < tokens.shape[-1] < cfg.n_ctx, SEQ_LEN_ERR
     assert (
         is_lower_triangular(detection_pattern) and seq_len == detection_pattern.shape[0]
     ), DET_PAT_NOT_SQUARE_ERR % (seq_len, detection_pattern.shape)
@@ -188,7 +195,7 @@ def detect_head(
 def get_previous_token_head_detection_pattern(
     tokens: torch.Tensor,  # [batch (1) x pos]
 ) -> torch.Tensor:
-    """Outputs a detection score for [previous token heads](https://dynalist.io/d/n2ZWtnoYHrU1s4vnFSAQ519J#z=0O5VOHe9xeZn8Ertywkh7ioc).
+    """Outputs a detection pattern for [previous token heads](https://dynalist.io/d/n2ZWtnoYHrU1s4vnFSAQ519J#z=0O5VOHe9xeZn8Ertywkh7ioc).
 
     Args:
       tokens: Tokens being fed to the model.
@@ -203,10 +210,10 @@ def get_previous_token_head_detection_pattern(
 def get_duplicate_token_head_detection_pattern(
     tokens: torch.Tensor,  # [batch (1) x pos]
 ) -> torch.Tensor:
-    """Outputs a detection score for [duplicate token heads](https://dynalist.io/d/n2ZWtnoYHrU1s4vnFSAQ519J#z=2UkvedzOnghL5UHUgVhROxeo).
+    """Outputs a detection pattern for [duplicate token heads](https://dynalist.io/d/n2ZWtnoYHrU1s4vnFSAQ519J#z=2UkvedzOnghL5UHUgVhROxeo).
 
     Args:
-      sequence: String being fed to the model.
+      tokens: Tokens being fed to the model.
     """
     # [pos x pos]
     token_pattern = tokens.repeat(tokens.shape[-1], 1).numpy()
@@ -223,10 +230,10 @@ def get_duplicate_token_head_detection_pattern(
 def get_induction_head_detection_pattern(
     tokens: torch.Tensor,  # [batch (1) x pos]
 ) -> torch.Tensor:
-    """Outputs a detection score for [induction heads](https://dynalist.io/d/n2ZWtnoYHrU1s4vnFSAQ519J#z=_tFVuP5csv5ORIthmqwj0gSY).
+    """Outputs a detection pattern for [induction heads](https://dynalist.io/d/n2ZWtnoYHrU1s4vnFSAQ519J#z=_tFVuP5csv5ORIthmqwj0gSY).
 
     Args:
-      sequence: String being fed to the model.
+      tokens: Tokens being fed to the model.
     """
     duplicate_pattern = get_duplicate_token_head_detection_pattern(tokens)
 
@@ -260,7 +267,7 @@ def compute_head_attention_similarity_score(
       attention_pattern: Lower triangular matrix (Tensor) representing the attention pattern of a particular attention head.
       detection_pattern: Lower triangular matrix (Tensor) representing the attention pattern we are looking for.
       exclude_bos: `True` if the beginning-of-sentence (BOS) token should be omitted from comparison. `False` otherwise.
-      exclude_bcurrent_token: `True` if the current token at each position should be omitted from comparison. `False` otherwise.
+      exclude_current_token: `True` if the current token at each position should be omitted from comparison. `False` otherwise.
       error_measure: "abs" for using absolute values of element-wise differences as the error measure. "mul" for using element-wise multiplication (legacy code).
     """
     assert is_square(

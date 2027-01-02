@@ -40,6 +40,7 @@ import torch
 
 from .constants import DEFAULTS, ERRORS, INPUT_FIELDS, OUTPUT_FIELDS
 from .utils import (
+    check_decoder_only_for_salience,
     check_lit_installed,
     clean_token_strings,
     extract_attention_from_cache,
@@ -85,7 +86,7 @@ class TransformerLensLITConfig:
     output_embeddings: bool = DEFAULTS.OUTPUT_EMBEDDINGS
     output_all_layers: bool = DEFAULTS.OUTPUT_ALL_LAYERS
     embedding_layers: Optional[List[int]] = None
-    prepend_bos: bool = DEFAULTS.PREPEND_BOS
+    prepend_bos: Optional[bool] = DEFAULTS.PREPEND_BOS
     device: Optional[str] = None
 
 
@@ -375,7 +376,14 @@ class TransformerLensLIT(_LITModelBase):  # type: ignore[valid-type,misc]
 
         Returns:
             Output dictionary with predictions.
+
+        Raises:
+            ValueError: If gradients are enabled and the model is encoder-decoder.
         """
+        # Refuse before the embedding extraction, which would fail first with a KeyError.
+        if self.config.compute_gradients:
+            check_decoder_only_for_salience(self.model)
+
         text = example[INPUT_FIELDS.TEXT]
 
         # Check for pre-tokenized input (reserved for future use)
@@ -536,7 +544,11 @@ class TransformerLensLIT(_LITModelBase):  # type: ignore[valid-type,misc]
 
         Returns:
             Dictionary with gradient arrays.
+
+        Raises:
+            ValueError: If the model is encoder-decoder.
         """
+        check_decoder_only_for_salience(self.model)
         output = {}
 
         # Tokenize
@@ -551,24 +563,19 @@ class TransformerLensLIT(_LITModelBase):  # type: ignore[valid-type,misc]
         # Get target mask if provided
         target_mask = example.get(INPUT_FIELDS.TARGET_MASK)
 
-        # Get embeddings with gradient tracking
+        input_embeds: Optional[torch.Tensor] = None
+
+        def capture_embeddings(out: torch.Tensor, hook: Any) -> torch.Tensor:
+            nonlocal input_embeds
+            input_embeds = out.detach().clone().requires_grad_(True)
+            return input_embeds
+
         with torch.enable_grad():
-            # Get input embeddings and make them a leaf tensor for gradients
-            embed = self.model.embed(input_tokens).detach().clone()
-            embed.requires_grad_(True)
-
-            # Add positional embeddings if applicable
-            if self.model.cfg.positional_embedding_type == "standard":
-                # W_pos indexed by POSITION. Calling pos_embed(input_tokens) on
-                # a bridge routes to HF's wpe, which embeds whatever ids it is
-                # given — token ids, here — silently producing wrong positions.
-                pos_embed = self.model.W_pos[: input_tokens.shape[1]].unsqueeze(0)
-                residual = embed + pos_embed
-            else:
-                residual = embed
-
-            # Forward through the rest of the model
-            logits = self.model(residual, start_at_layer=0)
+            # Make the embedding component's output a leaf tensor. The model's own forward then
+            # applies positions and any embedding normalization (e.g. Bloom's embed_ln).
+            logits = self.model.run_with_hooks(
+                input_tokens, fwd_hooks=[("embed.hook_out", capture_embeddings)]
+            )
 
             # Compute loss or target logit
             if target_mask is not None:
@@ -580,15 +587,16 @@ class TransformerLensLIT(_LITModelBase):  # type: ignore[valid-type,misc]
             target_idx = token_ids[-1].item()  # Predict last token
             target_logit = logits[0, -2, target_idx]  # Logit at second-to-last position
 
-            # Backward pass
-            target_logit.backward()
+            # autograd.grad, unlike backward(), leaves no .grad buffers on the model's parameters.
+            embed_grad = (
+                None
+                if input_embeds is None
+                else torch.autograd.grad(target_logit, input_embeds, allow_unused=True)[0]
+            )
 
-            # Get gradients - now embed is a leaf tensor so grad should be populated
-            if embed.grad is None:
-                # Fallback: return zeros if gradients couldn't be computed
-                gradients = torch.zeros_like(embed[0])
-            else:
-                gradients = embed.grad[0]  # [seq_len, d_model]
+        if embed_grad is None:
+            raise RuntimeError("embed.hook_out did not run, so no embedding gradient was captured")
+        gradients = embed_grad[0]  # [seq_len, d_model]
 
         # Return the full gradient tensor - LIT computes norms internally
         # TokenGradients expects shape [num_tokens, emb_dim]

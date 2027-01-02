@@ -587,6 +587,66 @@ class TestBaichuanAttentionBridgeRotary:
         assert torch.equal(present_k[:, :, :past_len, :], past_k)
         assert torch.equal(present_v[:, :, :past_len, :], past_v)
 
+    @pytest.mark.parametrize("hook_name", ["hook_rot_q", "hook_rot_k"])
+    def test_edit_at_rotary_hook_reaches_the_output(self, hook_name: str) -> None:
+        # The adapter switches the config to rotary, which is what registers the hooks.
+        rotary_cfg = BaichuanArchitectureAdapter(_make_cfg(n_heads=8, d_model=64)).cfg
+        bridge, _, head_dim = _wire_bridge(rotary_cfg)
+        o_proj = bridge.o.original_component
+        assert isinstance(o_proj, nn.Linear)
+        nn.init.eye_(o_proj.weight)
+
+        seq = 4
+        generator = torch.Generator().manual_seed(0)
+        q, k, v = (torch.randn(1, seq, rotary_cfg.d_model, generator=generator) for _ in range(3))
+        position_ids = torch.arange(seq).unsqueeze(0)
+        seen: list[torch.Size] = []
+
+        def zero(tensor: torch.Tensor, hook: Any) -> torch.Tensor:
+            seen.append(tensor.shape)
+            return torch.zeros_like(tensor)
+
+        with torch.no_grad():
+            clean = bridge._reconstruct_attention(q, k, v, position_ids=position_ids)[0]
+            getattr(bridge, hook_name).add_hook(zero)
+            try:
+                edited = bridge._reconstruct_attention(q, k, v, position_ids=position_ids)[0]
+            finally:
+                getattr(bridge, hook_name).remove_hooks()
+
+        # Head-major: standalone construction skips the bridge's [batch, pos, head, d] conversion.
+        assert seen == [torch.Size([1, rotary_cfg.n_heads, seq, head_dim])]
+        # All scores 0 gives uniform causal attention; with an identity o_proj that is the running mean of v.
+        running_mean = v.cumsum(dim=1) / torch.arange(1, seq + 1)[None, :, None]
+        assert (clean - running_mean).abs().max() > 1e-3
+        torch.testing.assert_close(edited, running_mean)
+
+    def test_rotary_hooks_see_only_the_new_positions_with_a_past_cache(self) -> None:
+        rotary_cfg = BaichuanArchitectureAdapter(_make_cfg(n_heads=8, d_model=64)).cfg
+        bridge, _, head_dim = _wire_bridge(rotary_cfg)
+        past_len, seq = 3, 1
+        past = torch.randn(2, 1, rotary_cfg.n_heads, past_len, head_dim).unbind(0)
+        q = torch.randn(1, seq, rotary_cfg.d_model)
+        seen: dict[str, torch.Size] = {}
+        for name in ("hook_rot_q", "hook_rot_k"):
+            getattr(bridge, name).add_hook(
+                lambda tensor, hook: seen.__setitem__(hook.name, tensor.shape)
+            )
+        try:
+            bridge._reconstruct_attention(
+                q,
+                q.clone(),
+                q.clone(),
+                past_key_value=(past[0], past[1]),
+                position_ids=torch.tensor([[past_len]]),
+                use_cache=True,
+            )
+        finally:
+            for name in ("hook_rot_q", "hook_rot_k"):
+                getattr(bridge, name).remove_hooks()
+        expected = torch.Size([1, rotary_cfg.n_heads, seq, head_dim])
+        assert seen == {"hook_rot_q": expected, "hook_rot_k": expected}
+
 
 # ---------------------------------------------------------------------------
 # prepare_loading: bitsandbytes preflight

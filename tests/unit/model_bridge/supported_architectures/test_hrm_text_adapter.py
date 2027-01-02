@@ -130,7 +130,7 @@ class TestHrmTextConfigAttributes:
         assert adapter.supports_center_writing_weights is False
 
     def test_applicable_phases(self, adapter):
-        assert adapter.applicable_phases == [1, 2, 3]
+        assert adapter.applicable_phases == [1, 2, 3, 4]
 
 
 class TestHrmTextBlockTypes:

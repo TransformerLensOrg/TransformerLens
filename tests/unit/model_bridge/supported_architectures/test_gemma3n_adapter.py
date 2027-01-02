@@ -71,7 +71,22 @@ def test_config_flags():
     assert a.supports_fold_ln is False
     assert a.weight_processing_conversions == {}
     assert a.cfg.normalization_type == "RMS"
-    assert a.cfg.rmsnorm_uses_offset is True
+
+
+def test_rmsnorm_offset_flag_matches_hf_norm():
+    """cfg.rmsnorm_uses_offset describes how Gemma3nRMSNorm applies its weight."""
+    from transformers.models.gemma3n.modeling_gemma3n import Gemma3nRMSNorm
+
+    torch.manual_seed(0)
+    d_model = 16
+    norm = Gemma3nRMSNorm(d_model, eps=1e-6)
+    with torch.no_grad():
+        norm.weight.copy_(torch.rand(d_model) + 0.5)
+        x = torch.randn(3, d_model)
+        x_hat = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + norm.eps)
+        w = norm.weight
+        expected = x_hat * ((1.0 + w) if _adapter().cfg.rmsnorm_uses_offset else w)
+        torch.testing.assert_close(norm(x), expected)
 
 
 def test_text_path_nested_under_language_model():
@@ -100,14 +115,21 @@ def test_altup_block_decomposition():
         "mlp",
     ):
         assert name in blocks.submodules
-    for norm in (
-        "input_layernorm",
-        "post_attention_layernorm",
-        "pre_feedforward_layernorm",
-        "post_feedforward_layernorm",
-        "post_per_layer_input_norm",
+    for key, hf_name in (
+        ("ln1", "input_layernorm"),
+        ("ln1_post", "post_attention_layernorm"),
+        ("ln2", "pre_feedforward_layernorm"),
+        ("ln2_post", "post_feedforward_layernorm"),
+        ("post_per_layer_input_norm", "post_per_layer_input_norm"),
     ):
-        assert norm in blocks.submodules
+        assert blocks.submodules[key].name == hf_name
+
+
+def test_contribution_aliases_point_at_post_norm_outputs():
+    """The residual contribution is the post-sublayer norm output (Gemma 2/3 contract)."""
+    blocks = _adapter().component_mapping["blocks"]
+    assert blocks.hook_aliases["hook_attn_out"] == "ln1_post.hook_out"
+    assert blocks.hook_aliases["hook_mlp_out"] == "ln2_post.hook_out"
 
 
 def test_kv_shared_submodules_are_optional():

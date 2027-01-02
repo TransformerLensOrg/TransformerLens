@@ -131,6 +131,23 @@ def _phases_to_run(arch: str, phases: list[int]) -> list[int]:
     return [p for p in phases if p in applicable or p in MODALITY_PHASES]
 
 
+def _effective_and_runnable_phases(
+    arch: str, phases: Optional[list[int]]
+) -> tuple[list[int], list[int]]:
+    """``(requested phases, phases the adapter actually runs)``; None requests the arch default."""
+    requested = phases if phases is not None else _default_phases_for_architecture(arch)
+    return requested, _phases_to_run(arch, requested)
+
+
+def _runs_phase_4(candidates: list["ModelCandidate"], phases: Optional[list[int]]) -> bool:
+    """Whether any candidate runs Phase 4, so the text-quality judge is needed."""
+    for candidate in candidates:
+        arch = candidate.architecture_id
+        if 4 in _effective_and_runnable_phases(arch, phases)[1]:
+            return True
+    return False
+
+
 def _full_and_core_phases(arch: str) -> tuple[set[int], set[int]]:
     """``(full verification set, core subset)`` for this architecture -- the single
     source for both default phase selection and the status-writing decision."""
@@ -738,7 +755,10 @@ def _build_verified_note(
     quality metric, not a pass/fail comparison. It only contributes a "low
     text quality" flag when below threshold.
     """
-    from transformer_lens.benchmarks.utils import BenchmarkSeverity
+    from transformer_lens.benchmarks.utils import (
+        SEEDED_FORWARD_RESULT,
+        BenchmarkSeverity,
+    )
 
     issue_parts: list[str] = []
     low_text_quality = False
@@ -781,6 +801,9 @@ def _build_verified_note(
         # Keep the gap visible in the registry until prompt coverage is added.
         reason = p4_uncovered.split("—")[0].replace("P4 skipped:", "").strip()
         suffix = f"; P4 skipped (uncovered: {reason} — file a coverage issue)"
+    if any(r.name == SEEDED_FORWARD_RESULT for r in all_results):
+        # Parity here is conditional on the seed, which a reader of the scores cannot see.
+        suffix += "; stochastic forward, compared under a fixed seed"
 
     if issue_parts and low_text_quality:
         return (
@@ -954,10 +977,11 @@ def verify_models(
     # phases stays None = full verification for the model.
 
     # Pre-load the Phase-4 judge so it persists across all models in the batch
-    # instead of being loaded and destroyed for each one.
+    # instead of being loaded and destroyed for each one. Only when some model
+    # runs Phase 4: otherwise it holds ~2.3 GB the models need.
     _judge_model = None
     _judge_tokenizer = None
-    if phases is None or 4 in phases:
+    if _runs_phase_4(candidates, phases):
         try:
             from transformer_lens.benchmarks.text_quality import (
                 JUDGE_MODEL_ID,
@@ -1019,8 +1043,7 @@ def verify_models(
         )
 
         adapter_cls = SUPPORTED_ARCHITECTURES.get(arch)
-        eff_phases = phases if phases is not None else _default_phases_for_architecture(arch)
-        phases_to_run = _phases_to_run(arch, eff_phases)
+        eff_phases, phases_to_run = _effective_and_runnable_phases(arch, phases)
         if adapter_cls is not None and not phases_to_run:
             applicable = getattr(adapter_cls, "applicable_phases", list(TEXT_PHASES))
             note = (
@@ -1082,7 +1105,7 @@ def verify_models(
         resolved_profile = str(resolve_profile(model_id, arch, registry_prompt_profile(model_id)))
         if not quiet:
             print(f"  Prompt profile: {resolved_profile}")
-            print(f"  Running phases {phases} in a single benchmark call...")
+            print(f"  Running phases {phases_to_run} in a single benchmark call...")
         try:
             all_results = run_benchmark_suite(
                 model_id,
@@ -1449,8 +1472,7 @@ def _print_dry_run(
         models = by_arch[arch]
         # Same per-architecture default as the real run, so the dry run's
         # memory estimates cover the phases that will actually execute.
-        eff_phases = phases if phases is not None else _default_phases_for_architecture(arch)
-        phases_to_run = _phases_to_run(arch, eff_phases)
+        eff_phases, phases_to_run = _effective_and_runnable_phases(arch, phases)
         print(f"  {arch} ({len(models)} models):")
         for c in models:
             try:

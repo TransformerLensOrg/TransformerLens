@@ -135,9 +135,8 @@ class TestFalconH1AdapterConfig:
         # 2*d_ssm + conv_dim + mamba_n_heads = 64 + 40 + 4 = 108
         assert getattr(adapter.cfg, "expected_in_proj_out_features", None) == 108
 
-    def test_applicable_phases_empty(self) -> None:
-        # verify_models is transformer-shaped; SSM hybrids skip it.
-        assert FalconH1ArchitectureAdapter.applicable_phases == []
+    def test_applicable_phases_full(self) -> None:
+        assert FalconH1ArchitectureAdapter.applicable_phases == [1, 2, 3, 4]
 
 
 class TestFalconH1ConvDimFormula:

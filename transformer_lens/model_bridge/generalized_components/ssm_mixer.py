@@ -8,6 +8,9 @@ from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge.generalized_components.base import (
     GeneralizedComponent,
 )
+from transformer_lens.model_bridge.generalized_components.depthwise_conv1d import (
+    route_causal_conv1d,
+)
 from transformer_lens.model_bridge.generalized_components.ssm_protocol import (
     SSMStateHookMixin,
 )
@@ -75,12 +78,17 @@ class SSMMixerBridge(SSMStateHookMixin, GeneralizedComponent):
             hidden_states = self.hook_in(kwargs["hidden_states"])
             kwargs["hidden_states"] = hidden_states
 
-        # Eager-scan slow path: opt-in, prefill only (no cache_params). Keyed on
-        # explicit state, never on hook-registry introspection.
-        if self.eager_scan and hidden_states is not None and kwargs.get("cache_params") is None:
+        # Eager-scan slow path: opt-in, prefill only (no cache). Keyed on
+        # explicit state, never on hook-registry introspection. transformers >= 5.24
+        # passes the cache as `cache`, earlier versions as `cache_params`.
+        has_cache = kwargs.get("cache") is not None or kwargs.get("cache_params") is not None
+        if self.eager_scan and hidden_states is not None and not has_cache:
             output: Any = self._eager_scan_forward(hidden_states, kwargs.get("attention_mask"))
         else:
-            output = self.original_component(*args, **kwargs)
+            # transformers >= 5.15 calls a module-level causal_conv1d_fn with
+            # conv1d's weight; route it through the conv1d bridge so its hooks fire.
+            with route_causal_conv1d(self.original_component, "conv1d"):
+                output = self.original_component(*args, **kwargs)
 
         # Hook the primary output tensor, preserving tuple structure
         if isinstance(output, tuple) and len(output) > 0:
@@ -111,8 +119,10 @@ class SSMMixerBridge(SSMStateHookMixin, GeneralizedComponent):
         for a propagating state edit.
 
         When the wrapped mixer exposes ``dt_layernorm`` / ``b_layernorm`` /
-        ``c_layernorm`` (Jamba), those norms run after ``x_proj`` so the scan
-        matches HF's selective-param path.
+        ``c_layernorm`` (Jamba, and FalconMamba from transformers 5.15), those norms
+        run after ``x_proj`` so the scan matches HF's selective-param path. Only when
+        the mixer has no such modules does the scan apply FalconMamba's parameter-free
+        RMS itself, from ``rms_eps``.
 
         Kernel-divergence caveat: reproduces HF's scan only to fp tolerance
         (≈1e-6 fp32), never bit-for-bit. O(seq) Python; materializes an
@@ -142,9 +152,11 @@ class SSMMixerBridge(SSMStateHookMixin, GeneralizedComponent):
         # Jamba (and forks) apply RMSNorm to dt/B/C after x_proj; stock Mamba-1 does not.
         ssm_params = oc.x_proj(x.transpose(1, 2))  # [b, seq, dt_rank + 2*state]
         time_step, B, C = ssm_params.split([dt_rank, state, state], dim=-1)  # B, C: [b, seq, state]
-        # FalconMamba applies a parameter-free RMS to B/C/dt before dt_proj.
+        # Older FalconMamba mixers apply a parameter-free RMS to B/C/dt before dt_proj.
         rms_eps = getattr(oc, "rms_eps", None)
-        if rms_eps is not None:
+        # From transformers 5.15 the mixer's dt/b/c_layernorm modules apply it below instead,
+        # so rms_eps is used only when those modules are absent.
+        if rms_eps is not None and getattr(oc, "dt_layernorm", None) is None:
             B = _weightless_rms(B, rms_eps)
             C = _weightless_rms(C, rms_eps)
             time_step = _weightless_rms(time_step, rms_eps)

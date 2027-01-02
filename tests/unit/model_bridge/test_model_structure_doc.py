@@ -81,8 +81,8 @@ def doc_text() -> str:
     return DOC.read_text()
 
 
-def _alias_table_rows(doc_text: str) -> list[tuple[str, set[str]]]:
-    """(legacy name, accepted canonical targets) per row of the legacy alias table."""
+def _alias_table_rows(doc_text: str) -> list[tuple[str, set[str], bool]]:
+    """(legacy name, accepted canonical targets, absent on rotary models) per table row."""
     section = doc_text.split("### Legacy alias table", 1)[1].split("\n## ", 1)[0]
     rows = []
     for line in section.splitlines():
@@ -96,7 +96,7 @@ def _alias_table_rows(doc_text: str) -> list[tuple[str, set[str]]]:
         # A "not X" note names a hook the alias must NOT resolve to.
         if "not " in cells[2]:
             note_hooks = set()
-        rows.append((legacy[0], {canonical[0]} | note_hooks))
+        rows.append((legacy[0], {canonical[0]} | note_hooks, "absent on rotary" in cells[2]))
     assert len(rows) >= 15
     return rows
 
@@ -112,8 +112,12 @@ def _cache(bridge: TransformerBridge, seed: int = 1):
 def test_alias_table_rows_resolve_on_both_bridges(bridges, doc_text):
     for name, bridge in bridges.items():
         alias_map = build_alias_to_canonical_map(bridge.hook_dict)
-        for legacy, accepted in _alias_table_rows(doc_text):
+        rotary = "rotary_emb.hook_cos" in bridge.hook_dict
+        for legacy, accepted, absent_on_rotary in _alias_table_rows(doc_text):
             legacy_0 = legacy.replace("{i}", "0")
+            if absent_on_rotary and rotary:
+                assert legacy_0 not in bridge.hook_dict, f"{name}: {legacy} should be absent"
+                continue
             accepted_0 = {a.replace("{i}", "0") for a in accepted}
             assert legacy_0 in alias_map, f"{name}: {legacy} is not an alias"
             assert (

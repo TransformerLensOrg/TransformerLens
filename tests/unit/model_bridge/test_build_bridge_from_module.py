@@ -5,6 +5,8 @@ v4 merge is a no-op for users importing from this module.
 """
 from __future__ import annotations
 
+import logging
+
 import pytest
 import torch
 
@@ -80,6 +82,33 @@ def test_device_defaults_to_model_first_param():
     assert "cpu" in bridge.cfg.device.lower()
 
 
+def test_explicit_dtype_is_applied_to_the_model():
+    cfg = _build_cfg()
+    model = _native(cfg)
+
+    bridge = build_bridge_from_module(
+        model, architecture="TransformerLensNative", tl_config=cfg, dtype=torch.float16
+    )
+
+    assert {p.dtype for p in model.parameters() if p.is_floating_point()} == {torch.float16}
+    assert bridge.cfg.dtype is torch.float16
+
+
+def test_cfg_dtype_reports_the_parameters_when_a_request_is_not_applied(caplog):
+    # Meta parameters are never cast (accelerate's offload placeholders live there too),
+    # so the request cannot take effect; cfg must say what the model is, and say why.
+    cfg = _build_cfg()
+    model = _native(cfg).to("meta")
+
+    with caplog.at_level(logging.WARNING):
+        bridge = build_bridge_from_module(
+            model, architecture="TransformerLensNative", tl_config=cfg, dtype=torch.float16
+        )
+
+    assert bridge.cfg.dtype is torch.float32
+    assert "dtype=torch.float16 was requested" in caplog.text
+
+
 def test_does_not_mutate_supplied_model_dtype():
     cfg = _build_cfg()
     model = _native(cfg).to(dtype=torch.bfloat16)
@@ -90,6 +119,49 @@ def test_does_not_mutate_supplied_model_dtype():
     # the same parameters under different names; what matters is that no
     # parameter got silently cast to a different dtype.
     assert before_dtypes == after_dtypes == {torch.bfloat16}
+
+
+def test_explicit_device_is_applied_to_the_model():
+    # meta is the one target besides cpu that every machine can move to, so the move shows.
+    cfg = _build_cfg()
+    model = _native(cfg)
+
+    bridge = build_bridge_from_module(
+        model, architecture="TransformerLensNative", tl_config=cfg, device="meta"
+    )
+
+    assert {p.device.type for p in model.parameters()} == {"meta"}
+    assert bridge.cfg.device == "meta"
+
+
+def test_cfg_device_reports_the_parameters_when_a_request_is_not_applied(caplog):
+    # Meta parameters have nothing to move, so the request cannot land.
+    cfg = _build_cfg()
+    model = _native(cfg).to("meta")
+
+    with caplog.at_level(logging.WARNING):
+        bridge = build_bridge_from_module(
+            model, architecture="TransformerLensNative", tl_config=cfg, device="cpu"
+        )
+
+    assert bridge.cfg.device == "meta"
+    assert "device=cpu was requested" in caplog.text
+
+
+def test_dispatched_model_rejects_a_conflicting_device_and_accepts_its_own():
+    cfg = _build_cfg()
+    model = _native(cfg)
+    model.hf_device_map = {"": "cpu"}
+
+    with pytest.raises(ValueError, match="does not move dispatched or quantized"):
+        build_bridge_from_module(
+            model, architecture="TransformerLensNative", tl_config=cfg, device="cuda"
+        )
+
+    bridge = build_bridge_from_module(
+        model, architecture="TransformerLensNative", tl_config=cfg, device="cpu"
+    )
+    assert bridge.cfg.device == "cpu"
 
 
 def test_post_adapter_hook_runs_before_prepare_model():

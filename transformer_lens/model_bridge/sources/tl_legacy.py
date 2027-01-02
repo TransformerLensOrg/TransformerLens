@@ -27,6 +27,42 @@ from transformer_lens.utilities.tl_checkpoint_conversion import convert_tl_check
 
 TL_LEGACY_PREFIXES = ("NeelNanda/", "ArthurConmy/", "Baidicoot/")
 
+# The known legacy TL-format repos. These namespaces also host ordinary HF-format
+# models (e.g. Baidicoot/Llama-3-8B-Instruct-LAT), so boot_transformers routes on
+# this exact list rather than on TL_LEGACY_PREFIXES.
+TL_LEGACY_MODEL_NAMES = frozenset(
+    {
+        "ArthurConmy/redwood_attn_2l",
+        "Baidicoot/Othello-GPT-Transformer-Lens",
+        "NeelNanda/Attn-Only-2L512W-Shortformer-6B-big-lr",
+        "NeelNanda/Attn_Only_1L512W_C4_Code",
+        "NeelNanda/Attn_Only_2L512W_C4_Code",
+        "NeelNanda/Attn_Only_3L512W_C4_Code",
+        "NeelNanda/Attn_Only_4L512W_C4_Code",
+        "NeelNanda/GELU_1L512W_C4_Code",
+        "NeelNanda/GELU_2L512W_C4_Code",
+        "NeelNanda/GELU_3L512W_C4_Code",
+        "NeelNanda/GELU_4L512W_C4_Code",
+        "NeelNanda/SoLU_10L1280W_C4_Code",
+        "NeelNanda/SoLU_10L_v22_old",
+        "NeelNanda/SoLU_12L1536W_C4_Code",
+        "NeelNanda/SoLU_12L_v23_old",
+        "NeelNanda/SoLU_1L512W_C4_Code",
+        "NeelNanda/SoLU_1L512W_Wiki_Finetune",
+        "NeelNanda/SoLU_1L_v9_old",
+        "NeelNanda/SoLU_2L512W_C4_Code",
+        "NeelNanda/SoLU_2L_v10_old",
+        "NeelNanda/SoLU_3L512W_C4_Code",
+        "NeelNanda/SoLU_4L512W_C4_Code",
+        "NeelNanda/SoLU_4L512W_Wiki_Finetune",
+        "NeelNanda/SoLU_4L_v11_old",
+        "NeelNanda/SoLU_6L768W_C4_Code",
+        "NeelNanda/SoLU_6L_v13_old",
+        "NeelNanda/SoLU_8L1024W_C4_Code",
+        "NeelNanda/SoLU_8L_v21_old",
+    }
+)
+
 
 def _fetch_json(repo_id: str, filename: str) -> dict:
     from huggingface_hub import hf_hub_download
@@ -42,11 +78,6 @@ def derive_tl_legacy_config(repo_id: str) -> TransformerBridgeConfig:
         "architecture", "neel" if "_old" not in repo_id else "neel-solu-old"
     )
     normalization = cfg_json.get("normalization", cfg_json.get("normalization_type"))
-    if cfg_json.get("shortformer_pos", False):
-        raise NotImplementedError(
-            f"{repo_id} uses shortformer positional embeddings, which the native "
-            "bridge does not implement."
-        )
     cfg = TransformerBridgeConfig(
         d_model=cfg_json["d_model"],
         n_layers=cfg_json["n_layers"],
@@ -59,7 +90,9 @@ def derive_tl_legacy_config(repo_id: str) -> TransformerBridgeConfig:
         attn_only=cfg_json["attn_only"],
         final_rms=cfg_json.get("final_rms", False),
         normalization_type=normalization,
-        positional_embedding_type="standard",
+        positional_embedding_type=(
+            "shortformer" if cfg_json.get("shortformer_pos", False) else "standard"
+        ),
         tokenizer_name=cfg_json.get("tokenizer_name"),
         architecture="TransformerLensNative",
     )
@@ -202,7 +235,14 @@ def boot(
     if tokenizer is None and cfg.tokenizer_name is not None:
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(cfg.tokenizer_name)
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(cfg.tokenizer_name)
+        # tokenizers raises a bare Exception for malformed files (redwood_tokenizer's merges).
+        except Exception as e:
+            raise RuntimeError(
+                f"Could not load tokenizer {cfg.tokenizer_name!r} for {model_name!r}. "
+                "Pass a compatible tokenizer with boot_tl_legacy(..., tokenizer=...)."
+            ) from e
 
     from transformer_lens.model_bridge.sources.native import boot as _boot_native
 

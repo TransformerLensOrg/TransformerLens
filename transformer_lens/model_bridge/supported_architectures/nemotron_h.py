@@ -28,6 +28,10 @@ Key adapter decisions:
 - MLP layers use ``relu2`` activation (not SwiGLU); ``gated_mlp = False``.
 - ``applicable_phases = [1, 2, 3, 4]``: P1 is exact vs raw HF (passthrough mixers);
   P2/P3 run hook/cache self-checks and HF equivalence; P4 is generation.
+
+Known limitation: on transformers below 5.26 a left-padded row diverges from the
+same prompt run alone (0.23 to 0.54 in log-prob, measured on 5.13.0) because of an
+upstream bug, in Hugging Face and the bridge alike.
 """
 
 from typing import Any
@@ -71,6 +75,9 @@ class NemotronHArchitectureAdapter(ArchitectureAdapter):
     # White-box forward: P1 is exact vs raw HF (passthrough mixers); P2/P3 run
     # hook/cache self-checks and HF equivalence; P4 is generation.
     applicable_phases: list[int] = [1, 2, 3, 4]
+    fold_ln_unfolded_norms = {
+        "norm": "fold_ln has no path into the layer's mixer (Mamba, attention or MLP)"
+    }
 
     def __init__(self, cfg: Any) -> None:
         super().__init__(cfg)

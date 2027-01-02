@@ -112,9 +112,12 @@ class TestSampleLogitsTopK:
         outs = [sample_logits(logits, top_k=1).item() for _ in range(20)]
         assert set(outs) == {1}
 
-    def test_top_k_rejects_non_positive(self):
-        with pytest.raises(AssertionError):
-            sample_logits(torch.randn(1, 4), top_k=0)
+    @pytest.mark.parametrize("temperature", [1.0, 0.0])
+    @pytest.mark.parametrize("top_k", [0, -5])
+    def test_top_k_rejects_non_positive(self, temperature, top_k):
+        # Greedy sampling skips the filtering branch, so the check has to come before it.
+        with pytest.raises(AssertionError, match="top_k has to be greater than 0"):
+            sample_logits(torch.randn(1, 4), top_k=top_k, temperature=temperature)
 
 
 class TestSampleLogitsTemperature:
@@ -136,6 +139,33 @@ class TestSampleLogitsTemperature:
         out = sample_logits(logits, temperature=0.0, repetition_penalty=100.0, tokens=tokens)
         assert out.tolist() == [2]
 
+    @pytest.mark.parametrize("temperature", [-1.0, -0.001])
+    def test_negative_temperature_raises(self, temperature):
+        # A negative temperature used to flip the logits and sample the least likely token.
+        with pytest.raises(ValueError, match="temperature must be non-negative"):
+            sample_logits(torch.tensor([[10.0, 0.0, -10.0]]), temperature=temperature)
+
+
+class TestSampleLogitsRepetitionPenalty:
+    @pytest.mark.parametrize("temperature", [1.0, 0.0])
+    @pytest.mark.parametrize("penalty", [0.0, -2.0])
+    def test_non_positive_penalty_raises(self, temperature, penalty):
+        tokens = torch.zeros((1, 3), dtype=torch.long)
+        with pytest.raises(ValueError, match="repetition_penalty must be positive"):
+            sample_logits(
+                torch.randn(1, 4),
+                temperature=temperature,
+                repetition_penalty=penalty,
+                tokens=tokens,
+            )
+
+    def test_penalty_below_one_is_allowed(self):
+        # Values in (0, 1) encourage repetition (as in HuggingFace) and stay valid.
+        logits = torch.tensor([[1.0, 2.0, 3.0]])
+        tokens = torch.tensor([[1]])
+        out = sample_logits(logits, temperature=0.0, repetition_penalty=0.5, tokens=tokens)
+        assert out.tolist() == [1]  # seen token 1 goes 2.0 -> 4.0 and beats token 2
+
 
 class TestSampleLogitsTopP:
     def test_top_p_keeps_dominant_token(self):
@@ -145,11 +175,12 @@ class TestSampleLogitsTopP:
         outs = [sample_logits(logits, top_p=0.5).item() for _ in range(20)]
         assert set(outs) == {1}
 
-    def test_top_p_rejects_out_of_range(self):
-        with pytest.raises(AssertionError):
-            sample_logits(torch.randn(1, 4), top_p=0.0)
-        with pytest.raises(AssertionError):
-            sample_logits(torch.randn(1, 4), top_p=1.5)
+    @pytest.mark.parametrize("temperature", [1.0, 0.0])
+    @pytest.mark.parametrize("top_p", [0.0, -0.5, 1.5])
+    def test_top_p_rejects_out_of_range(self, temperature, top_p):
+        # Same as top_k: a greedy call must not accept an arbitrary top_p.
+        with pytest.raises(AssertionError, match=r"top_p has to be in \(0, 1\]"):
+            sample_logits(torch.randn(1, 4), top_p=top_p, temperature=temperature)
 
 
 class TestSampleLogitsFreqPenalty:
@@ -164,6 +195,15 @@ class TestSampleLogitsFreqPenalty:
     def test_freq_penalty_requires_tokens(self):
         with pytest.raises(AssertionError):
             sample_logits(torch.randn(1, 4), freq_penalty=1.0)
+
+    @pytest.mark.parametrize("temperature", [1.0, 0.0])
+    def test_negative_freq_penalty_raises(self, temperature):
+        # Only positive penalties are applied, so a negative one must not pass silently.
+        tokens = torch.zeros((1, 5), dtype=torch.long)
+        with pytest.raises(ValueError, match="freq_penalty must be non-negative"):
+            sample_logits(
+                torch.randn(1, 4), temperature=temperature, freq_penalty=-0.5, tokens=tokens
+            )
 
 
 class TestApplyRepetitionPenalty:

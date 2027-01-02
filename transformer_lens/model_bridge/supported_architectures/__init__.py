@@ -151,6 +151,12 @@ from transformer_lens.model_bridge.supported_architectures.mamba2 import Mamba2A
 from transformer_lens.model_bridge.supported_architectures.marian import MarianArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.mbart import MBartArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.mingpt import MingptArchitectureAdapter
+from transformer_lens.model_bridge.supported_architectures.minicpm import (
+    MiniCPMArchitectureAdapter,
+)
+from transformer_lens.model_bridge.supported_architectures.minicpm3 import (
+    MiniCPM3ArchitectureAdapter,
+)
 from transformer_lens.model_bridge.supported_architectures.minimax_m2 import (
     MiniMaxM2ArchitectureAdapter,
 )
@@ -273,6 +279,9 @@ from transformer_lens.model_bridge.supported_architectures.raven import (
 from transformer_lens.model_bridge.supported_architectures.recurrent_gemma import (
     RecurrentGemmaArchitectureAdapter,
 )
+from transformer_lens.model_bridge.supported_architectures.roberta import (
+    RobertaArchitectureAdapter,
+)
 from transformer_lens.model_bridge.supported_architectures.rwkv7 import (
     RWKV7ArchitectureAdapter,
 )
@@ -314,6 +323,9 @@ from transformer_lens.model_bridge.supported_architectures.t5gemma2 import (
 )
 from transformer_lens.model_bridge.supported_architectures.vaultgemma import (
     VaultGemmaArchitectureAdapter,
+)
+from transformer_lens.model_bridge.supported_architectures.whisper import (
+    WhisperArchitectureAdapter,
 )
 from transformer_lens.model_bridge.supported_architectures.xglm import XGLMArchitectureAdapter
 from transformer_lens.model_bridge.supported_architectures.youtu import YoutuArchitectureAdapter
@@ -402,6 +414,8 @@ __all__ = [
     "MarianArchitectureAdapter",
     "MBartArchitectureAdapter",
     "MingptArchitectureAdapter",
+    "MiniCPMArchitectureAdapter",
+    "MiniCPM3ArchitectureAdapter",
     "MiniMaxM2ArchitectureAdapter",
     "MistralArchitectureAdapter",
     "Mistral3ArchitectureAdapter",
@@ -449,6 +463,7 @@ __all__ = [
     "Qwen3_5MultimodalArchitectureAdapter",
     "RavenArchitectureAdapter",
     "RecurrentGemmaArchitectureAdapter",
+    "RobertaArchitectureAdapter",
     "RWKV7ArchitectureAdapter",
     "SeedOssArchitectureAdapter",
     "SmolLM3ArchitectureAdapter",
@@ -459,6 +474,7 @@ __all__ = [
     "T5GemmaArchitectureAdapter",
     "T5Gemma2ArchitectureAdapter",
     "ViTArchitectureAdapter",
+    "WhisperArchitectureAdapter",
     "XGLMArchitectureAdapter",
     "Zamba2ArchitectureAdapter",
     "HrmTextArchitectureAdapter",

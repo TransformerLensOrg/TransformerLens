@@ -4,15 +4,15 @@ wholesale (v5's plain tensor protocol), FF is a delegated MoEBridge with an opti
 
 from typing import Any
 
+import torch
+
 from transformer_lens.model_bridge.generalized_components import (
     AttentionBridge,
     BlockBridge,
     LinearBridge,
     MoEBridge,
+    MoERouterBridge,
     RMSNormalizationBridge,
-)
-from transformer_lens.model_bridge.generalized_components.base import (
-    GeneralizedComponent,
 )
 from transformer_lens.model_bridge.supported_architectures.t5 import (
     T5ArchitectureAdapter,
@@ -26,6 +26,41 @@ class _SwitchBlockBridge(BlockBridge):
     @staticmethod
     def _is_standalone_hidden_state_call(args: tuple, kwargs: dict) -> bool:
         return False
+
+
+class _SwitchRouterBridge(MoERouterBridge):
+    """Top-1 router: hook_out holds the raw router logits over all experts and
+    hook_expert_indices the integer one-hot dispatch mask. hook_out fires inside the
+    router, so unlike a top-k router an edit to it re-routes."""
+
+    def __init__(self) -> None:
+        super().__init__(name="router", optional=True, weights_index=None, indices_index=1)
+
+    def forward(self, input: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        if self.original_component is None:
+            raise RuntimeError(
+                f"Original component not set for {self.name}. Call set_original_component() first."
+            )
+        input = self.hook_in(input)
+        # Before transformers 5.18 the router returns no logits, only what it derives
+        # from its classifier; hooking the classifier also lets an edit re-route.
+        classifier = self.original_component.classifier
+        assert isinstance(classifier, torch.nn.Module)
+        handle = classifier.register_forward_hook(
+            lambda _module, _args, logits: self.hook_out(logits)
+        )
+        try:
+            output = self.original_component(input, *args, **kwargs)
+        finally:
+            handle.remove()
+        parts = list(output)
+        # transformers 5.18 reordered (probs, mask, probs) to (mask, probs, logits).
+        if parts[0].is_floating_point():
+            # The old mask is [tokens, 1, num_experts]; fire it in hook_out's 2-D token layout.
+            parts[1] = self.hook_expert_indices(parts[1].squeeze(-2)).unsqueeze(-2)
+        else:
+            parts[0] = self.hook_expert_indices(parts[0])
+        return tuple(parts)
 
 
 class SwitchTransformersArchitectureAdapter(T5ArchitectureAdapter):
@@ -92,7 +127,7 @@ class SwitchTransformersArchitectureAdapter(T5ArchitectureAdapter):
             config=self.cfg,
             sparse_required=("gate",),
             submodules={
-                "gate": GeneralizedComponent(name="router", optional=True),
+                "gate": _SwitchRouterBridge(),
                 # Dense-layer projections (absent on sparse layers). The dense
                 # feed-forward here is UNGATED (wi/wo), so MoEBridge binds the
                 # two-key dense shape: hook_pre/hook_post over d_ff, no

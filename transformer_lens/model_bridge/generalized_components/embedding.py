@@ -2,7 +2,6 @@
 
 This module contains the bridge component for embedding layers.
 """
-import inspect
 from typing import Any, Dict, Optional
 
 import torch
@@ -19,12 +18,14 @@ class EmbeddingBridge(GeneralizedComponent):
     """
 
     property_aliases = {"W_E": "e.weight", "W_pos": "pos.weight"}
+    _reads_forward_params: bool = True
 
     def __init__(
         self,
         name: str,
         config: Optional[Any] = None,
         submodules: Optional[Dict[str, GeneralizedComponent]] = {},
+        output_contribution_scale: float = 1.0,
     ):
         """Initialize the embedding bridge.
 
@@ -32,8 +33,11 @@ class EmbeddingBridge(GeneralizedComponent):
             name: The name of this component
             config: Optional configuration (unused for EmbeddingBridge)
             submodules: Dictionary of GeneralizedComponent submodules to register
+            output_contribution_scale: Outer HF runtime scale exposed by hook_out.
+                Observation preserves the raw forward; edits are unscaled before returning.
         """
         super().__init__(name, config, submodules=submodules)
+        self._output_contribution_scale = float(output_contribution_scale)
 
     @property
     def W_E(self) -> torch.Tensor:
@@ -79,8 +83,8 @@ class EmbeddingBridge(GeneralizedComponent):
         except StopIteration:
             pass
         input_ids = self.hook_in(input_ids)
-        sig = inspect.signature(self.original_component.forward)
-        supports_position_ids = "position_ids" in sig.parameters
+        param_names, _ = self._original_forward_params()
+        supports_position_ids = "position_ids" in param_names
         if not hasattr(self.original_component, "forward") or not supports_position_ids:
             kwargs.pop("position_ids", None)
             output = self.original_component(input_ids, **kwargs)
@@ -90,5 +94,5 @@ class EmbeddingBridge(GeneralizedComponent):
             output = output[0]
         if target_dtype is not None and output.dtype != target_dtype:
             output = output.to(dtype=target_dtype)
-        output = self.hook_out(output)
+        output = self._hook_scaled_output(output, self.hook_out, self._output_contribution_scale)
         return output

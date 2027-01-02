@@ -42,7 +42,10 @@ def get_checkpoint_labels(model_name: str) -> tuple[list[int], str]:
             "Pythia models on HF were updated on 4/3/23! add '-v0' to model name to access the old models."
         )
         return PYTHIA_CHECKPOINTS, "step"
-    if official_name.startswith(("NeelNanda/", "ArthurConmy/", "Baidicoot/")):
+    # Imported here: model_bridge.sources imports this module while it initialises.
+    from transformer_lens.model_bridge.sources.tl_legacy import TL_LEGACY_MODEL_NAMES
+
+    if official_name in TL_LEGACY_MODEL_NAMES:
         # Legacy TransformerLens repos store checkpoints as files, not
         # revisions: checkpoints/<name>_<step-or-tokens>.pth.
         import re

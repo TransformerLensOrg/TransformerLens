@@ -190,7 +190,7 @@ class CLIPVisionEncoderBridge(GeneralizedComponent):
         self,
         pixel_values: torch.Tensor,
         **kwargs: Any,
-    ) -> torch.Tensor:
+    ) -> Any:
         """Forward pass through the vision encoder.
 
         Args:
@@ -198,7 +198,10 @@ class CLIPVisionEncoderBridge(GeneralizedComponent):
             **kwargs: Additional arguments
 
         Returns:
-            Vision embeddings [batch, num_patches, hidden_size]
+            Whatever the wrapped module returns, hooked in place: a
+            ``BaseModelOutput``, a tuple, or a bare tensor of vision embeddings
+            [batch, num_patches, hidden_size]. LLaVA reads ``hidden_states`` off
+            the model output, so the return is deliberately not narrowed to a tensor.
         """
         if self.original_component is None:
             raise RuntimeError(

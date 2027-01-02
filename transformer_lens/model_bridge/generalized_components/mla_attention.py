@@ -84,8 +84,12 @@ def _apply_rotary_complex(
         Tuple of rotated (q, k) tensors with same dtype and shape as inputs.
     """
     freqs = freqs_cis.unsqueeze(1)  # [batch, 1, seq, rope_dim // 2]
-    q_c = torch.view_as_complex(q.float().reshape(*q.shape[:-1], -1, 2))
-    k_c = torch.view_as_complex(k.float().reshape(*k.shape[:-1], -1, 2))
+    # torch.complex copies, dodging view_as_complex's stride requirements: the rope
+    # slices start at an odd offset whenever qk_nope_head_dim or kv_lora_rank is odd.
+    q_pairs = q.float().reshape(*q.shape[:-1], -1, 2)
+    k_pairs = k.float().reshape(*k.shape[:-1], -1, 2)
+    q_c = torch.complex(q_pairs[..., 0], q_pairs[..., 1])
+    k_c = torch.complex(k_pairs[..., 0], k_pairs[..., 1])
     q_rot = torch.view_as_real(q_c * freqs.to(q_c.device)).flatten(3).type_as(q)
     k_rot = torch.view_as_real(k_c * freqs.to(k_c.device)).flatten(3).type_as(k)
     return q_rot, k_rot
@@ -98,6 +102,9 @@ class MLAAttentionBridge(PositionEmbeddingHooksMixin, AttentionBridge):
     Standard W_Q/W_K/W_V properties are not available on MLA models — use
     the submodule weight access (q_a_proj, q_b_proj, etc.) instead.
     """
+
+    computes_attention_itself: bool = True
+    fires_rotary_hooks: bool = True
 
     # MLA has no standard q/k/v submodules — override to empty
     property_aliases: Dict[str, str] = {}
@@ -244,10 +251,7 @@ class MLAAttentionBridge(PositionEmbeddingHooksMixin, AttentionBridge):
                 q_rot, k_rot = _apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin)
             else:
                 cos, sin = position_embeddings
-                if self._rope_interleave:
-                    q_rot, k_rot = _apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin)
-                else:
-                    q_rot, k_rot = _apply_rotary_pos_emb(q_rot, k_rot, cos, sin)
+                q_rot, k_rot = _apply_rotary_pos_emb(q_rot, k_rot, cos, sin)
         elif self._rotary_emb is not None:
             # Fallback: compute from rotary_emb if position_embeddings not passed
             position_ids = torch.arange(seq_length, device=hidden_states.device).unsqueeze(0)
@@ -259,10 +263,7 @@ class MLAAttentionBridge(PositionEmbeddingHooksMixin, AttentionBridge):
                 q_rot, k_rot = _apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin)
             else:
                 cos, sin = emb
-                if self._rope_interleave:
-                    q_rot, k_rot = _apply_rotary_pos_emb_interleave(q_rot, k_rot, cos, sin)
-                else:
-                    q_rot, k_rot = _apply_rotary_pos_emb(q_rot, k_rot, cos, sin)
+                q_rot, k_rot = _apply_rotary_pos_emb(q_rot, k_rot, cos, sin)
         else:
             raise ValueError(
                 "MLAAttentionBridge requires position_embeddings or set_rotary_emb() "
@@ -284,7 +285,11 @@ class MLAAttentionBridge(PositionEmbeddingHooksMixin, AttentionBridge):
         value_states = self.hook_v(value_states)
 
         # --- KV Cache ---
-        past_key_values = kwargs.pop("past_key_values", None)
+        # transformers >= 5.24 passes the cache as `cache`, earlier versions as `past_key_values`.
+        past_key_values = kwargs.pop("cache", None)
+        legacy_cache = kwargs.pop("past_key_values", None)
+        if past_key_values is None:
+            past_key_values = legacy_cache
         cache_position = kwargs.pop("cache_position", None)
         if past_key_values is not None:
             cache_kwargs: dict = {"cache_position": cache_position}
@@ -307,9 +312,11 @@ class MLAAttentionBridge(PositionEmbeddingHooksMixin, AttentionBridge):
             scaling = self._qk_head_dim ** (-0.5)
         attn_scores = torch.matmul(query_states, key_states.transpose(-2, -1)) * scaling
 
-        if attention_mask is not None:
-            attention_mask = self._normalize_compatibility_mask_sentinel(attention_mask)
-            attn_scores = attn_scores + attention_mask
+        # HF's sdpa path passes attention_mask=None and relies on is_causal, so the
+        # causal mask has to be synthesized here when no 4D mask is given.
+        attn_scores = self._apply_reconstruct_attention_mask(
+            attn_scores, attention_mask, seq_len=key_states.shape[-2], q_seq_len=seq_length
+        )
 
         attn_scores = self.hook_attn_scores(attn_scores)
         attn_weights = self._softmax_dropout_pattern(

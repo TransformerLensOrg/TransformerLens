@@ -71,6 +71,8 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
     """
 
     supports_attn_result: bool = True
+    computes_attention_itself: bool = True
+    fires_rotary_hooks: bool = True
 
     # NoPE architectures (EXAONE-4, SmolLM3, Cohere2) deliberately null
     # position_embeddings on their non-rotary layers to match HF. Their bridge
@@ -332,9 +334,7 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
             assert self.config is not None  # narrowed by `has_head_count`
             n_heads = int(self.config.n_heads)
             n_kv_heads = int(getattr(self.config, "n_key_value_heads", None) or n_heads)
-            # #1317: fork pre-LN when available so hook patches match legacy.
-            captured = self._captured_pre_ln_residual
-            source = captured if captured is not None else hidden_states
+            source = self._fork_source(hidden_states)
             if use_split_qkv:
                 q_in = self._fork_and_norm_per_head(source, self.hook_q_input, n_heads)
                 k_in = self._fork_and_norm_per_head(source, self.hook_k_input, n_kv_heads)
@@ -467,6 +467,7 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
         if position_embeddings is not None:
             position_embeddings = self._apply_position_embedding_hooks(position_embeddings)
             cos, sin = position_embeddings
+            q_dtype, k_dtype = query_states.dtype, key_states.dtype
             apply_rotary_pos_emb: Callable[..., tuple[torch.Tensor, torch.Tensor]]
             if getattr(self.config, "rotary_interleaved_cos_sin", False):
                 # Cohere convention: adjacent pairs, cos/sin already interleaved.
@@ -500,6 +501,10 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
                 key_states = torch.cat([k_rot, k_pass], dim=-1)
             else:
                 query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+            # OLMo-family rotary modules return fp32 cos/sin and HF casts Q/K back
+            # after RoPE; uncast, a half-precision V no longer matches the pattern.
+            query_states = query_states.to(q_dtype)
+            key_states = key_states.to(k_dtype)
 
         # Ministral-3's llama-4 query scale: HF multiplies Q by
         # 1 + beta*log(1 + floor(pos/original_max)) right after RoPE.
@@ -520,11 +525,7 @@ class PositionEmbeddingsAttentionBridge(PositionEmbeddingHooksMixin, AttentionBr
                 int(rope_params["original_max_position_embeddings"]),
             ).to(query_states.dtype)
 
-        # Fire hook_rot_q/hook_rot_k (post-rotation)
-        if hasattr(self, "hook_rot_q"):
-            query_states = self.hook_rot_q(query_states)
-        if hasattr(self, "hook_rot_k"):
-            key_states = self.hook_rot_k(key_states)
+        query_states, key_states = self._apply_rotary_hooks(query_states, key_states)
 
         if has_q_norm and self._qk_norm_phase == "post_reshape" and qk_norm_after_rope:
             query_states = self.hook_q_normed(self.q_norm(query_states))

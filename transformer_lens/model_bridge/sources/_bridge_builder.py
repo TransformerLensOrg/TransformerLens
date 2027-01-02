@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 from typing import Any, Callable, Optional
 
 import torch
@@ -23,6 +24,13 @@ from transformer_lens.utilities.heterogeneous_config import (
     het_safe_view,
     per_layer_attr_names,
     safe_config_get,
+)
+from transformer_lens.utilities.multi_gpu import (
+    maybe_cast_floating_buffers,
+    maybe_cast_floating_params,
+    model_floating_dtype,
+    place_on_device,
+    report_device,
 )
 
 # Architecture-agnostic; do not extend per-architecture.
@@ -46,6 +54,7 @@ _HF_PASSTHROUGH_ATTRS = [
     "position_embedding_type",
     "logits_scaling",
     "residual_multiplier",
+    "embedding_multiplier",
     # Falcon
     "parallel_attn",
     "multi_query",
@@ -72,6 +81,9 @@ _HF_PASSTHROUGH_ATTRS = [
     "mamba_d_conv",
     "mamba_chunk_size",
     "lm_head_multiplier",
+    "attention_out_multiplier",
+    "ssm_out_multiplier",
+    "mlp_multipliers",
     # Multimodal
     "vision_config",
     # Cohere
@@ -86,6 +98,10 @@ _HF_PASSTHROUGH_ATTRS = [
     "num_layers_per_stack",
     "sliding_window_pattern",
     "_sliding_window_pattern",
+    # LFM2 (dense FFN width auto-adjust)
+    "block_auto_adjust_ff_dim",
+    "block_ffn_dim_multiplier",
+    "block_multiple_of",
     # Hybrid/MoE architectures
     "layer_types",
     "moe_intermediate_size",
@@ -156,6 +172,10 @@ _HF_PASSTHROUGH_ATTRS = [
     "qk_bias",
     # Muse Glimmer
     "output_multiplier",
+    # MiniCPM (muP scaling)
+    "scale_emb",
+    "scale_depth",
+    "dim_model_base",
     # RWKV-7 (attention-free recurrent, generalized delta-rule time-mixing).
     # head_dim is intentionally omitted: it is a read-only alias of d_head on
     # TransformerBridgeConfig, so a passthrough setattr would raise.
@@ -182,9 +202,10 @@ def build_bridge_config_from_hf(
     """Translate an HF config into a :class:`TransformerBridgeConfig`."""
     tl_config = map_default_transformer_lens_config(hf_config)
     config_dict = dict(tl_config.__dict__)
-    # HF's attribute_map remaps num_experts → num_local_experts; restore the TL name.
-    if "num_local_experts" in config_dict and "num_experts" not in config_dict:
-        config_dict["num_experts"] = config_dict["num_local_experts"]
+    # HF's attribute_map can remap num_experts to an architecture-specific field
+    # (num_local_experts, moe_num_experts, n_routed_experts); restore the TL name.
+    if "num_experts" not in config_dict and getattr(tl_config, "num_experts", None) is not None:
+        config_dict["num_experts"] = tl_config.num_experts
     bridge_config = TransformerBridgeConfig.from_dict(config_dict)
     bridge_config.architecture = architecture
     bridge_config.model_name = model_name
@@ -260,7 +281,10 @@ def detect_tokenizer_bos_eos(tokenizer: Any) -> tuple[bool, bool]:
 
 def skip_tokenizer_for_modality(cfg: Any) -> bool:
     """True when a source must not auto-load a text tokenizer: audio/vision models use
-    feature extractors or image processors, not text tokenizers (their repos ship none)."""
+    feature extractors or image processors, not text tokenizers (their repos ship none).
+    Audio seq2seq models (Whisper) are the exception: their decoder emits text tokens."""
+    if getattr(cfg, "is_audio_seq2seq", False):
+        return False
     return bool(getattr(cfg, "is_audio_model", False) or getattr(cfg, "is_visual_model", False))
 
 
@@ -291,7 +315,10 @@ def build_bridge_from_module(
 ) -> TransformerBridge:
     """Build a :class:`TransformerBridge` around a pre-loaded model.
 
-    The bridge never moves, casts, or mutates the supplied model.
+    The bridge moves the supplied model only when ``device`` is given and casts it only
+    when ``dtype`` is given, but it does modify it in place: bridge components replace
+    its submodules, and ``adapter.prepare_model`` may switch it to eager attention or
+    patch forwards and buffers.
 
     Args:
         model: Any ``nn.Module`` whose submodule tree matches the adapter's
@@ -305,10 +332,14 @@ def build_bridge_from_module(
             HF translation. Mutually exclusive with ``hf_config``.
         tokenizer: Optional tokenizer. If supplied, passes through
             ``setup_tokenizer`` and detects BOS/EOS behavior.
-        dtype: Recorded on ``cfg.dtype``. Default ``None`` reads from the model's
-            first parameter; explicit values override.
-        device: Recorded on ``cfg.device``. Default ``None`` reads from the
-            model's first parameter.
+        dtype: Applied to the model's floating parameters, and to its floating buffers
+            as a fresh load in that dtype would give them, when given (quantized
+            models excepted); ``None`` keeps the model's dtypes. Either way
+            ``cfg.dtype`` reports the parameters' actual dtype.
+        device: Applied to the model when given, unless a device_map or quantizer
+            owns its placement (then the request must match it); ``None`` leaves the
+            model where it is. Either way ``cfg.device`` reports where the
+            parameters are.
         model_name: Recorded on ``cfg.model_name``.
         post_adapter_hook: Optional callback invoked after adapter selection and
             before :meth:`adapter.prepare_model`. Source-specific overlays mutate
@@ -330,12 +361,23 @@ def build_bridge_from_module(
             "bypasses it."
         )
 
-    # Reading dtype from the model avoids silently lying about a bf16 model.
-    if dtype is None:
-        try:
-            dtype = next(model.parameters()).dtype
-        except StopIteration:
-            dtype = torch.float32
+    # An explicit dtype is applied through the helper that leaves quantized models alone;
+    # cfg.dtype then reports what the parameters are, so it cannot lie about a bf16 model
+    # or about a request the helper declined.
+    if dtype is not None:
+        maybe_cast_floating_params(model, dtype)
+        maybe_cast_floating_buffers(model, dtype)
+    actual_dtype = model_floating_dtype(model)
+    if actual_dtype is None:
+        actual_dtype = dtype if dtype is not None else torch.float32
+    elif dtype is not None and actual_dtype != dtype:
+        logging.warning(
+            "dtype=%s was requested but the model's parameters are %s; cfg.dtype reports %s.",
+            dtype,
+            actual_dtype,
+            actual_dtype,
+        )
+    dtype = actual_dtype
 
     if tl_config is not None:
         # Defensive copy so adapter-init mutations (normalization_type, device,
@@ -356,13 +398,11 @@ def build_bridge_from_module(
     if post_adapter_hook is not None:
         post_adapter_hook(adapter)
 
-    if device is not None:
-        adapter.cfg.device = str(device)
-    else:
-        try:
-            adapter.cfg.device = str(next(model.parameters()).device)
-        except StopIteration:
-            adapter.cfg.device = "cpu"
+    # An explicit device moves the model unless a device_map or quantizer owns its
+    # placement; cfg.device then reports where the parameters are, not what was asked.
+    adapter.cfg.device = (
+        place_on_device(model, device) if device is not None else report_device(model, None)
+    )
 
     adapter.prepare_model(model)
 

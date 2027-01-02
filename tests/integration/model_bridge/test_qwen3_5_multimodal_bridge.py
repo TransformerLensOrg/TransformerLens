@@ -14,7 +14,9 @@ from transformers import (
     Qwen3_5VisionConfig,
 )
 
-from transformer_lens.model_bridge.sources import build_bridge_from_module
+from transformer_lens.model_bridge import TransformerBridge
+
+MODEL_NAME = "trl-internal-testing/tiny-Qwen3_5ForConditionalGeneration-NoThink"
 
 
 def _gate_hooks(bridge) -> list[str]:

@@ -27,7 +27,7 @@ import torch
 from torch.nn import functional as F
 
 from transformer_lens.ActivationCache import ActivationCache
-from transformer_lens.hook_points import HookPoint
+from transformer_lens.hook_points import HookPoint, LensHandle, _mark_caching_hook
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.driver_protocol import to_torch
 from transformer_lens.model_bridge.exceptions import StopAtLayerException
@@ -46,6 +46,30 @@ _BLOCK_LIST_ATTRS = ("blocks", "encoder_blocks", "decoder_blocks", "L_blocks", "
 # Encoder blocks name self-attention ``attn``; decoder blocks name it ``self_attn``
 # (``cross_attn`` is a separate submodule, deliberately excluded from stacking).
 _SELF_ATTENTION_NAMES = {"attn": ("attn", "self_attn")}
+
+
+def _validate_execution_kwargs(kwargs: Mapping[str, Any], caller: str) -> None:
+    """Reject helper-only arguments before they can disappear into a driver's kwargs."""
+    # None is what input_to_embed returns, so the HookedTransformer resume idiom still runs.
+    if kwargs.get("shortformer_pos_embed") is not None:
+        raise ValueError(
+            f"{caller}() does not use shortformer_pos_embed: shortformer blocks re-derive "
+            "their positions from position_ids, so a tensor passed here would be ignored. "
+            "Pass position_ids to change the positions."
+        )
+    for name in kwargs:
+        if name in ("fwd_hook", "bwd_hook"):
+            correct = f"{name}s"
+            hint = f"use run_with_hooks({correct}=...) or hooks({correct}=...)."
+        elif name in ("fwd_hooks", "bwd_hooks"):
+            hint = f"use run_with_hooks({name}=...) or hooks({name}=...)."
+        elif name in ("names_filter", "incl_bwd", "pos_slice", "return_cache_object"):
+            hint = f"use run_with_cache({name}=...) to scope caching."
+        elif name in ("reset_hooks_end", "clear_contexts", "remove_batch_dim"):
+            hint = f"use run_with_hooks({name}=...) or run_with_cache({name}=...)."
+        else:
+            continue
+        raise TypeError(f"{caller}() got an unexpected keyword argument {name!r}; {hint}")
 
 
 def _input_batch_size(*inputs: Any) -> Optional[int]:
@@ -77,6 +101,126 @@ def build_alias_to_canonical_map(hook_dict: Any, prefix: str = "") -> dict:
     return aliases
 
 
+class _FiredHookTracker:
+    """Which of one run's caller-supplied forward hooks fired, and whether it mattered.
+
+    A hook can attach to a hook point the forward never reaches (a switched-on fork the
+    attention bridge does not implement, say); the caller then reads or edits nothing
+    and nothing says so. A resumed run (``start_at_layer=k``) is the converse: HF still
+    computes blocks below ``k`` and the embedding stage from a placeholder input, so
+    hooks there fire on activations block ``k`` then throws away. One warning per kind
+    per run names such hooks.
+    """
+
+    def __init__(self) -> None:
+        self.fired: Dict[str, bool] = {}
+        self.discarded: set[str] = set()
+        self.layers: Dict[str, List[int]] = {}
+        self.embedding_labels: set[str] = set()
+        self.other_labels: set[str] = set()
+        self.ran_embedding = False
+        self.ran_to_the_end = False
+        self.furthest_stop = 0
+        self.run_start: Optional[int] = None
+        self.positions_reach_blocks = False
+
+    def track(self, label: str, name: str, hook_fn: Callable) -> Callable:
+        """Wrap ``hook_fn`` so its calls mark ``label`` as fired, or as fired on a discarded path."""
+        # Library cache callbacks are attached to every hook point, silent ones included.
+        if getattr(hook_fn, "_is_caching_hook", False):
+            return hook_fn
+        layer: Optional[int] = None
+        if name.startswith("blocks."):
+            index = name.split(".")[1]
+            layer = int(index) if index.isdigit() else None
+        embedding = layer is None and BridgeCore._is_embedding_stage_hook(name)
+        positional = embedding and (name == "hook_pos_embed" or name.startswith("pos_embed."))
+        self.fired.setdefault(label, False)
+        if layer is not None:
+            self.layers.setdefault(label, []).append(layer)
+        elif embedding:
+            self.embedding_labels.add(label)
+        else:
+            self.other_labels.add(label)
+
+        def discarded() -> bool:
+            if self.run_start is None:
+                return False
+            if layer is not None:
+                return layer < self.run_start
+            # A shortformer feeds its position embedding to every block's attention.
+            return embedding and not (positional and self.positions_reach_blocks)
+
+        def tracked(tensor: Any, hook: Any, _fn: Callable = hook_fn, _label: str = label) -> Any:
+            if discarded():
+                self.discarded.add(_label)
+            else:
+                self.fired[_label] = True
+            # By keyword, as HookPoint calls it: a caller's hook may take `hook` keyword-only.
+            return _fn(tensor, hook=hook)
+
+        return tracked
+
+    def note_run(
+        self,
+        stop_layer: Optional[int],
+        *,
+        start_layer: Optional[int] = None,
+        skip_embedding: bool = False,
+        positions_reach_blocks: bool = False,
+    ) -> None:
+        self.ran_embedding |= not skip_embedding
+        if stop_layer is None:
+            self.ran_to_the_end = True
+        else:
+            self.furthest_stop = max(self.furthest_stop, stop_layer)
+        # Firings are judged against the run in progress, which is the last one noted.
+        self.run_start = start_layer
+        self.positions_reach_blocks = positions_reach_blocks
+
+    def never_fired(self) -> List[str]:
+        """Labels whose hooks were reachable by some run and never called."""
+        dead = []
+        for label, fired in self.fired.items():
+            if fired or label in self.discarded:
+                continue
+            if (
+                (self.ran_embedding and label in self.embedding_labels)
+                or (self.ran_to_the_end and label in self.other_labels)
+                or any(
+                    self.ran_to_the_end or layer < self.furthest_stop
+                    for layer in self.layers.get(label, [])
+                )
+            ):
+                dead.append(label)
+        return dead
+
+    def only_discarded(self) -> List[str]:
+        """Labels whose hooks fired only below a resumed run's start layer."""
+        return [
+            label for label, fired in self.fired.items() if not fired and label in self.discarded
+        ]
+
+    def warn(self, api: str, stacklevel: int) -> None:
+        dead = self.never_fired()
+        if dead:
+            warnings.warn(
+                f"{api}: {len(dead)} forward hook(s) were attached and never fired: {dead}. "
+                "The model's forward pass does not reach those hook points, so the hook "
+                "read and changed nothing.",
+                stacklevel=stacklevel,
+            )
+        discarded = self.only_discarded()
+        if discarded:
+            warnings.warn(
+                f"{api}: {len(discarded)} forward hook(s) ran only below start_at_layer: "
+                f"{discarded}. A resumed run still computes the blocks and embeddings before "
+                "start_at_layer from a placeholder input and discards the result, so the hook "
+                "read placeholder activations and its edits did not reach the output.",
+                stacklevel=stacklevel,
+            )
+
+
 class BridgeCore:
     """Framework-agnostic bridge surface: hooks, cache, run_with_*, driver wiring.
 
@@ -89,7 +233,9 @@ class BridgeCore:
     hook_aliases: Dict[str, Union[str, List[str]]] = {
         # Prefer embed_ln.hook_out for post-LN models (Bloom, BERT)
         "hook_embed": ["embed_ln.hook_out", "embed.hook_out"],
-        "hook_pos_embed": ["pos_embed.hook_out", "rotary_emb.hook_out"],
+        # Rotary models add no positional embedding to the residual stream, so they
+        # have none; their cos/sin tables are rotary_emb.hook_cos / hook_sin.
+        "hook_pos_embed": "pos_embed.hook_out",
         "hook_unembed": "unembed.hook_out",
     }
 
@@ -117,6 +263,7 @@ class BridgeCore:
         self._block_alias_cache: Optional[Tuple[Tuple[int, int], Dict[str, str]]] = None
         self._property_alias_registry: Dict[str, str] = {}
         self.context_level = 0
+        self._hook_trackers: List[_FiredHookTracker] = []
         self._driver = driver
         if not hasattr(adapter, "component_mapping") or adapter.component_mapping is None:
             raise ValueError("Adapter must have a component_mapping attribute")
@@ -505,7 +652,11 @@ class BridgeCore:
             token_mask = self._prepare_loss_attention_mask(attention_mask, labels)
             valid_targets &= token_mask[:, :-1] & token_mask[:, 1:]
         losses = losses.masked_fill(~valid_targets, 0.0)
-        return losses if per_token else losses.sum() / valid_targets.sum()
+        if per_token:
+            return losses
+        sum_dtype = torch.promote_types(losses.dtype, torch.float32)
+        total = losses.sum(dtype=sum_dtype)
+        return total / valid_targets.sum()
 
     def _prepare_loss_attention_mask(
         self, attention_mask: torch.Tensor, tokens: torch.Tensor
@@ -778,10 +929,16 @@ class BridgeCore:
         hook_fn: Callable,
         dir: Literal["fwd", "bwd"],
         is_permanent: bool,
+        level: Optional[int] = None,
+        prepend: bool = False,
     ) -> None:
         """Run the extension-point check, then attach the hook function."""
-        self.check_hooks_to_add(hook_point, name, hook_fn, dir=dir, is_permanent=is_permanent)
-        hook_point.add_hook(hook_fn, dir=dir, is_permanent=is_permanent)
+        self.check_hooks_to_add(
+            hook_point, name, hook_fn, dir=dir, is_permanent=is_permanent, prepend=prepend
+        )
+        hook_point.add_hook(
+            hook_fn, dir=dir, is_permanent=is_permanent, level=level, prepend=prepend
+        )
 
     def _gated_hook_reason(self, hook_point_name: str) -> Optional[str]:
         """Return the disabled setter name if hook_point_name is gated off, else None."""
@@ -797,6 +954,35 @@ class BridgeCore:
         if hook_point_name.endswith("attn_in") and not self.cfg.use_attn_in:
             return "use_attn_in"
         return None
+
+    def _open_hook_trackers(self) -> List[_FiredHookTracker]:
+        """Trackers of the hook runs in progress; created on demand for bridges built without __init__."""
+        trackers = self.__dict__.get("_hook_trackers")
+        if trackers is None:
+            trackers = self.__dict__["_hook_trackers"] = []
+        return trackers
+
+    def _note_run(
+        self,
+        stop_layer: Optional[int],
+        *,
+        start_layer: Optional[int] = None,
+        skip_embedding: bool = False,
+    ) -> None:
+        """Record which parts of the model the forward pass can reach, and where it resumes."""
+        if start_layer is not None and start_layer < 0:
+            n_blocks = self._registered_block_count()
+            if n_blocks is not None:
+                start_layer += n_blocks
+        positional_type = getattr(getattr(self, "cfg", None), "positional_embedding_type", None)
+        positions_reach_blocks = str(positional_type).lower() == "shortformer"
+        for tracker in self._open_hook_trackers():
+            tracker.note_run(
+                stop_layer,
+                start_layer=start_layer,
+                skip_embedding=skip_embedding,
+                positions_reach_blocks=positions_reach_blocks,
+            )
 
     def _warn_gated_skipped(self, api: str, names: List[str], stacklevel: int = 3) -> None:
         """One warning per sweep for filter-matched gated-off names."""
@@ -814,6 +1000,8 @@ class BridgeCore:
         hook_fn: Any,
         dir: Literal["fwd", "bwd"] = "fwd",
         is_permanent: bool = False,
+        level: Optional[int] = None,
+        prepend: bool = False,
     ) -> None:
         """Add a hook to a specific component or to all components matching a filter.
 
@@ -825,6 +1013,9 @@ class BridgeCore:
             hook_fn: The hook function ``(activation, hook) -> activation | None``.
             dir: Hook direction, ``"fwd"`` or ``"bwd"``.
             is_permanent: If True the hook survives ``reset_hooks()`` calls.
+            level: Context level to tag the hook with; ``reset_hooks(level=...)`` removes only
+                the hooks tagged with that level.
+            prepend: If True the hook runs before those already on the hook point.
         """
         if callable(name) and not isinstance(name, str):
             hook_dict = self.hook_dict
@@ -843,7 +1034,9 @@ class BridgeCore:
                     if self._gated_hook_reason(hook_point.name or hook_name) is not None:
                         gated_names_skipped.append(hook_name)
                         continue
-                    self._add_fn_to_hook_point(hook_point, hook_name, hook_fn, dir, is_permanent)
+                    self._add_fn_to_hook_point(
+                        hook_point, hook_name, hook_fn, dir, is_permanent, level, prepend
+                    )
             self._warn_gated_skipped("add_hook", gated_names_skipped)
             return
 
@@ -855,7 +1048,9 @@ class BridgeCore:
         registry_hp = self._hook_registry.get(name)
         if registry_hp is not None:
             self._check_hook_fireable(name)
-            self._add_fn_to_hook_point(registry_hp, name, hook_fn, dir, is_permanent)
+            self._add_fn_to_hook_point(
+                registry_hp, name, hook_fn, dir, is_permanent, level, prepend
+            )
             return
         # Same alias resolution run_with_hooks uses, so HT-style names work here too.
         canonical = build_alias_to_canonical_map(self.hook_dict).get(name, name)
@@ -865,7 +1060,9 @@ class BridgeCore:
             self._check_hook_fireable(name)
         registry_hp = self._hook_registry.get(canonical)
         if registry_hp is not None:
-            self._add_fn_to_hook_point(registry_hp, canonical, hook_fn, dir, is_permanent)
+            self._add_fn_to_hook_point(
+                registry_hp, canonical, hook_fn, dir, is_permanent, level, prepend
+            )
             return
 
         component: Any = self
@@ -879,7 +1076,9 @@ class BridgeCore:
         if hasattr(component, hook_name):
             hook_point = getattr(component, hook_name)
             if isinstance(hook_point, HookPoint):
-                self._add_fn_to_hook_point(hook_point, name, hook_fn, dir, is_permanent)
+                self._add_fn_to_hook_point(
+                    hook_point, name, hook_fn, dir, is_permanent, level, prepend
+                )
             else:
                 raise AttributeError(
                     f"'{hook_name}' is not a hook point. Found object of type: {type(hook_point)} with value: {hook_point}"
@@ -958,15 +1157,21 @@ class BridgeCore:
         raise ValueError("names_filter must be None, a string, a list of strings, or a callable")
 
     @staticmethod
-    def _pos_slice_dim(name: str, hook_point: Any = None) -> int:
-        """Position axis of a hook's activation in its batched layout.
+    def _pos_slice_dim(
+        name: str, hook_point: Any = None, ndim: Optional[int] = None
+    ) -> Optional[int]:
+        """Position axis of a hook's activation in its batched layout, or None if it has none.
 
         Position is dim 1 for most bridge activations (resid ``[b, p, d]``, per-head
         ``[b, p, h, d]``, token ids ``[b, p]``) and -2 for attention patterns/scores
         (``[b, h, q_pos, k_pos]``). Hooks fired on another layout, such as a
         post-reshape qk-norm (``[b, h, p, d]``) or a Mamba conv input
         (``[b, channels, p]``), declare their axis via ``HookPoint.pos_dim``.
+        A 2-D activation on a ``HookPoint.tokens_flattened`` hook (MoE routing,
+        ``[batch * pos, n_experts]``) has no separate position axis.
         """
+        if ndim == 2 and getattr(hook_point, "tokens_flattened", False):
+            return None
         pos_dim = getattr(hook_point, "pos_dim", None)
         if pos_dim is not None:
             return pos_dim
@@ -1015,7 +1220,9 @@ class BridgeCore:
             # Slice before dropping the batch dim: _pos_slice_dim indexes the
             # batched layout, so the order must match run_with_cache.
             if pos_slice_obj is not None and stored.dim() >= 2:
-                stored = pos_slice_obj.apply(stored, dim=self._pos_slice_dim(hook.name, hook))
+                pos_dim = self._pos_slice_dim(hook.name, hook, stored.dim())
+                if pos_dim is not None:
+                    stored = pos_slice_obj.apply(stored, dim=pos_dim)
             if remove_batch_dim:
                 stored = drop_batch_dim(stored)
             for key in (hook.name, *alias_names):
@@ -1043,7 +1250,14 @@ class BridgeCore:
                 continue
             # The unfiltered sweep matches every alias too; keep it canonical-only.
             extra_names = () if names_filter is None else tuple(alias_names)
-            fwd_hooks.append((name, partial(save_hook, is_backward=False, alias_names=extra_names)))
+            fwd_hooks.append(
+                (
+                    name,
+                    _mark_caching_hook(
+                        partial(save_hook, is_backward=False, alias_names=extra_names)
+                    ),
+                )
+            )
             if incl_bwd:
                 bwd_hooks.append(
                     (name, partial(save_hook, is_backward=True, alias_names=extra_names))
@@ -1138,6 +1352,46 @@ class BridgeCore:
             remove_batch_dim=remove_batch_dim,
         )
 
+    def _has_registered_blocks(self) -> bool:
+        """Whether a ``blocks`` stack is registered as a submodule on this bridge.
+
+        Checks ``_modules`` directly rather than ``hasattr``: ``__getattr__`` falls
+        through to the wrapped HF model, so ``hasattr(self, "blocks")`` can be True
+        for a model that merely exposes its own ``.blocks`` attribute.
+        """
+        modules = self.__dict__.get("_modules") or {}
+        return "blocks" in modules
+
+    def _registered_block_count(self) -> Optional[int]:
+        """Length of the registered ``blocks`` stack, or None when there is none."""
+        if not self._has_registered_blocks():
+            return None
+        return len(self.__dict__["_modules"]["blocks"])
+
+    @staticmethod
+    def _resolve_stop_at_layer(stop_at_layer: int, n_blocks: int) -> int:
+        """Map ``stop_at_layer`` to ``[0, n_blocks]``, with ``n_blocks`` past the last block.
+
+        Any other value would run to completion and return logits as if it had stopped.
+        """
+        resolved = n_blocks + stop_at_layer if stop_at_layer < 0 else stop_at_layer
+        if not 0 <= resolved <= n_blocks:
+            raise ValueError(
+                f"stop_at_layer={stop_at_layer} out of range [{-n_blocks}, {n_blocks}]."
+            )
+        return resolved
+
+    @staticmethod
+    def _remove_temporary_hook(
+        hook_point: HookPoint, direction: Literal["fwd", "bwd"], handle: LensHandle
+    ) -> None:
+        """Remove an invocation's handle, not retained hooks at a reused lexical level."""
+        if handle.is_permanent:
+            return
+        handle.hook.remove()
+        handles = hook_point.fwd_hooks if direction == "fwd" else hook_point.bwd_hooks
+        handles[:] = [existing for existing in handles if existing is not handle]
+
     def hooks(
         self,
         fwd_hooks: List = [],
@@ -1158,43 +1412,51 @@ class BridgeCore:
 
         @contextmanager
         def _hooks_context() -> Iterator["BridgeCore"]:
-            added_hooks: List[Tuple[HookPoint, Literal["fwd", "bwd"]]] = []
+            added_hooks: List[Tuple[HookPoint, Literal["fwd", "bwd"], LensHandle]] = []
             context_level = getattr(self, "context_level", 0) + 1
             self.context_level = context_level
+            tracker = _FiredHookTracker()
 
             def add_hook_to_point(
                 hook_point: HookPoint,
                 hook_fn: Callable,
                 name: str,
                 dir: Literal["fwd", "bwd"] = "fwd",
+                label: Optional[str] = None,
             ) -> None:
                 self.check_hooks_to_add(hook_point, name, hook_fn, dir=dir)
+                if dir == "fwd":
+                    hook_fn = tracker.track(label or name, name, hook_fn)
                 if self.compatibility_mode and name != hook_point.name:
                     alias_names_list: list = []
                     if hook_point.name is not None:
                         alias_names_list.append(hook_point.name)
                     alias_names_list.append(name)
-                    hook_point.add_hook(
+                    handle = hook_point.add_hook(
                         hook_fn,
                         dir=dir,
                         level=context_level,
                         alias_names=alias_names_list,
                     )
                 else:
-                    hook_point.add_hook(hook_fn, dir=dir, level=context_level)
-                added_hooks.append((hook_point, dir))
+                    handle = hook_point.add_hook(hook_fn, dir=dir, level=context_level)
+                added_hooks.append((hook_point, dir, handle))
 
             def apply_hooks(hook_list: List[Tuple[Any, Callable]], is_fwd: bool) -> None:
                 direction: Literal["fwd", "bwd"] = "fwd" if is_fwd else "bwd"
                 hook_dict = self.hook_dict
                 aliases = build_alias_to_canonical_map(hook_dict)
-                for hook_name_or_filter, hook_fn in hook_list:
+                for position, (hook_name_or_filter, hook_fn) in enumerate(hook_list):
                     if isinstance(hook_name_or_filter, str):
                         actual_hook_name, hook_point = self._resolve_hook_point(
                             hook_name_or_filter, aliases, hook_dict
                         )
-                        add_hook_to_point(hook_point, hook_fn, actual_hook_name, direction)
+                        add_hook_to_point(
+                            hook_point, hook_fn, actual_hook_name, direction, hook_name_or_filter
+                        )
                     else:
+                        # A filter's matches share one label, so it is dead only if none fired.
+                        filter_label = f"<name filter #{position}>"
                         seen_hooks = set()
                         gated_skipped: List[str] = []
                         for n, hook_point in hook_dict.items():
@@ -1207,24 +1469,32 @@ class BridgeCore:
                                     gated_skipped.append(n)
                                     continue
                                 hook_name_to_use = hook_point.name if hook_point.name else n
-                                add_hook_to_point(hook_point, hook_fn, hook_name_to_use, direction)
+                                add_hook_to_point(
+                                    hook_point, hook_fn, hook_name_to_use, direction, filter_label
+                                )
                         self._warn_gated_skipped("hooks", gated_skipped, stacklevel=4)
 
+            completed = False
             try:
                 apply_hooks(fwd_hooks, True)
                 apply_hooks(bwd_hooks, False)
+                self._open_hook_trackers().append(tracker)
                 yield self
+                completed = True
             finally:
+                if tracker in self._open_hook_trackers():
+                    self._open_hook_trackers().remove(tracker)
                 try:
-                    for hook_point, direction in added_hooks:
+                    for hook_point, direction, handle in added_hooks:
                         if reset_hooks_end:
-                            # `level` keeps this to the hooks added above — hooks the
-                            # caller attached before the context survive.
-                            hook_point.remove_hooks(dir=direction, level=context_level)
+                            self._remove_temporary_hook(hook_point, direction, handle)
                         if clear_contexts:
                             hook_point.clear_context()
                 finally:
                     self.context_level -= 1
+            # Past the finally: a body that raised did not finish its run, so it is not judged.
+            if completed:
+                tracker.warn("hooks", stacklevel=4)
 
         return _hooks_context()
 
@@ -1257,23 +1527,17 @@ class BridgeCore:
         hooks the caller attached beforehand are left alone either way;
         ``clear_contexts`` also wipes the touched hook points' ``ctx``.
         """
-        if "names_filter" in kwargs:
-            # **kwargs would silently absorb it; fail loud.
-            raise TypeError(
-                "run_with_hooks() got an unexpected keyword argument 'names_filter'; "
-                "use run_with_cache(names_filter=...) to scope caching."
-            )
-        added_hooks: List[Tuple[HookPoint, Literal["fwd", "bwd"]]] = []
+        _validate_execution_kwargs(kwargs, "run_with_hooks")
+        added_hooks: List[Tuple[HookPoint, Literal["fwd", "bwd"], LensHandle]] = []
+        tracker = _FiredHookTracker()
+        n_blocks = self._registered_block_count()
         effective_stop_layer = None
-        if stop_at_layer is not None and hasattr(self, "blocks"):
-            if stop_at_layer < 0:
-                effective_stop_layer = len(self.blocks) + stop_at_layer
-            else:
-                effective_stop_layer = stop_at_layer
+        if stop_at_layer is not None and n_blocks is not None:
+            effective_stop_layer = self._resolve_stop_at_layer(stop_at_layer, n_blocks)
         effective_start_layer = None
-        if start_at_layer is not None and hasattr(self, "blocks"):
+        if start_at_layer is not None and n_blocks is not None:
             effective_start_layer = (
-                len(self.blocks) + start_at_layer if start_at_layer < 0 else start_at_layer
+                n_blocks + start_at_layer if start_at_layer < 0 else start_at_layer
             )
 
         def add_hook_to_point(
@@ -1281,6 +1545,7 @@ class BridgeCore:
             hook_fn: Callable,
             name: str,
             dir: Literal["fwd", "bwd"] = "fwd",
+            label: Optional[str] = None,
         ) -> None:
             if effective_start_layer is not None and self._is_embedding_stage_hook(name):
                 return
@@ -1295,20 +1560,22 @@ class BridgeCore:
                     if effective_start_layer is not None and layer_num < effective_start_layer:
                         return
             self.check_hooks_to_add(hook_point, name, hook_fn, dir=dir)
+            if dir == "fwd":
+                hook_fn = tracker.track(label or name, name, hook_fn)
             if self.compatibility_mode and name != hook_point.name:
                 alias_names_list: list = []
                 if hook_point.name is not None:
                     alias_names_list.append(hook_point.name)
                 alias_names_list.append(name)
-                hook_point.add_hook(
+                handle = hook_point.add_hook(
                     hook_fn,
                     dir=dir,
                     level=context_level,
                     alias_names=alias_names_list,
                 )
             else:
-                hook_point.add_hook(hook_fn, dir=dir, level=context_level)
-            added_hooks.append((hook_point, dir))
+                handle = hook_point.add_hook(hook_fn, dir=dir, level=context_level)
+            added_hooks.append((hook_point, dir, handle))
 
         def apply_hooks(
             hook_list: List[Tuple[Union[str, Callable], Callable]], is_fwd: bool
@@ -1316,7 +1583,7 @@ class BridgeCore:
             direction: Literal["fwd", "bwd"] = "fwd" if is_fwd else "bwd"
             hook_dict = self.hook_dict
             aliases = build_alias_to_canonical_map(hook_dict)
-            for hook_name_or_filter, hook_fn in hook_list:
+            for position, (hook_name_or_filter, hook_fn) in enumerate(hook_list):
                 if remove_batch_dim:
                     original_hook_fn = hook_fn
 
@@ -1331,6 +1598,8 @@ class BridgeCore:
                         else:
                             return _orig_fn(tensor, hook)
 
+                    if getattr(original_hook_fn, "_is_caching_hook", False):
+                        _mark_caching_hook(wrapped_hook_fn)
                     hook_fn = wrapped_hook_fn
                 if isinstance(hook_name_or_filter, str):
                     # Resolve BEFORE gating: an aliased HT name may point at an
@@ -1345,8 +1614,12 @@ class BridgeCore:
                             f"Cannot add hook {hook_name_or_filter} because {reason} is False. "
                             f"Call set_{reason}(True) first."
                         )
-                    add_hook_to_point(hook_point, hook_fn, actual_hook_name, direction)
+                    add_hook_to_point(
+                        hook_point, hook_fn, actual_hook_name, direction, hook_name_or_filter
+                    )
                 else:
+                    # A filter's matches share one label, so it is dead only if none fired.
+                    filter_label = f"<name filter #{position}>"
                     seen_hooks: set = set()
                     gated_skipped: List[str] = []
                     for n, hook_point in hook_dict.items():
@@ -1359,50 +1632,44 @@ class BridgeCore:
                                 gated_skipped.append(n)
                                 continue
                             hook_name_to_use = hook_point.name if hook_point.name else n
-                            add_hook_to_point(hook_point, hook_fn, hook_name_to_use, direction)
+                            add_hook_to_point(
+                                hook_point, hook_fn, hook_name_to_use, direction, filter_label
+                            )
                     self._warn_gated_skipped("run_with_hooks", gated_skipped, stacklevel=4)
 
         context_level = getattr(self, "context_level", 0) + 1
         self.context_level = context_level
+        completed = False
         try:
-            if stop_at_layer is not None and hasattr(self, "blocks"):
-                if stop_at_layer < 0:
-                    stop_at_layer = len(self.blocks) + stop_at_layer
-                if stop_at_layer >= 0 and stop_at_layer < len(self.blocks):
-
-                    def stop_hook(tensor: Any, *, hook: Any) -> Any:
-                        raise StopAtLayerException(tensor)
-
-                    # Stop at the beginning of the specified block, not at the end of the previous block
-                    block_hook_name = f"blocks.{stop_at_layer}.hook_in"
-                    hook_dict = self.hook_dict
-                    if block_hook_name in hook_dict:
-                        add_hook_to_point(
-                            hook_dict[block_hook_name], stop_hook, block_hook_name, "fwd"
-                        )
-
+            if effective_stop_layer is not None:
+                stop_at_layer = effective_stop_layer
             apply_hooks(fwd_hooks, True)
             apply_hooks(bwd_hooks, False)
             if start_at_layer is not None:
                 kwargs["start_at_layer"] = start_at_layer
+            self._open_hook_trackers().append(tracker)
             try:
                 output = self.forward(
                     input, return_type=return_type, stop_at_layer=stop_at_layer, **kwargs
                 )
             except StopAtLayerException as e:
                 output = e.layer_output
+            completed = True
             return output
         finally:
+            if tracker in self._open_hook_trackers():
+                self._open_hook_trackers().remove(tracker)
             try:
-                for hook_point, direction in added_hooks:
+                for hook_point, direction, handle in added_hooks:
                     if reset_hooks_end:
-                        # `level` keeps this to the hooks added above — hooks the caller
-                        # attached before the call survive.
-                        hook_point.remove_hooks(dir=direction, level=context_level)
+                        self._remove_temporary_hook(hook_point, direction, handle)
                     if clear_contexts:
                         hook_point.clear_context()
             finally:
                 self.context_level -= 1
+                # A forward that raised did not finish its run, so it is not judged.
+                if completed:
+                    tracker.warn("run_with_hooks", stacklevel=3)
 
     # ---- high-level execution: run_with_cache ----
 
@@ -1444,13 +1711,17 @@ class BridgeCore:
     ) -> Tuple[Any, Union[ActivationCache, Dict[str, torch.Tensor]]]:
         """Run the model and cache activations. Returns ``(output, cache)``.
 
-        ``stop_at_layer`` raises :class:`StopAtLayerException` to stop early.
+        ``stop_at_layer`` raises :class:`StopAtLayerException` to stop early; on an
+        architecture with no ``blocks`` stack it raises ``NotImplementedError``, as
+        :meth:`forward` does.
         ``start_at_layer`` treats ``input`` as the residual entering block ``k``
         (see :meth:`forward`); blocks below ``k`` are excluded from the cache to
         match HookedTransformer. ``pos_slice`` slices each cached activation along
         its position dimension (dim 1 for resid/per-head/token-id activations; the
         query position ``-2`` for attention patterns/scores; ``HookPoint.pos_dim``
-        for hooks fired on another layout). ``incl_bwd`` also caches gradients
+        for hooks fired on another layout). MoE routing and expert activations
+        flattened to ``[batch * pos, ...]`` have no position axis and are cached
+        whole. ``incl_bwd`` also caches gradients
         under ``"<name>_grad"`` by running ``output.backward()``;
         the caller must request a scalar output (``return_type="loss"``) and the
         model must be on the gradients-capable transformers driver.
@@ -1459,7 +1730,10 @@ class BridgeCore:
         ``clear_contexts`` also wipes the touched hook points' ``ctx``. ``device``
         offloads cached activations (matches ``ActivationCache.to``); the model and
         inputs stay where the caller put them.
+        To intervene while caching, use ``with model.hooks(fwd_hooks=...)``
+        around this call; hook lists passed directly here raise ``TypeError``.
         """
+        _validate_execution_kwargs(kwargs, "run_with_cache")
         if incl_bwd and stop_at_layer is not None:
             raise ValueError(
                 "incl_bwd=True cannot be combined with stop_at_layer: the run returns the "
@@ -1504,8 +1778,6 @@ class BridgeCore:
         cache: Dict[str, torch.Tensor] = {}
         hooks: List[Tuple[HookPoint, str]] = []
         visited: set[int] = set()
-        stop_hook_point: Optional[HookPoint] = None
-        stop_hook_fn: Optional[Callable] = None
 
         # None → no-op .to(None), tensors stay on their current device.
         cache_device = kwargs.pop("device", None)
@@ -1515,7 +1787,9 @@ class BridgeCore:
             if pos_slice_obj is not None and stored.dim() >= 2:
                 # A gradient has its activation's layout, so the axis comes from
                 # the unsuffixed name — see _pos_slice_dim.
-                stored = pos_slice_obj.apply(stored, dim=self._pos_slice_dim(name, hook))
+                pos_dim = self._pos_slice_dim(name, hook, stored.dim())
+                if pos_dim is not None:
+                    stored = pos_slice_obj.apply(stored, dim=pos_dim)
             cache[name + suffix] = stored
 
         def make_cache_hook(name: str):
@@ -1537,19 +1811,20 @@ class BridgeCore:
                         pass
                 return tensor
 
-            return cache_hook
+            return _mark_caching_hook(cache_hook)
 
         hook_dict = self.hook_dict
+        n_blocks = self._registered_block_count()
         effective_stop_layer = None
-        if stop_at_layer is not None and hasattr(self, "blocks"):
-            if stop_at_layer < 0:
-                effective_stop_layer = len(self.blocks) + stop_at_layer
-            else:
-                effective_stop_layer = stop_at_layer
+        if stop_at_layer is not None:
+            # forward owns the guard and the stop; resolving here only bounds the cache.
+            kwargs["stop_at_layer"] = stop_at_layer
+            if n_blocks is not None:
+                effective_stop_layer = self._resolve_stop_at_layer(stop_at_layer, n_blocks)
         effective_start_layer = None
-        if start_at_layer is not None and hasattr(self, "blocks"):
+        if start_at_layer is not None and n_blocks is not None:
             effective_start_layer = (
-                len(self.blocks) + start_at_layer if start_at_layer < 0 else start_at_layer
+                n_blocks + start_at_layer if start_at_layer < 0 else start_at_layer
             )
         matched_any = False
         for hook_name, hook in hook_dict.items():
@@ -1607,21 +1882,6 @@ class BridgeCore:
                 input_ids = input_ids.to(target_device)
             kwargs["input_ids"] = input_ids
             del kwargs["input"]
-        if stop_at_layer is not None and hasattr(self, "blocks"):
-            if stop_at_layer < 0:
-                stop_at_layer = len(self.blocks) + stop_at_layer
-            last_layer_to_process = stop_at_layer - 1
-
-            def stop_hook(tensor: torch.Tensor, *, hook: Any) -> torch.Tensor:
-                raise StopAtLayerException(tensor)
-
-            if stop_at_layer >= 0 and stop_at_layer < len(self.blocks):
-                # Stop at the beginning of the specified block, not at the end of the previous block
-                block_hook_name = f"blocks.{stop_at_layer}.hook_in"
-                hook_dict = self.hook_dict
-                if block_hook_name in hook_dict:
-                    stop_hook_point = hook_dict[block_hook_name]
-                    stop_hook_fn = stop_hook
         filtered_kwargs = kwargs.copy()
         # ``cache_device`` is honored by ``make_cache_hook`` above (``tensor.detach().to(cache_device)``);
         # the model and inputs stay where the caller put them, matching ``ActivationCache.to``.
@@ -1659,16 +1919,20 @@ class BridgeCore:
             )
         context_level = getattr(self, "context_level", 0) + 1
         self.context_level = context_level
+        added_hooks: List[Tuple[HookPoint, Literal["fwd", "bwd"], LensHandle]] = []
         try:
             for hp, name in hooks:
-                hp.add_hook(make_cache_hook(name), level=context_level)
+                fwd_handle = hp.add_hook(make_cache_hook(name), level=context_level)
+                added_hooks.append((hp, "fwd", fwd_handle))
                 if incl_bwd:
-                    hp.add_hook(make_grad_cache_hook(name), dir="bwd", level=context_level)
-            if stop_hook_point is not None and stop_hook_fn is not None:
-                stop_hook_point.add_hook(stop_hook_fn, level=context_level)
+                    bwd_handle = hp.add_hook(
+                        make_grad_cache_hook(name), dir="bwd", level=context_level
+                    )
+                    added_hooks.append((hp, "bwd", bwd_handle))
         except Exception:
             try:
-                self.remove_all_hook_fns(level=context_level)
+                for hp, direction, handle in added_hooks:
+                    self._remove_temporary_hook(hp, direction, handle)
             finally:
                 self.context_level -= 1
             raise
@@ -1723,15 +1987,12 @@ class BridgeCore:
             raise e
         finally:
             try:
-                if reset_hooks_end:
-                    # `level` keeps this to the hooks added above — hooks the caller
-                    # attached before the call survive.
-                    self.remove_all_hook_fns(level=context_level)
+                for hp, direction, handle in added_hooks:
+                    if reset_hooks_end:
+                        self._remove_temporary_hook(hp, direction, handle)
                 if clear_contexts:
                     for hp, _ in hooks:
                         hp.clear_context()
-                    if stop_hook_point is not None:
-                        stop_hook_point.clear_context()
             finally:
                 self.context_level -= 1
         if self.compatibility_mode == True:
@@ -1774,6 +2035,9 @@ class BridgeCore:
         )
         if return_cache_object:
             activation_cache = ActivationCache(cache, self, has_batch_dim=True)
+            fed = filtered_kwargs.get("input_ids", processed_args[0] if processed_args else None)
+            if isinstance(fed, torch.Tensor) and not fed.is_floating_point():
+                activation_cache.input_ids = fed
             if remove_batch_dim:
                 activation_cache.remove_batch_dim(batch_size=batch_size)
             return (output, activation_cache)

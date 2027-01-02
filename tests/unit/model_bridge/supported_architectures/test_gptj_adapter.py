@@ -14,7 +14,6 @@ from transformer_lens.conversion_utils.conversion_steps import RearrangeTensorCo
 from transformer_lens.conversion_utils.param_processing_conversion import (
     ParamProcessingConversion,
 )
-from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge.generalized_components import (
     AttentionBridge,
     EmbeddingBridge,
@@ -83,11 +82,11 @@ class TestGptjAdapterConfig:
         assert not isinstance(ln_final, RMSNormalizationBridge)
         assert not isinstance(ln1, RMSNormalizationBridge)
 
-    def test_attention_bridge_has_rotary_hooks(self, adapter: GptjArchitectureAdapter) -> None:
-        """Rotary positional embedding makes the attention bridge expose hook_rot_q/hook_rot_k."""
+    def test_attention_bridge_has_no_rotary_hooks(self, adapter: GptjArchitectureAdapter) -> None:
+        """HF's GPT-J attention rotates Q/K internally, so the bridge offers no hook_rot_q/k."""
         attn = adapter.component_mapping["blocks"].submodules["attn"]
-        assert isinstance(attn.hook_rot_q, HookPoint)
-        assert isinstance(attn.hook_rot_k, HookPoint)
+        assert not hasattr(attn, "hook_rot_q")
+        assert not hasattr(attn, "hook_rot_k")
 
 
 # ---------------------------------------------------------------------------

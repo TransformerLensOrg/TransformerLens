@@ -3,6 +3,7 @@ import math
 import pytest
 import torch
 
+import transformer_lens.head_detector as head_detector
 from transformer_lens.head_detector import (
     HEAD_NAMES,
     ErrorMeasure,
@@ -258,6 +259,32 @@ def test_batched_unequal_lengths():
     assert torch.allclose(r3, (r1 + r2) / 2, atol=ATOL)
 
 
+def test_batched_tensor_detection_pattern():
+    seqs = [test_duplicated_sequence, test_duplicated_sequence2]
+    pattern = get_previous_token_head_detection_pattern(model.to_tokens(seqs[0]))
+
+    result = detect_head(model, seqs, pattern)
+    expected = torch.stack([detect_head(model, seq, pattern) for seq in seqs]).mean(0)
+
+    assert torch.allclose(result, expected, atol=ATOL)
+
+
+def test_batched_tensor_detection_pattern_forwards_kwargs():
+    seqs = [test_duplicated_sequence, test_duplicated_sequence2]
+    pattern = get_previous_token_head_detection_pattern(model.to_tokens(seqs[0]))
+    kwargs = {
+        "heads": [(0, 3)],
+        "exclude_bos": True,
+        "exclude_current_token": True,
+        "error_measure": "abs",
+    }
+
+    result = detect_head(model, seqs, pattern, **kwargs)
+    expected = torch.stack([detect_head(model, seq, pattern, **kwargs) for seq in seqs]).mean(0)
+
+    assert torch.allclose(result, expected, atol=ATOL)
+
+
 @pytest.mark.parametrize(
     "error_measure, expected",
     (
@@ -367,6 +394,12 @@ def test_detect_head_with_invalid_head_name():
     )
 
 
+@pytest.mark.parametrize("detection_pattern", ["previous_token_head", torch.ones(4, 4).tril()])
+def test_detect_head_with_empty_seq_list(detection_pattern):
+    with pytest.raises(ValueError, match="empty list"):
+        detect_head(model, [], detection_pattern)
+
+
 def test_detect_head_with_zero_sequence_length():
     with pytest.raises(AssertionError) as e:
         detect_head(model, "", "previous_token_head")
@@ -377,12 +410,41 @@ def test_detect_head_with_zero_sequence_length():
 
 
 def test_detect_head_with_sequence_length_outside_context_window():
+    # BOS plus n_ctx tokens is one more than the context window holds.
+    seq = " a" * model.cfg.n_ctx
+    assert model.to_tokens(seq, truncate=False).shape[-1] == model.cfg.n_ctx + 1
     with pytest.raises(AssertionError) as e:
-        detect_head(model, "a " * model.cfg.n_ctx, "previous_token_head")
+        detect_head(model, seq, "previous_token_head")
     assert (
         str(e.value)
         == "The sequence must be non-empty and must fit within the model's context window."
     )
+
+
+def test_detect_head_with_sequence_much_longer_than_context_window():
+    with pytest.raises(AssertionError) as e:
+        detect_head(model, "a " * (2 * model.cfg.n_ctx), "previous_token_head")
+    assert (
+        str(e.value)
+        == "The sequence must be non-empty and must fit within the model's context window."
+    )
+
+
+def test_over_long_sequence_is_rejected_before_the_pattern_is_built(monkeypatch):
+    def fail_if_built(tokens):
+        raise RuntimeError("detection pattern built for an over-long prompt")
+
+    monkeypatch.setattr(head_detector, "get_previous_token_head_detection_pattern", fail_if_built)
+    with pytest.raises(AssertionError, match="context window"):
+        detect_head(model, " a" * model.cfg.n_ctx, "previous_token_head")
+
+
+def test_detect_head_with_sequence_filling_context_window():
+    # BOS plus n_ctx - 1 tokens fills the context window exactly, and fits.
+    seq = " a" * (model.cfg.n_ctx - 1)
+    assert model.to_tokens(seq).shape[-1] == model.cfg.n_ctx
+    result = detect_head(model, seq, "previous_token_head")
+    assert result.shape == (model.cfg.n_layers, model.cfg.n_heads)
 
 
 def test_detect_head_with_invalid_detection_pattern():

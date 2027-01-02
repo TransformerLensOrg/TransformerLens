@@ -274,7 +274,7 @@ Weight-matrix rows return **raw** HuggingFace weights by default. `HookedTransfo
 | `model.W_pos` | `bridge.W_pos` | Direct accessor (also `bridge.pos_embed.W_pos`). `center_writing_weights` centers `W_pos` in default HT loads, so it matches HT's only under matching processing (`enable_compatibility_mode()`). |
 | `model.W_E_pos` | `bridge.W_E_pos` | Direct accessor for the concatenated `[W_E; W_pos]`. Same weight-processing caveat as `W_pos`. |
 | `HookedTransformer.from_pretrained_no_processing(name)` | `TransformerBridge.boot_transformers(name)` | A plain boot loads raw weights (no processing); do not call `enable_compatibility_mode()`. |
-| `model.input_to_embed(...)`; `model(..., start_at_layer=k)` | `bridge.input_to_embed(...)`; `bridge(..., start_at_layer=k)` | The bridge accepts the residual entering block `k`. Embedding-stage hooks are excluded, but blocks `0..k-1` still execute on a discarded path before block `k` swaps in that residual. |
+| `model.input_to_embed(...)`; `model(..., start_at_layer=k)` | `bridge.input_to_embed(...)`; `bridge(..., start_at_layer=k)` | The bridge accepts the residual entering block `k`. Embedding-stage hooks are excluded, but blocks `0..k-1` still execute on a discarded path before block `k` swaps in that residual. Pass the original `attention_mask` when resuming padded input. |
 | `model.get_caching_hooks(...)`; `model.add_caching_hooks(...)` | Same methods on `bridge` | Prefer these methods or `run_with_cache` over `cache_all` and `cache_some`, which now emit `DeprecationWarning`. |
 | `model.run_with_cache(..., pos_slice=..., incl_bwd=...)` | Same call on `bridge` | `pos_slice` limits cached positions. `incl_bwd=True` requires the gradients-capable transformers driver and a scalar output such as `return_type="loss"`. |
 | `model(..., past_kv_cache=cache)` | `bridge(..., past_key_values=cache, return_type="logits_and_cache")` | The returned cache is the HuggingFace-native cache object, not `TransformerLensKeyValueCache`. |
@@ -351,6 +351,11 @@ resumed_logits = bridge(residual, start_at_layer=k)
 the returned cache. It does not skip their computation: the HuggingFace model
 still runs blocks `0..k-1` on a path whose result is discarded when block `k`
 swaps in `residual`.
+
+When the original forward was padded, pass the same `attention_mask` on resume
+(`bridge(residual, start_at_layer=k, attention_mask=mask)`): the residual does not
+carry it, and without it the later blocks attend to the pad slots and count
+them as positions.
 
 ### Cache selected positions and gradients
 

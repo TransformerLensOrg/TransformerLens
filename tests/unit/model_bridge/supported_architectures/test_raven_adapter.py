@@ -2,7 +2,7 @@
 
 Synthetic-config only — no HF Hub access, no weight loading. Covers the
 architecture quirks: RMS/rotary/gated flags, ``supports_fold_ln = False``,
-the empty ``applicable_phases`` (off the transformer-shaped verify path),
+the full ``applicable_phases`` (the verifier seeds the stochastic forward),
 recurrence-config propagation, the three separate prelude / core_block / coda
 block lists mapped via ``OpaqueBlockBridge``, the combined-QKV native attention
 and combined gate+up MLP submodules, and four-place registration.
@@ -111,10 +111,8 @@ class TestRavenAdapterConfig:
         # it must not be folded into W_U.
         assert adapter.supports_fold_ln is False
 
-    def test_applicable_phases_empty(self) -> None:
-        # Off the transformer-shaped verify_models path; correctness lives in
-        # the integration tests.
-        assert RavenArchitectureAdapter.applicable_phases == []
+    def test_applicable_phases_cover_all_text_phases(self) -> None:
+        assert RavenArchitectureAdapter.applicable_phases == [1, 2, 3, 4]
 
     def test_weight_processing_conversions_empty(self, adapter: RavenArchitectureAdapter) -> None:
         # Full delegation to the HF forward — no HT-format reshaping.

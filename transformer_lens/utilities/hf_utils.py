@@ -157,7 +157,14 @@ def get_rotary_pct_from_config(config: Any) -> float:
 
 def select_compatible_kwargs(kwargs_dict: Dict[str, Any], callable: Callable) -> Dict[str, Any]:
     """Return a dict with the elements kwargs_dict that are parameters of callable"""
-    return {k: v for k, v in kwargs_dict.items() if k in inspect.getfullargspec(callable).args}
+    parameters = inspect.signature(callable).parameters
+    return {
+        k: v
+        for k, v in kwargs_dict.items()
+        if k in parameters
+        and parameters[k].kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
 
 
 def download_file_from_hf(
@@ -185,7 +192,8 @@ def download_file_from_hf(
     if file_path.endswith(".pth") or force_is_torch:
         return torch.load(file_path, map_location="cpu", weights_only=False)
     elif file_path.endswith(".json"):
-        return json.load(open(file_path, "r"))
+        with open(file_path, "r", encoding="utf-8") as f:
+            return json.load(f)
     else:
         print("File type not supported:", file_path.split(".")[-1])
         return file_path
@@ -370,7 +378,7 @@ def _fast_tokenizer_from_file(model_id: str, **kwargs: Any) -> Any:
     except Exception:
         return None  # no serialized fast tokenizer: nothing to rebuild from
 
-    with open(config_file) as handle:
+    with open(config_file, encoding="utf-8") as handle:
         config = json.load(handle)
 
     # A role may be a bare string or a full AddedToken dict.

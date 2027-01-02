@@ -27,15 +27,17 @@ def _create_test_image():
         return None
 
 
-def _prepare_test_inputs(bridge: TransformerBridge):
+def _prepare_test_inputs(bridge: TransformerBridge, processor_kwargs=None):
     """Prepare multimodal test inputs using the bridge's processor.
 
     Returns (input_ids, extra_kwargs, prompt) where extra_kwargs is a dict
     containing pixel_values and any other processor outputs (e.g. image_sizes
-    for LlavaNext).  Returns (None, None, None) on failure.
+    for LlavaNext).  Returns (None, None, None) on failure. ``processor_kwargs``
+    are passed to every processor call.
     """
     if bridge.processor is None:
         return None, None, None
+    processor_kwargs = dict(processor_kwargs or {})
 
     image = _create_test_image()
     if image is None:
@@ -68,7 +70,9 @@ def _prepare_test_inputs(bridge: TransformerBridge):
         if image_token_id is not None:
             try:
                 plain = "Describe this image."
-                probe = bridge.processor(text=plain, images=image, return_tensors="pt")
+                probe = bridge.processor(
+                    text=plain, images=image, return_tensors="pt", **processor_kwargs
+                )
                 if (probe["input_ids"] == image_token_id).any():
                     candidates.insert(0, plain)
             except Exception:
@@ -76,7 +80,9 @@ def _prepare_test_inputs(bridge: TransformerBridge):
 
     for prompt in candidates:
         try:
-            inputs = bridge.processor(text=prompt, images=image, return_tensors="pt")
+            inputs = bridge.processor(
+                text=prompt, images=image, return_tensors="pt", **processor_kwargs
+            )
             input_ids = inputs["input_ids"].to(bridge.cfg.device)
 
             # Collect all extra kwargs the model's forward() may need

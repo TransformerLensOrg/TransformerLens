@@ -19,15 +19,16 @@ from transformer_lens.model_bridge import TransformerBridge
 from transformer_lens.model_bridge.sources._bridge_builder import (
     build_bridge_from_module,
 )
+from transformer_lens.utilities.lm_utils import lm_cross_entropy_loss
 
 
-def _bridge() -> TransformerBridge:
+def _bridge(n_ctx: int = 6) -> TransformerBridge:
     cfg = TransformerBridgeConfig(
         d_model=32,
         d_head=8,
         n_heads=4,
         n_layers=2,
-        n_ctx=6,
+        n_ctx=n_ctx,
         d_vocab=32,
         d_mlp=64,
         act_fn="gelu",
@@ -87,6 +88,52 @@ def test_forward_loss_ignores_masked_padding_tokens(return_type: str) -> None:
         losses.append(loss)
 
     torch.testing.assert_close(losses[0], losses[1])
+
+
+@pytest.mark.parametrize("explicit_labels", [False, True], ids=["implicit", "explicit"])
+@torch.inference_mode()
+def test_float16_mean_loss_is_independent_of_batch_size(explicit_labels: bool) -> None:
+    bridge = _bridge(n_ctx=32).half()
+    bridge.original_model.head.weight.zero_()  # Uniform logits give each valid target loss log(32).
+    tokens = torch.zeros(1, 32, dtype=torch.long)
+    mask = torch.ones_like(tokens)
+    mask[:, -4:] = 0
+    labels = tokens.clone()
+    labels[:, 1] = -100
+    # Each per-token loss is log(32) rounded to float16; their mean is returned in float32.
+    expected = torch.tensor(32.0).log().half().float()
+
+    for batch_size in (1, 1024):
+        loss = bridge(
+            tokens.expand(batch_size, -1),
+            attention_mask=mask.expand(batch_size, -1),
+            labels=labels.expand(batch_size, -1) if explicit_labels else None,
+            return_type="loss",
+        )
+        torch.testing.assert_close(loss, expected)
+
+
+@torch.inference_mode()
+def test_float64_bridge_mean_loss_keeps_float64_precision() -> None:
+    bridge = _bridge(n_ctx=32).double()
+    torch.manual_seed(0)
+    tokens = torch.randint(0, 32, (16, 32))
+
+    loss = bridge(tokens, labels=tokens, return_type="loss")
+    expected = bridge(tokens, labels=tokens, return_type="loss", loss_per_token=True).mean()
+
+    torch.testing.assert_close(loss, expected, rtol=1e-12, atol=0)
+
+
+def test_float64_lm_cross_entropy_mean_keeps_float64_precision() -> None:
+    torch.manual_seed(0)
+    logits = torch.randn(8, 64, 50, dtype=torch.float64) * 3
+    tokens = torch.randint(0, 50, (8, 64))
+
+    loss = lm_cross_entropy_loss(logits, tokens)
+    expected = lm_cross_entropy_loss(logits, tokens, per_token=True).mean()
+
+    torch.testing.assert_close(loss, expected, rtol=1e-12, atol=0)
 
 
 def test_forward_loss_per_token_zeros_masked_transitions() -> None:

@@ -52,6 +52,12 @@ class Gemma3nArchitectureAdapter(ArchitectureAdapter):
     required_libraries: list[str] = ["timm"]
     required_libraries_group: str = "multimodal"
 
+    _TEXT_ONLY = "text-only adapter: the tower stays referenced but unbridged"
+    declared_coverage_gaps = {
+        "model.vision_tower": _TEXT_ONLY,
+        "model.audio_tower": _TEXT_ONLY,
+    }
+
     # Phase 3 (processed/compatibility mode) folds LN into a single residual stream, which
     # AltUp's 4-stream residual can't represent. Phases 1 (HF parity), 2 (hooks), and 4 (text
     # quality) do apply and pass.
@@ -64,7 +70,8 @@ class Gemma3nArchitectureAdapter(ArchitectureAdapter):
         self.cfg.gated_mlp = True
         self.cfg.uses_rms_norm = True
         self.cfg.normalization_type = "RMS"
-        self.cfg.rmsnorm_uses_offset = True  # Gemma RMSNorm uses (1.0 + weight)
+        # Unlike Gemma 1-3, Gemma3nRMSNorm scales by the raw weight (initialized to ones).
+        self.cfg.rmsnorm_uses_offset = False
         self.cfg.positional_embedding_type = "rotary"
         self.cfg.attn_implementation = "eager"
         # AltUp + per-layer-embedding residual topology isn't fold-safe.
@@ -78,16 +85,12 @@ class Gemma3nArchitectureAdapter(ArchitectureAdapter):
                 name="model.language_model.layers",
                 config=self.cfg,
                 submodules={
-                    "input_layernorm": GeneralizedComponent(name="input_layernorm"),
-                    "post_attention_layernorm": GeneralizedComponent(
-                        name="post_attention_layernorm"
-                    ),
-                    "pre_feedforward_layernorm": GeneralizedComponent(
-                        name="pre_feedforward_layernorm"
-                    ),
-                    "post_feedforward_layernorm": GeneralizedComponent(
-                        name="post_feedforward_layernorm"
-                    ),
+                    # Sandwich norms under the canonical keys (Gemma 2/3 layout), so
+                    # hook_attn_out / hook_mlp_out resolve to the post-norm outputs.
+                    "ln1": GeneralizedComponent(name="input_layernorm"),
+                    "ln1_post": GeneralizedComponent(name="post_attention_layernorm"),
+                    "ln2": GeneralizedComponent(name="pre_feedforward_layernorm"),
+                    "ln2_post": GeneralizedComponent(name="post_feedforward_layernorm"),
                     "post_per_layer_input_norm": GeneralizedComponent(
                         name="post_per_layer_input_norm"
                     ),

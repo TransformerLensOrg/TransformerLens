@@ -1,0 +1,239 @@
+{
+  "generated_at": "2026-12-15",
+  "scan_info": {
+    "total_scanned": 331,
+    "task_filter": "image-feature-extraction",
+    "min_downloads": 500,
+    "scan_duration_seconds": 29.7
+  },
+  "criteria": {
+    "reference_authors": 29,
+    "reference_statistic": "median",
+    "min_downloads": 52859,
+    "min_likes": 905
+  },
+  "total_candidate_organizations": 15,
+  "gaps": [
+    {
+      "organization": "vikhyatk",
+      "relevancy_score": 79.3,
+      "total_architectures": 2,
+      "total_models": 2,
+      "total_downloads": 1983200,
+      "total_likes": 1932,
+      "downloads_percentile": 93.1,
+      "likes_percentile": 65.5,
+      "architectures": [
+        "HfMoondream",
+        "Moondream"
+      ]
+    },
+    {
+      "organization": "XiaomiMiMo",
+      "relevancy_score": 77.6,
+      "total_architectures": 4,
+      "total_models": 16,
+      "total_downloads": 255430,
+      "total_likes": 4432,
+      "downloads_percentile": 72.4,
+      "likes_percentile": 82.8,
+      "architectures": [
+        "MiMoV2ForCausalLM",
+        "MiMoForCausalLM",
+        "MiMoV2ASRForCausalLM",
+        "MiMoV2FlashForCausalLM"
+      ]
+    },
+    {
+      "organization": "inclusionAI",
+      "relevancy_score": 72.4,
+      "total_architectures": 10,
+      "total_models": 35,
+      "total_downloads": 140724,
+      "total_likes": 5120,
+      "downloads_percentile": 58.6,
+      "likes_percentile": 86.2,
+      "architectures": [
+        "BailingMoeV3ForCausalLM",
+        "BailingMMNativeForConditionalGeneration",
+        "Ling3UBTreeModel",
+        "Qwen3UBTreeModel",
+        "BailingMoeForCausalLM",
+        "BailingMoeV2ForCausalLM",
+        "MingV3ASRForConditionalGeneration",
+        "LLaDAMoEModel",
+        "BailingMoeV2_5ForCausalLM",
+        "BailingMoeLinearV2ForCausalLM"
+      ]
+    },
+    {
+      "organization": "ai4bharat",
+      "relevancy_score": 70.7,
+      "total_architectures": 2,
+      "total_models": 8,
+      "total_downloads": 662524,
+      "total_likes": 1225,
+      "downloads_percentile": 82.8,
+      "likes_percentile": 58.6,
+      "architectures": [
+        "ParlerTTSForConditionalGeneration",
+        "IndicTransForConditionalGeneration"
+      ]
+    },
+    {
+      "organization": "z-lab",
+      "relevancy_score": 67.2,
+      "total_architectures": 2,
+      "total_models": 17,
+      "total_downloads": 264397,
+      "total_likes": 1639,
+      "downloads_percentile": 72.4,
+      "likes_percentile": 62.1,
+      "architectures": [
+        "DFlash2DraftModel",
+        "DFlashDraftModel"
+      ]
+    },
+    {
+      "organization": "stepfun-ai",
+      "relevancy_score": 65.5,
+      "total_architectures": 3,
+      "total_models": 6,
+      "total_downloads": 248198,
+      "total_likes": 1591,
+      "downloads_percentile": 72.4,
+      "likes_percentile": 58.6,
+      "architectures": [
+        "Step3p5ForCausalLM",
+        "StepAudio2ForCausalLM",
+        "Step3VLForConditionalGeneration"
+      ]
+    },
+    {
+      "organization": "IFM",
+      "relevancy_score": 65.5,
+      "total_architectures": 3,
+      "total_models": 10,
+      "total_downloads": 194818,
+      "total_likes": 1252,
+      "downloads_percentile": 72.4,
+      "likes_percentile": 58.6,
+      "architectures": [
+        "K2HorizonForCausalLM",
+        "JaisASRForConditionalGeneration",
+        "CrystalCoderLMHeadModel"
+      ]
+    },
+    {
+      "organization": "Amazon-FMR",
+      "relevancy_score": 63.8,
+      "total_architectures": 1,
+      "total_models": 3,
+      "total_downloads": 66232,
+      "total_likes": 3359,
+      "downloads_percentile": 51.7,
+      "likes_percentile": 75.9,
+      "architectures": [
+        "ErgoForCausalLM"
+      ]
+    },
+    {
+      "organization": "dots-studio",
+      "relevancy_score": 60.3,
+      "total_architectures": 3,
+      "total_models": 5,
+      "total_downloads": 126511,
+      "total_likes": 2021,
+      "downloads_percentile": 55.2,
+      "likes_percentile": 65.5,
+      "architectures": [
+        "DotsOCRForCausalLM",
+        "Dots1ForCausalLM",
+        "Dots3NoteForCausalLM"
+      ]
+    },
+    {
+      "organization": "RecursiveSI",
+      "relevancy_score": 58.6,
+      "total_architectures": 1,
+      "total_models": 4,
+      "total_downloads": 93218,
+      "total_likes": 1738,
+      "downloads_percentile": 55.2,
+      "likes_percentile": 62.1,
+      "architectures": [
+        "FlintForCausalLM"
+      ]
+    },
+    {
+      "organization": "lightonai",
+      "relevancy_score": 56.9,
+      "total_architectures": 1,
+      "total_models": 6,
+      "total_downloads": 129848,
+      "total_likes": 1206,
+      "downloads_percentile": 55.2,
+      "likes_percentile": 58.6,
+      "architectures": [
+        "LightOnOCRForConditionalGeneration"
+      ]
+    },
+    {
+      "organization": "liuhaotian",
+      "relevancy_score": 56.9,
+      "total_architectures": 2,
+      "total_models": 6,
+      "total_downloads": 84507,
+      "total_likes": 1565,
+      "downloads_percentile": 55.2,
+      "likes_percentile": 58.6,
+      "architectures": [
+        "LlavaLlamaForCausalLM",
+        "LlavaMistralForCausalLM"
+      ]
+    },
+    {
+      "organization": "upstage",
+      "relevancy_score": 56.9,
+      "total_architectures": 3,
+      "total_models": 3,
+      "total_downloads": 72891,
+      "total_likes": 1693,
+      "downloads_percentile": 51.7,
+      "likes_percentile": 62.1,
+      "architectures": [
+        "SolarOpenForCausalLM",
+        "SolarOpen2ForCausalLM",
+        "SolarForCausalLM"
+      ]
+    },
+    {
+      "organization": "parler-tts",
+      "relevancy_score": 53.4,
+      "total_architectures": 1,
+      "total_models": 6,
+      "total_downloads": 53129,
+      "total_likes": 998,
+      "downloads_percentile": 51.7,
+      "likes_percentile": 55.2,
+      "architectures": [
+        "ParlerTTSForConditionalGeneration"
+      ]
+    },
+    {
+      "organization": "ATH-MaaS",
+      "relevancy_score": 53.4,
+      "total_architectures": 3,
+      "total_models": 8,
+      "total_downloads": 52961,
+      "total_likes": 1078,
+      "downloads_percentile": 51.7,
+      "likes_percentile": 55.2,
+      "architectures": [
+        "Ovis",
+        "Ovis2_5",
+        "Ovis2_6ForCausalLM"
+      ]
+    }
+  ]
+}

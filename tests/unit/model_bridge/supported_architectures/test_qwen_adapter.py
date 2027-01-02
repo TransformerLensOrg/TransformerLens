@@ -19,7 +19,6 @@ from transformer_lens.config import TransformerBridgeConfig
 from transformer_lens.factories.architecture_adapter_factory import (
     ArchitectureAdapterFactory,
 )
-from transformer_lens.hook_points import HookPoint
 from transformer_lens.model_bridge.generalized_components import (
     BlockBridge,
     EmbeddingBridge,
@@ -79,12 +78,12 @@ class TestQwenAdapterConfig:
     def test_normalization_type_is_rms(self, adapter: QwenArchitectureAdapter) -> None:
         assert adapter.cfg.normalization_type == "RMS"
 
-    def test_attn_bridge_has_rotary_hooks(self, adapter: QwenArchitectureAdapter) -> None:
-        """positional_embedding_type='rotary' makes AttentionBridge create the
-        hook_rot_q/hook_rot_k HookPoints; assert that effect, not the flag."""
+    def test_attn_bridge_has_no_rotary_hooks(self, adapter: QwenArchitectureAdapter) -> None:
+        """JointQKVAttentionBridge's reconstruction applies no rotation, so it offers
+        no hook_rot_q/hook_rot_k even though the config is rotary."""
         attn = adapter.component_mapping["blocks"].submodules["attn"]
-        assert isinstance(attn.hook_rot_q, HookPoint)
-        assert isinstance(attn.hook_rot_k, HookPoint)
+        assert not hasattr(attn, "hook_rot_q")
+        assert not hasattr(attn, "hook_rot_k")
 
     def test_final_rms_is_true(self, adapter: QwenArchitectureAdapter) -> None:
         assert adapter.cfg.final_rms is True

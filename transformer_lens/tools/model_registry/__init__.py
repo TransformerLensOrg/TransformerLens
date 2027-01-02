@@ -30,6 +30,8 @@ from .schemas import (
     ArchitectureStats,
     ModelEntry,
     ModelMetadata,
+    OrganizationGap,
+    OrganizationGapsReport,
     ScanInfo,
     SupportedModelsReport,
 )
@@ -124,6 +126,7 @@ HF_SUPPORTED_ARCHITECTURES: set[str] = {
     "Wav2Vec2ForCTC",
     "Wav2Vec2ForPreTraining",
     "Wav2Vec2Model",
+    "WhisperForConditionalGeneration",
     "HrmTextForCausalLM",
     "HunYuanDenseV1ForCausalLM",
     "Idefics3ForConditionalGeneration",
@@ -145,6 +148,8 @@ HF_SUPPORTED_ARCHITECTURES: set[str] = {
     "Mamba2ForCausalLM",
     "MarianMTModel",
     "MBartForConditionalGeneration",
+    "MiniCPMForCausalLM",
+    "MiniCPM3ForCausalLM",
     "MiniMaxM2ForCausalLM",
     "NemotronForCausalLM",
     "NemotronHForCausalLM",
@@ -181,6 +186,7 @@ HF_SUPPORTED_ARCHITECTURES: set[str] = {
     "Qwen3_5MoeForConditionalGeneration",
     "RavenForCausalLM",
     "RecurrentGemmaForCausalLM",
+    "RobertaForMaskedLM",
     "SeedOssForCausalLM",
     "RWKV7ForCausalLM",
     "SmolLM3ForCausalLM",
@@ -287,6 +293,7 @@ CANONICAL_AUTHORS_BY_ARCH: dict[str, list[str]] = {
     "Wav2Vec2ForCTC": ["facebook"],
     "Wav2Vec2ForPreTraining": ["facebook"],
     "Wav2Vec2Model": ["facebook"],
+    "WhisperForConditionalGeneration": ["openai", "distil-whisper"],
     "HrmTextForCausalLM": ["sapientinc"],
     "HunYuanDenseV1ForCausalLM": ["tencent"],
     "Idefics3ForConditionalGeneration": ["HuggingFaceM4", "ibm-granite"],
@@ -308,6 +315,8 @@ CANONICAL_AUTHORS_BY_ARCH: dict[str, list[str]] = {
     "MambaForCausalLM": ["state-spaces"],
     "MarianMTModel": ["Helsinki-NLP"],
     "MBartForConditionalGeneration": ["facebook"],
+    "MiniCPMForCausalLM": ["openbmb"],
+    "MiniCPM3ForCausalLM": ["openbmb"],
     "MiniMaxM2ForCausalLM": ["MiniMaxAI"],
     "NemotronForCausalLM": ["nvidia"],
     "NemotronHForCausalLM": ["nvidia"],
@@ -347,6 +356,7 @@ CANONICAL_AUTHORS_BY_ARCH: dict[str, list[str]] = {
     "QwenForCausalLM": ["Qwen"],
     "RavenForCausalLM": ["tomg-group-umd"],
     "RecurrentGemmaForCausalLM": ["google"],
+    "RobertaForMaskedLM": ["FacebookAI", "distilbert"],
     "RWKV7ForCausalLM": ["fla-hub"],
     "SeedOssForCausalLM": ["ByteDance-Seed"],
     "SmolLM3ForCausalLM": ["HuggingFaceTB"],
@@ -362,6 +372,58 @@ CANONICAL_AUTHORS_BY_ARCH: dict[str, list[str]] = {
     "DeiTModel": ["facebook"],
     "DeiTForImageClassification": ["facebook"],
     "Zamba2ForCausalLM": ["Zyphra"],
+}
+
+# Hub namespaces of research organizations whose unsupported architectures get the
+# authorship boost in relevancy.py. Unlike CANONICAL_AUTHORS_BY_ARCH this is not keyed
+# by architecture: it has to recognize an org's *next* architecture before any adapter
+# exists. Matched case-insensitively. Candidates for promotion are listed in
+# data/organization_gaps.json; after editing, run `hf_scraper --rescore`.
+PREFERRED_AUTHORS: set[str] = {
+    # Industry labs
+    "google",
+    "google-bert",
+    "google-t5",
+    "deepmind",
+    "facebook",
+    "meta-llama",
+    "FacebookAI",
+    "microsoft",
+    "openai",
+    "openai-community",
+    "nvidia",
+    "apple",
+    "amazon",
+    "ibm-granite",
+    "ibm-research",
+    "ibm-ai-platform",
+    "Salesforce",
+    "mistralai",
+    "CohereLabs",
+    "stabilityai",
+    "LiquidAI",
+    "HuggingFaceTB",
+    "HuggingFaceM4",
+    "deepseek-ai",
+    "Qwen",
+    "tencent",
+    "baidu",
+    "ByteDance",
+    "ByteDance-Seed",
+    "zai-org",
+    "moonshotai",
+    "MiniMaxAI",
+    "tiiuae",
+    # Academic and non-profit labs
+    "allenai",
+    "EleutherAI",
+    "bigscience",
+    "bigcode",
+    "state-spaces",
+    "internlm",
+    "OpenGVLab",
+    "openbmb",
+    "BAAI",
 }
 
 # Model-name prefixes that require trust_remote_code=True to load (custom
@@ -381,12 +443,17 @@ REMOTE_CODE_MODEL_PREFIXES: tuple[str, ...] = (
     "microsoft/phi-2",
     "microsoft/phi-4",
     "openai/gpt-oss-",
+    # MiniCPMForCausalLM — ships own modeling_minicpm.py. Not a bare "openbmb/MiniCPM":
+    # MiniCPM3 is native in transformers and must not load with trust_remote_code.
+    "openbmb/MiniCPM-",
+    "openbmb/MiniCPM4",
     "poolside/",  # LagunaForCausalLM — ships own modeling_laguna.py
     "Qwen/Qwen-",
     "Qwen/Qwen3-",
     "swiss-ai/Apertus-",
     "internlm/",  # InternLM2ForCausalLM — ships own modeling_internlm2.py
     "GSAI-ML/LLaDA",  # LLaDAModelLM — ships configuration_llada.py/modeling_llada.py
+    "tomg-group-umd/huginn-",  # RavenForCausalLM — ships own raven_modeling_minimal.py
 )
 
 __all__ = [
@@ -394,6 +461,7 @@ __all__ = [
     "HF_SUPPORTED_ARCHITECTURES",
     "ARCHITECTURE_ALIASES",
     "CANONICAL_AUTHORS_BY_ARCH",
+    "PREFERRED_AUTHORS",
     "REMOTE_CODE_MODEL_PREFIXES",
     # Exceptions
     "ModelRegistryError",
@@ -410,6 +478,8 @@ __all__ = [
     "ArchitectureAnalysis",
     "SupportedModelsReport",
     "ArchitectureGapsReport",
+    "OrganizationGap",
+    "OrganizationGapsReport",
     # Verification
     "VerificationRecord",
     "VerificationHistory",

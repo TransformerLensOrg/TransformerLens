@@ -1,6 +1,8 @@
 """Ouro architecture adapter."""
 
-from typing import Any
+import functools
+import inspect
+from typing import Any, Callable
 
 from transformer_lens.model_bridge.architecture_adapter import ArchitectureAdapter
 from transformer_lens.model_bridge.generalized_components import (
@@ -17,6 +19,28 @@ from transformer_lens.model_bridge.supported_architectures._remote_code_compat i
     force_import_remote_class,
     iter_remote_modeling_modules,
 )
+
+
+def _accept_pre_5_9_mask_arguments(mask_fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Let a transformers mask builder take the keywords Ouro's code still passes.
+
+    transformers 5.9 renamed ``input_embeds`` to ``inputs_embeds`` and dropped
+    ``cache_position``, which the builders now read off ``past_key_values``.
+    """
+    parameters = inspect.signature(mask_fn).parameters
+    if "input_embeds" in parameters or getattr(mask_fn, "_accepts_pre_5_9_arguments", False):
+        return mask_fn
+
+    @functools.wraps(mask_fn)
+    def adapted(*args: Any, **kwargs: Any) -> Any:
+        if "input_embeds" in kwargs:
+            kwargs["inputs_embeds"] = kwargs.pop("input_embeds")
+        if "cache_position" not in parameters:
+            kwargs.pop("cache_position", None)
+        return mask_fn(*args, **kwargs)
+
+    setattr(adapted, "_accepts_pre_5_9_arguments", True)
+    return adapted
 
 
 class OuroArchitectureAdapter(ArchitectureAdapter):
@@ -121,7 +145,7 @@ class OuroArchitectureAdapter(ArchitectureAdapter):
         standard RoPE lived in ROPE_INIT_FUNCTIONS["default"]. Transformers v5
         removed that key and instead expects each *RotaryEmbedding class to
         carry a compute_default_rope_parameters static method. Two call sites
-        break, so two patches:
+        break, and the mask builders' keywords changed, so three patches:
 
         1. OuroRotaryEmbedding.__init__ does ROPE_INIT_FUNCTIONS["default"]
            (KeyError). Rebind the module-level name inside the imported
@@ -130,6 +154,9 @@ class OuroArchitectureAdapter(ArchitectureAdapter):
         2. v5's PreTrainedModel._init_weights re-initializes RotaryEmbedding
            buffers via module.compute_default_rope_parameters(config)
            (AttributeError). Attach the same function as a static method.
+        3. OuroModel.forward calls the mask builders with ``input_embeds=`` and
+           ``cache_position=``, which transformers 5.9 renamed and dropped
+           (TypeError). Rebind the module-level builders to adapting wrappers.
 
         Args:
             model_name: The HuggingFace model name/path
@@ -164,3 +191,7 @@ class OuroArchitectureAdapter(ArchitectureAdapter):
                 rope_class.compute_default_rope_parameters = staticmethod(
                     compute_default_rope_inv_freq
                 )
+            for name in ("create_causal_mask", "create_sliding_window_causal_mask"):
+                mask_fn = getattr(module, name, None)
+                if mask_fn is not None:
+                    setattr(module, name, _accept_pre_5_9_mask_arguments(mask_fn))

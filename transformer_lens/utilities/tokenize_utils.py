@@ -7,17 +7,53 @@ from __future__ import annotations
 
 import os
 from copy import deepcopy
-from typing import Any, Optional
+from typing import Any, Optional, Sequence, cast
 
 import einops
 import numpy as np
 import torch
 from datasets.arrow_dataset import Dataset
 from datasets.iterable_dataset import IterableDataset
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
+from transformers import AutoTokenizer, PreTrainedTokenizerBase, PreTrainedTokenizerFast
 
 from transformer_lens.utilities.hf_utils import keep_single_column
 from transformer_lens.utilities.tensors import get_cumsum_along_dim
+
+
+def readout_token_exclusions(
+    tokenizer: Any, vocab_size: int, *, keep_token_ids: Sequence[int] = ()
+) -> list[int]:
+    """Ids whose individual decode contains no Unicode letter or digit.
+
+    Scan the LM-head width, not ``len(tokenizer)``, to include padded output
+    rows that decode to an empty string. Special tokens are treated like any
+    other decoded text. ``keep_token_ids`` spares scored symbols (e.g. ``+``).
+    This builds a ranking policy; it does not modify the tokenizer or logits.
+    """
+    if (
+        isinstance(vocab_size, bool)
+        or not isinstance(vocab_size, (int, np.integer))
+        or vocab_size < 1
+    ):
+        raise ValueError("vocab_size must be a positive integer")
+    kept = set()
+    for token in keep_token_ids:
+        if (
+            isinstance(token, bool)
+            or not isinstance(token, (int, np.integer))
+            or not 0 <= token < vocab_size
+        ):
+            raise ValueError("keep_token_ids must contain integer ids within vocab_size")
+        kept.add(int(token))
+    if callable(getattr(tokenizer, "batch_decode", None)):
+        decoded = tokenizer.batch_decode([[token] for token in range(vocab_size)])
+    else:
+        decoded = [tokenizer.decode([token]) for token in range(vocab_size)]
+    return [
+        token
+        for token, text in enumerate(decoded)
+        if token not in kept and not any(char.isalnum() for char in text)
+    ]
 
 
 def tokenize_and_concatenate(
@@ -52,13 +88,16 @@ def tokenize_and_concatenate(
             ``(torch.LongTensor(ex["tokens"]) for ex in tokenized_dataset)`` instead. Defaults to True.
 
     Returns:
-        Tokenized dataset of token sequences in a single column ``"tokens"``. Returns the same dataset
-        type as the input (``Dataset`` or ``IterableDataset``).
+        Tokenized dataset with a ``"tokens"`` column of token sequences and an ``"attention_mask"``
+        column that is 0 on padding and 1 elsewhere. If a batch has too few tokens to fill one
+        row, it is padded with the tokenizer's pad ID, or its EOS ID if no pad token is
+        configured. Returns the same dataset type as the input.
     """
     dataset = keep_single_column(dataset, column_name)
-    has_pad_token = tokenizer.pad_token is not None
-    if not has_pad_token:
-        tokenizer.add_special_tokens({"pad_token": "<PAD>"})
+    padding_id = tokenizer.pad_token_id
+    if padding_id is None:
+        # Adding a pad token here would give it an ID the model may have no embedding for.
+        padding_id = tokenizer.eos_token_id
     seq_len = max_length - 1 if add_bos_token else max_length
 
     # Long docs legitimately exceed model_max_length; we slice into rows after.
@@ -72,8 +111,12 @@ def tokenize_and_concatenate(
     def tokenize_function(examples: Any) -> dict[str, np.ndarray]:
         text = examples[column_name]
         assert tokenizer.eos_token is not None, "Tokenizer must have an EOS token."
+        empty = {
+            "tokens": np.array([], dtype=np.int64),
+            "attention_mask": np.array([], dtype=np.int64),
+        }
         if not text:
-            return {"tokens": np.array([], dtype=np.int64)}
+            return empty
 
         # Per-doc tokenization with explicit token-level EOS — string chunking
         # could cut tokens mid-doc (#1133); add_special_tokens=False prevents
@@ -86,30 +129,35 @@ def tokenize_and_concatenate(
             if i < len(encoded) - 1:
                 pieces.append(np.array([eos_id], dtype=np.int64))
         if not pieces:
-            return {"tokens": np.array([], dtype=np.int64)}
+            return empty
         tokens = np.concatenate(pieces)
         num_tokens = len(tokens)
 
         if num_tokens < seq_len:
             num_batches = 1
             tokens = tokens[:seq_len]
+            # Marked by position: the pad ID can be EOS, which also occurs in the text.
+            attention_mask = (np.arange(seq_len) < len(tokens)).astype(np.int64)
             if len(tokens) < seq_len:
-                # Pad with EOS when no native pad token to avoid OOV IDs.
-                padding_id = tokenizer.eos_token_id if not has_pad_token else tokenizer.pad_token_id
                 tokens = np.concatenate(
                     [tokens, np.full(seq_len - len(tokens), padding_id)], axis=0
                 )
         else:
             num_batches = num_tokens // seq_len
             tokens = tokens[: seq_len * num_batches]
+            attention_mask = np.ones(seq_len * num_batches, dtype=np.int64)
 
         tokens = einops.rearrange(
             tokens, "(batch seq) -> batch seq", batch=num_batches, seq=seq_len
         )
+        attention_mask = attention_mask.reshape(num_batches, seq_len)
         if add_bos_token:
             prefix = np.full((num_batches, 1), tokenizer.bos_token_id)
             tokens = np.concatenate([prefix, tokens], axis=1)
-        return {"tokens": tokens}
+            attention_mask = np.concatenate(
+                [np.ones((num_batches, 1), dtype=np.int64), attention_mask], axis=1
+            )
+        return {"tokens": tokens, "attention_mask": attention_mask}
 
     try:
         # IterableDataset.map() rejects `num_proc` outright (even None), so we
@@ -125,8 +173,21 @@ def tokenize_and_concatenate(
             tokenizer.deprecation_warnings.clear()
             tokenizer.deprecation_warnings.update(_deprecation_warnings_saved)
     if set_format:
-        tokenized_dataset.set_format(type="torch", columns=["tokens"])
+        tokenized_dataset.set_format(type="torch", columns=["tokens", "attention_mask"])
     return tokenized_dataset
+
+
+def _enable_bos_in_memory(tokenizer: PreTrainedTokenizerBase) -> PreTrainedTokenizerBase:
+    """BOS-enabled copy of an in-memory fast tokenizer; unchanged if slow or a token has ':'."""
+    if not isinstance(tokenizer, PreTrainedTokenizerFast):
+        return tokenizer
+    tokenizer_with_bos = deepcopy(tokenizer)
+    try:
+        # The setter rebuilds the post-processor; the stubs declare the property read-only.
+        cast(Any, tokenizer_with_bos).add_bos_token = True
+    except ValueError:
+        return tokenizer
+    return tokenizer_with_bos
 
 
 def get_tokenizer_with_bos(tokenizer: PreTrainedTokenizerBase) -> PreTrainedTokenizerBase:
@@ -138,6 +199,9 @@ def get_tokenizer_with_bos(tokenizer: PreTrainedTokenizerBase) -> PreTrainedToke
 
     Note: For tokenizers without a BOS token (e.g., T5), this returns the original tokenizer
     unchanged since add_bos_token=True would fail in transformers v5+ when bos_token is None.
+
+    Note: For tokenizers built in memory (no ``name_or_path`` to reload from), BOS is enabled
+    on a copy of the tokenizer; the original is returned when that is not possible.
 
     Args:
         tokenizer (PreTrainedTokenizerBase): The tokenizer to initialize with add_bos_token=True.
@@ -152,13 +216,16 @@ def get_tokenizer_with_bos(tokenizer: PreTrainedTokenizerBase) -> PreTrainedToke
         return tokenizer
 
     init_kwargs = deepcopy(tokenizer.init_kwargs)
-    pretrained_model_name_or_path = init_kwargs.pop("name_or_path")
+    # Tokenizers built in memory have no ``name_or_path`` entry and nothing to reload.
+    pretrained_model_name_or_path = init_kwargs.pop("name_or_path", None) or tokenizer.name_or_path
     add_bos_token = init_kwargs.pop("add_bos_token", None)
     if add_bos_token is None:
         add_bos_token = getattr(tokenizer, "add_bos_token", False)
 
     if add_bos_token:
         tokenizer_with_bos = tokenizer
+    elif not pretrained_model_name_or_path:
+        return _enable_bos_in_memory(tokenizer)
     else:
         huggingface_token = os.environ.get("HF_TOKEN", "")
         try:
@@ -247,14 +314,42 @@ def get_tokens_with_bos_removed(
         bos_removed_shape = list(tokens.shape)
         bos_removed_shape[-1] -= 1
 
-        if tokenizer.bos_token_id == tokenizer.pad_token_id:
+        if tokenizer.pad_token_id is None:
+            n_leading_pads = torch.zeros(tokens.shape[:-1], dtype=torch.long, device=tokens.device)
+        else:
             is_not_pad_token = tokens.ne(tokenizer.pad_token_id)
             is_leading_pad = get_cumsum_along_dim(is_not_pad_token, -1, reverse=False) == 0
-            real_bos_positions = is_leading_pad.sum(-1) - 1
-        else:
-            real_bos_positions = (tokens == tokenizer.bos_token_id).int().argmax(-1)
+            n_leading_pads = is_leading_pad.sum(-1)
 
-        tokens = tokens.scatter(dim=1, index=real_bos_positions.unsqueeze(-1), value=-100)
+        if tokenizer.bos_token_id == tokenizer.pad_token_id:
+            # The prepended BOS is the last of the leading pads.
+            real_bos_positions = n_leading_pads - 1
+            has_bos = n_leading_pads > 0
+        else:
+            # The prepended token is the first non-pad one; CLS counts as it does in
+            # detect_tokenizer_bos_eos, so BERT-style tokenizers drop [CLS] here too.
+            leading_ids = [tokenizer.bos_token_id]
+            cls_token_id = getattr(tokenizer, "cls_token_id", None)
+            if isinstance(cls_token_id, int):
+                leading_ids.append(cls_token_id)
+            real_bos_positions = n_leading_pads
+            has_bos = n_leading_pads < tokens.shape[-1]
+            if tokens.shape[-1] > 0:
+                first_real = tokens.gather(
+                    -1, n_leading_pads.clamp(max=tokens.shape[-1] - 1).unsqueeze(-1)
+                ).squeeze(-1)
+                has_bos &= torch.isin(first_real, torch.tensor(leading_ids, device=tokens.device))
+
+        if not bool(has_bos.all()):
+            # Dropping a column from such a row would remove a real token (or index
+            # out of bounds), and keeping it would leave the rows ragged.
+            raise ValueError(
+                f"Cannot remove BOS: {int((~has_bos).sum())} left-padded row(s) do not start "
+                f"with the BOS token (id {tokenizer.bos_token_id}) after their padding. "
+                "Rows passed here must each carry the BOS the tokenizer prepends."
+            )
+
+        tokens = tokens.scatter(dim=-1, index=real_bos_positions.unsqueeze(-1), value=-100)
         return tokens[tokens != -100].view(*bos_removed_shape)
 
 
@@ -292,6 +387,10 @@ def get_attention_mask(
         # Zero-out the rightmost trailing pad tokens
         is_trailing_pad = get_cumsum_along_dim(is_not_pad_token, -1, reverse=True) == 0
         attention_mask[is_trailing_pad] = 0
+
+        # A BOS-only row otherwise reads as all trailing padding
+        if prepend_bos and tokenizer.bos_token_id == tokenizer.pad_token_id and tokens.shape[-1]:
+            attention_mask[..., 0] = 1
     else:
         # Zero-out the leftmost leading pad tokens
         is_leading_pad = get_cumsum_along_dim(is_not_pad_token, -1, reverse=False) == 0

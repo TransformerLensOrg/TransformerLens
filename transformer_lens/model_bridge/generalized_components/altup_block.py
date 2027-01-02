@@ -1,7 +1,6 @@
 """Block bridge for AltUp (Alternating Updates) decoder layers."""
 from __future__ import annotations
 
-import re
 from typing import Any, Dict, Optional
 
 import torch
@@ -36,11 +35,20 @@ class AltUpBlockBridge(GeneralizedComponent):
         submodules: Optional[Dict[str, GeneralizedComponent]] = None,
         hook_alias_overrides: Optional[Dict[str, str]] = None,
     ):
+        # Same post-norm redirect as BlockBridge: the residual contribution is the
+        # post-sublayer norm's output, not the raw sublayer output.
+        auto_overrides = {}
+        if submodules is not None:
+            if "ln1_post" in submodules:
+                auto_overrides["hook_attn_out"] = "ln1_post.hook_out"
+            if "ln2_post" in submodules:
+                auto_overrides["hook_mlp_out"] = "ln2_post.hook_out"
+        merged_overrides = {**auto_overrides, **(hook_alias_overrides or {})}
         super().__init__(
             name,
             config,
             submodules=submodules if submodules is not None else {},
-            hook_alias_overrides=hook_alias_overrides,
+            hook_alias_overrides=merged_overrides if merged_overrides else None,
         )
         self.altup_active_idx = int(getattr(config, "altup_active_idx", 0) or 0)
         # Active AltUp stream as a conventional residual (patchable).
@@ -100,11 +108,8 @@ class AltUpBlockBridge(GeneralizedComponent):
         return primary
 
     def _check_stop_at_layer(self, *args: Any, **kwargs: Any) -> None:
-        """Raise StopAtLayerException (carrying the AltUp stack) at the configured stop index."""
-        if getattr(self, "_stop_at_layer_idx", None) is None or self.name is None:
-            return
-        match = re.search(r"\.layers\.(\d+)", self.name) or re.search(r"blocks\.(\d+)", self.name)
-        if not match or int(match.group(1)) != self._stop_at_layer_idx:
+        """Raise StopAtLayerException (carrying the AltUp stack) if the bridge armed this block."""
+        if getattr(self, "_stop_at_layer_idx", None) is None:
             return
         if len(args) > 0 and isinstance(args[0], torch.Tensor):
             tensor = args[0]

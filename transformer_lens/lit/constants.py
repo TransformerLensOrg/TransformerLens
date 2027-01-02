@@ -104,8 +104,8 @@ class DefaultConfig:
     OUTPUT_ALL_LAYERS: bool = False
     # Layers to include for embeddings (None = all)
     EMBEDDING_LAYERS: Optional[tuple] = None
-    # Whether to prepend BOS token
-    PREPEND_BOS: bool = True
+    # Whether to prepend BOS token (None = the model's own default)
+    PREPEND_BOS: Optional[bool] = None
     # Device for computation (None = auto-detect)
     DEVICE: Optional[str] = None
     # Whether to use FP16 for memory efficiency

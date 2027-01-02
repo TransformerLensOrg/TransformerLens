@@ -29,6 +29,12 @@ from transformer_lens.conversion_utils.conversion_steps.base_tensor_conversion i
 )
 
 
+def _mark_caching_hook(hook: Callable) -> Callable:
+    """Identify library-owned cache callbacks that only observe their input."""
+    setattr(hook, "_is_caching_hook", True)
+    return hook
+
+
 @dataclass
 class LensHandle:
     """Dataclass that holds information about a PyTorch hook."""
@@ -44,6 +50,13 @@ class LensHandle:
 
     user_hook: Optional[Callable] = None
     """The original hook callable, before ``add_hook`` wraps it."""
+
+
+def _handle_matches(handle: LensHandle, including_permanent: bool, level: Optional[int]) -> bool:
+    """Whether a handle is in scope for a ``has_hooks``/``remove_hooks``/``list_hooks`` call."""
+    if not including_permanent and handle.is_permanent:
+        return False
+    return level is None or handle.context_level == level
 
 
 # Define type aliases
@@ -169,6 +182,10 @@ class HookPoint(nn.Module):
         # component sets it when it fires a hook on a layout whose position axis
         # is elsewhere, e.g. [batch, heads, pos, d_head] or [batch, channels, pos].
         self.pos_dim: Optional[int] = None
+        # True on hooks that may fire on tokens flattened to [batch * pos, ...]
+        # (MoE routing and expert internals); a 2-D activation there has no
+        # position axis, so ``pos_slice`` leaves it whole.
+        self.tokens_flattened: bool = False
 
     def __repr__(self) -> str:
         bits = [f"name={self.name!r}"] if self.name is not None else []
@@ -189,7 +206,7 @@ class HookPoint(nn.Module):
         level: Optional[int] = None,
         prepend: bool = False,
         alias_names: Optional[list[str]] = None,
-    ) -> None:
+    ) -> LensHandle:
         """
         Hook format is fn(activation, hook_name)
         Change it into PyTorch hook format (this includes input and output,
@@ -198,6 +215,7 @@ class HookPoint(nn.Module):
         If alias_names is provided, the hook will be called once for each alias name,
         receiving a temporary HookPoint-like object with that name instead of self
         (useful for compatibility mode aliases)
+        Returns the LensHandle registered for this hook.
         """
 
         def full_hook(
@@ -253,6 +271,9 @@ class HookPoint(nn.Module):
 
             return hook_result
 
+        if getattr(hook, "_is_caching_hook", False):
+            _mark_caching_hook(full_hook)
+
         # annotate the `full_hook` with the string representation of the `hook` function
         if isinstance(hook, partial):
             # partial.__repr__() can be extremely slow if arguments contain large objects, which
@@ -295,6 +316,7 @@ class HookPoint(nn.Module):
 
         else:
             visible_hooks.append(handle)
+        return handle
 
     def has_hooks(
         self,
@@ -314,14 +336,7 @@ class HookPoint(nn.Module):
         """
 
         def _has_hooks_in_direction(handles: list[LensHandle]) -> bool:
-            for handle in handles:
-                # Check if this hook matches our criteria
-                if not including_permanent and handle.is_permanent:
-                    continue
-                if level is not None and handle.context_level != level:
-                    continue
-                return True
-            return False
+            return any(_handle_matches(h, including_permanent, level) for h in handles)
 
         if dir == "fwd":
             return _has_hooks_in_direction(self.fwd_hooks)
@@ -343,12 +358,10 @@ class HookPoint(nn.Module):
         def _remove_hooks(handles: list[LensHandle]) -> list[LensHandle]:
             output_handles = []
             for handle in handles:
-                if including_permanent:
-                    handle.hook.remove()
-                elif (not handle.is_permanent) and (level is None or handle.context_level == level):
-                    handle.hook.remove()
-                else:
+                if not _handle_matches(handle, including_permanent, level):
                     output_handles.append(handle)
+                    continue
+                handle.hook.remove()
             return output_handles
 
         if dir == "fwd" or dir == "both":
@@ -377,6 +390,10 @@ class HookPoint(nn.Module):
         self.hook_conversion = hook_conversion
 
     def forward(self, x: Tensor) -> Tensor:
+        # Makes torch.compile guard on the hook lists (it skips guards on empty nn.Module
+        # hook dicts), so adding a hook after compiling recompiles instead of being ignored.
+        len(self.fwd_hooks)
+        len(self.bwd_hooks)
         return x
 
     def layer(self):
@@ -431,8 +448,7 @@ class HookIntrospectionMixin:
                 handles.extend(hp.fwd_hooks)
             if dir in ("bwd", "both"):
                 handles.extend(hp.bwd_hooks)
-            if not including_permanent:
-                handles = [h for h in handles if not h.is_permanent]
+            handles = [h for h in handles if _handle_matches(h, including_permanent, None)]
             if handles:
                 out[name] = handles
         return out

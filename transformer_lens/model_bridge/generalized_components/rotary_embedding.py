@@ -36,6 +36,10 @@ class RotaryEmbeddingBridge(GeneralizedComponent):
         super().__init__(name, config, submodules=submodules or {})
         self.hook_cos = HookPoint()
         self.hook_sin = HookPoint()
+        # The output is a (cos, sin) pair, served by hook_cos / hook_sin; a hook_out
+        # would never fire.
+        del self.hook_out
+        self._hook_registry.pop("hook_out", None)
 
     def get_random_inputs(
         self,
@@ -128,7 +132,6 @@ class RotaryEmbeddingBridge(GeneralizedComponent):
             # Apply hooks to match HookedTransformer's rotary_cos/rotary_sin pattern
             cos = self.hook_cos(cos)
             sin = self.hook_sin(sin)
-            # Note: Don't pass tuple through hook_out as it expects a tensor
             return (cos, sin)
         else:
             # For unexpected tuple lengths, just pass through

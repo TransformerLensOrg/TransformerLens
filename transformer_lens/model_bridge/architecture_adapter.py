@@ -2,6 +2,7 @@
 
 This module contains the base class for architecture adapters that map between different model architectures.
 """
+from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, cast
 
 import torch
@@ -38,6 +39,28 @@ from transformer_lens.utilities.activation_functions import apply_softcap
 from transformer_lens.utilities.attn_implementation import force_eager_attention
 
 
+@dataclass(frozen=True)
+class ResidualLayout:
+    """Where each LayerNorm's output goes and what writes to each residual stream.
+
+    Covers pre-LN architectures the decoder-only ``blocks.{i}`` weight-processing walk
+    cannot handle, such as encoder-decoders with cross-attention. Entries are
+    state-dict prefixes of components with HF ``nn.Linear`` / ``nn.Embedding``
+    layout (``[out, in]`` weights, ``[n, d_model]`` tables).
+
+    Attributes:
+        norm_readers: Each LayerNorm prefix mapped to the linears that read its output.
+        residual_writers: Linears whose output is added to a residual stream.
+        embedding_writers: Embedding tables whose rows are added to a residual stream.
+        value_output_pairs: ``(value, output)`` linears of each attention.
+    """
+
+    norm_readers: Dict[str, list[str]]
+    residual_writers: list[str] = field(default_factory=list)
+    embedding_writers: list[str] = field(default_factory=list)
+    value_output_pairs: list[tuple[str, str]] = field(default_factory=list)
+
+
 class ArchitectureAdapter:
     """Base class for architecture adapters.
 
@@ -70,6 +93,10 @@ class ArchitectureAdapter:
     # would silently corrupt results rather than be masked out.
     supports_batched_generation: bool = True
 
+    # Whether ALiBi distances come from absolute column indexes rather than the
+    # attention mask (MPT), so a masked column before an attended one shifts them.
+    alibi_from_column_index: bool = False
+
     # Name of a native non-autoregressive sampler on the wrapped model, exposed
     # via bridge.diffusion_generate() (e.g. Dream's "diffusion_generate",
     # LLaDA2's/Gidd's "generate"). None means the architecture has none.
@@ -88,6 +115,15 @@ class ArchitectureAdapter:
     # forward sorts/scatters. They stay hookable at runtime.
     component_test_skip_suffixes: tuple = ()
 
+    # What the adapter leaves unexposed on purpose: HF module path pattern or hook
+    # name -> one-line reason. The adapter coverage check lists each as a declared
+    # gap; a declaration explains a gap and never hides it or lifts a failure.
+    declared_coverage_gaps: Dict[str, str] = {}
+
+    # Block norms fold_ln leaves holding their gain while it folds the rest: bridge
+    # name within a block -> reason. Weight processing warns about each one.
+    fold_ln_unfolded_norms: Dict[str, str] = {}
+
     # Whether run_with_cache should request attention tensors from Hugging Face.
     # Set False when an adapter reconstructs those tensors but the HF wrapper
     # rejects output_attentions=True.
@@ -95,6 +131,10 @@ class ArchitectureAdapter:
 
     # Whether Bridge's shifted next-token cross-entropy is meaningful.
     supports_causal_loss: bool = True
+
+    # Keyword the wrapped HF forward takes audio under. Read by the audio seq2seq
+    # forward path (cfg.is_audio_seq2seq), e.g. Whisper's log-mel "input_features".
+    audio_input_name: str = "input_values"
 
     # HF-style 4D boolean attention masks keep positions marked True. Override
     # for architectures whose forward path uses True to block attention.
@@ -118,6 +158,8 @@ class ArchitectureAdapter:
         self.weight_processing_conversions: Dict[str, ParamProcessingConversion | str] | None = None
         self.uses_split_attention: bool = getattr(cfg, "uses_split_attention", False)
         self._fold_ln_requested: bool = True
+        # State-dict keys of weights stored [in, out] (Conv1D), set before weight processing.
+        self._in_out_weight_keys: set[str] = set()
         self._merge_default_config()
 
     def _check_required_libraries(self) -> None:
@@ -265,11 +307,25 @@ class ArchitectureAdapter:
     def apply_output_logits_transform(self, logits: torch.Tensor) -> torch.Tensor:
         """Apply the architecture's declared post-unembedding transform.
 
-        Most causal decoders only apply the shared optional Gemma-style soft cap.
-        Adapters with additional scaling override this method instead of relying
-        on similarly named configuration fields used by unrelated architectures.
+        Scales the logits by ``output_logits_scale()``, then applies the shared
+        optional Gemma-style soft cap. Adapters with a constant output scale
+        override ``output_logits_scale`` rather than this method, so linear
+        readouts that use the scale stay in sync with the forward path.
         """
+        scale = self.output_logits_scale()
+        if scale != 1.0:
+            logits = logits * scale
         return apply_softcap(logits, getattr(self.cfg, "output_logits_soft_cap", None))
+
+    def output_logits_scale(self) -> float:
+        """Return the constant factor applied to the logits before any soft cap.
+
+        ``apply_output_logits_transform`` multiplies by it, and linear readouts
+        such as ``ActivationCache.logit_attrs`` multiply ``W_U`` directions by it
+        so their attributions add up to the model's logits. Adapters whose
+        architecture scales the logits override this instead of the transform.
+        """
+        return 1.0
 
     def validate_output_logits_transform(self) -> None:
         """Validate that the adapter can reproduce its post-unembedding path."""
@@ -341,7 +397,9 @@ class ArchitectureAdapter:
 
         This method allows architectures to apply custom transformations to weights
         before standard weight processing (fold_layer_norm, center_writing_weights, etc.).
-        For example, Gemma models scale embeddings by sqrt(d_model).
+        For example, Cohere folds ``logit_scale`` into the unembedding here. Gemma's
+        ``sqrt(d_model)`` embedding scale is not a fold: HF applies it at runtime, so
+        folding it as well would double-scale.
 
         Args:
             state_dict: The state dictionary, keyed in TransformerLens format. The caller
@@ -354,6 +412,11 @@ class ArchitectureAdapter:
             The modified state dictionary (default implementation returns unchanged)
         """
         return state_dict
+
+    def residual_layout(self) -> Optional[ResidualLayout]:
+        """Explicit norm/residual layout for weight processing, or None to use the
+        decoder-only ``blocks.{i}`` walk. Override for architectures that walk misses."""
+        return None
 
     def postprocess_weights(self, bridge: Any) -> None:
         """Apply architecture-specific updates after processed weights are installed.

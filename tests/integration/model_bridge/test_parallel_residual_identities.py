@@ -61,6 +61,8 @@ _FALCON = dict(
     new_decoder_architecture=False,
     **_SHARED,
 )
+# Falcon-40B's config: multi_query and num_ln_in_parallel_attn unset, fewer K/V heads than heads.
+_FALCON_40B = dict(_FALCON, new_decoder_architecture=True, num_kv_heads=2)
 
 PARALLEL_CASES = [
     pytest.param("GPTJForCausalLM", GPTJConfig, _GPTJ, id="gptj"),
@@ -74,6 +76,12 @@ PARALLEL_CASES = [
         "StableLmForCausalLM", StableLmConfig, dict(_GQA, use_parallel_residual=True), id="stablelm"
     ),
     pytest.param("FalconForCausalLM", FalconConfig, dict(_FALCON, parallel_attn=True), id="falcon"),
+    pytest.param(
+        "FalconForCausalLM",
+        FalconConfig,
+        _FALCON_40B,
+        id="falcon-two-norms",
+    ),
 ]
 
 SEQUENTIAL_CASES = [
@@ -101,13 +109,16 @@ def _run(hf_architecture: str, config_cls: Any, config_kwargs: dict[str, Any]):
     if key not in _CACHE:
         config = config_cls(**config_kwargs)
         config._attn_implementation = "eager"
+        # HF's Falcon layer fills an unset num_ln_in_parallel_attn in place; the bridge reads
+        # the config as loaded.
+        bridge_config = copy.deepcopy(config)
         # Fork the RNG so seeding here stays deterministic on a cache miss
         # without leaking state into later unseeded tests on this worker.
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(42)
             hf = AutoModelForCausalLM.from_config(config).eval()
             bridge = build_bridge_from_module(
-                hf, hf_architecture, hf_config=copy.deepcopy(config), tokenizer=None, device="cpu"
+                hf, hf_architecture, hf_config=bridge_config, tokenizer=None, device="cpu"
             ).eval()
 
             torch.manual_seed(0)
@@ -162,6 +173,59 @@ def test_sequential_variant_exposes_resid_mid(
         assert f"blocks.{layer}.hook_resid_mid" in cache
 
 
+@pytest.mark.parametrize(
+    "hf_architecture,config_cls,config_kwargs", PARALLEL_CASES + SEQUENTIAL_CASES
+)
+@pytest.mark.parametrize("normalized", [False, True])
+@pytest.mark.parametrize("batchless", [False, True])
+def test_mlp_input_decomposition_matches_norm_input(
+    hf_architecture: str,
+    config_cls: Any,
+    config_kwargs: dict[str, Any],
+    normalized: bool,
+    batchless: bool,
+) -> None:
+    bridge, cache = _run(hf_architecture, config_cls, config_kwargs)
+    if batchless:
+        cache = cache.apply_slice_to_batch_dim(0)
+    for layer in range(bridge.cfg.n_layers):
+        # Shared-norm parallel blocks feed both branches from ln1; NeoX uses a separate ln2.
+        norm = "ln2" if "ln2" in bridge.blocks[layer]._modules else "ln1"
+        target = cache[f"blocks.{layer}.{norm}.hook_{'out' if normalized else 'in'}"]
+        components = cache.decompose_resid(layer=layer, mlp_input=True, apply_ln=normalized)
+        torch.testing.assert_close(components.sum(0), target, atol=1e-5, rtol=1e-5)
+        for expand in (False, True):
+            full = cache.get_full_resid_decomposition(
+                layer=layer, mlp_input=True, apply_ln=normalized, expand_neurons=expand
+            )
+            torch.testing.assert_close(full.sum(0), target, atol=2e-5, rtol=1e-5)
+        for projected in (False, True):
+            direction = torch.arange(bridge.cfg.d_model, dtype=torch.float32) / bridge.cfg.d_model
+            neurons = cache.stack_neuron_results(
+                layer=layer,
+                mlp_input=True,
+                apply_ln=normalized,
+                incl_remainder=True,
+                pos_slice=-1,
+                project_output_onto=direction if projected else None,
+            )
+            expected = target[..., -1, :] @ direction if projected else target[..., -1, :]
+            torch.testing.assert_close(neurons.sum(0), expected, atol=2e-5, rtol=1e-5)
+
+
+def test_missing_independent_mlp_scale_does_not_use_attention_scale() -> None:
+    from transformer_lens.ActivationCache import ActivationCache
+
+    bridge, cache = _run(
+        "GPTNeoXForCausalLM", GPTNeoXConfig, dict(_MHA, use_parallel_residual=True)
+    )
+    incomplete = ActivationCache(
+        {key: value for key, value in cache.items() if key != "blocks.0.ln2.hook_scale"}, bridge
+    )
+    with pytest.raises(KeyError, match="blocks.0.ln2.hook_scale"):
+        incomplete.decompose_resid(layer=0, mlp_input=True, apply_ln=True)
+
+
 @pytest.mark.parametrize("use_parallel_residual", [True, False])
 def test_hf_use_parallel_residual_reaches_the_bridge_config(use_parallel_residual: bool) -> None:
     """The adapter reads HF's own flag, so the passthrough must carry it — the
@@ -192,3 +256,12 @@ def test_sequential_variant_decomposition(
             cache[f"blocks.{layer}.hook_resid_mid"] + cache[f"blocks.{layer}.hook_mlp_out"],
             msg=lambda got: f"{hf_architecture} layer {layer} mlp identity broken:\n{got}",
         )
+
+
+def test_falcon_new_architecture_defaults_build_two_norms() -> None:
+    """An unset num_ln_in_parallel_attn means separate attention and MLP norms."""
+    bridge, _ = _run("FalconForCausalLM", FalconConfig, _FALCON_40B)
+
+    for block in bridge.blocks:
+        assert block.ln1.name == "ln_attn"
+        assert block.ln2.name == "ln_mlp"
