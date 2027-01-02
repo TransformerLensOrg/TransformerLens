@@ -2,15 +2,65 @@
 
 import pytest
 import torch
+from transformers import (
+    Qwen3_5MoeConfig,
+    Qwen3_5MoeForConditionalGeneration,
+    Qwen3_5MoeTextConfig,
+    Qwen3_5MoeVisionConfig,
+)
 
-from transformer_lens.model_bridge.bridge import TransformerBridge
-
-MODEL = "trl-internal-testing/tiny-Qwen3_5MoeForConditionalGeneration-3.6"
+from transformer_lens.model_bridge.sources import build_bridge_from_module
 
 
 @pytest.fixture(scope="module")
 def bridge():
-    return TransformerBridge.boot_transformers(MODEL, device="cpu", dtype=torch.float32)
+    text_config = Qwen3_5MoeTextConfig(
+        hidden_size=16,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        intermediate_size=32,
+        moe_intermediate_size=16,
+        shared_expert_intermediate_size=16,
+        num_experts=2,
+        num_experts_per_tok=1,
+        vocab_size=64,
+        rms_norm_eps=1e-6,
+        hidden_act="silu",
+        full_attention_interval=2,
+        linear_conv_kernel_dim=4,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        layer_types=["linear_attention", "full_attention"],
+        rope_parameters={
+            "rope_theta": 10000.0,
+            "partial_rotary_factor": 0.25,
+            "rope_type": "default",
+        },
+    )
+    vision_config = Qwen3_5MoeVisionConfig(
+        depth=1,
+        hidden_size=16,
+        intermediate_size=32,
+        num_heads=2,
+        in_channels=3,
+        patch_size=2,
+        spatial_merge_size=1,
+        out_hidden_size=16,
+        num_position_embeddings=16,
+    )
+    config = Qwen3_5MoeConfig(text_config=text_config, vision_config=vision_config)
+    model = Qwen3_5MoeForConditionalGeneration(config).eval()
+    return build_bridge_from_module(
+        model,
+        "Qwen3_5MoeForConditionalGeneration",
+        hf_config=config,
+        device="cpu",
+        dtype=torch.float32,
+    )
 
 
 class TestQwen3_5MoeBridgeCreation:

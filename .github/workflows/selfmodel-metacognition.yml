@@ -1,0 +1,37 @@
+name: SelfModel metacognition regression
+on:
+  pull_request:
+    paths:
+      - "research/selfmodel/metacognition.py"
+      - "research/selfmodel/tests/test_metacognition.py"
+      - "research/selfmodel/scoring.py"
+      - "research/selfmodel/tests/test_scoring.py"
+      - ".github/workflows/selfmodel-metacognition.yml"
+  push:
+    branches:
+      - "research/selfmodel-literature-methods-20261214"
+    paths:
+      - "research/selfmodel/metacognition.py"
+      - "research/selfmodel/tests/test_metacognition.py"
+      - "research/selfmodel/scoring.py"
+      - "research/selfmodel/tests/test_scoring.py"
+      - ".github/workflows/selfmodel-metacognition.yml"
+permissions:
+  contents: read
+jobs:
+  metacognition-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run dependency-free scoring regression tests
+        run: python -m unittest research.selfmodel.tests.test_scoring research.selfmodel.tests.test_metacognition -v
+      - name: Compile research utilities without importing optional ML dependencies
+        run: python -m py_compile research/selfmodel/metacognition.py research/selfmodel/scoring.py
+
+      - name: Check Black formatting for changed Python files
+        run: |
+          python -m pip install black==25.1.0
+          python -m black --check research/selfmodel/metacognition.py research/selfmodel/tests/test_metacognition.py

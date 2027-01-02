@@ -144,10 +144,34 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
             "unembed": UnembeddingBridge(name="backbone.output_layer.linear"),
         }
 
-    def prepare_loading(self, model_name: str, model_kwargs: dict) -> None:
-        """Patch BD3LM dynamic class before from_pretrained runs.
+    def _requires_cpu_safe_attention_backend(self, model_kwargs: dict | None = None) -> bool:
+        """Return whether this load must avoid BD3LM's CUDA-only flex mask path."""
+        selected_device = getattr(self.cfg, "device", None)
+        if not torch.cuda.is_available() or (
+            selected_device is not None and str(selected_device).lower().startswith("cpu")
+        ):
+            return True
 
-        Modeling code has a custom __getattr__ that fails to delegate back
+        device_map = (model_kwargs or {}).get("device_map")
+        cpu_offload_targets = {"cpu", "disk"}
+        if isinstance(device_map, str):
+            return device_map.strip().lower() in cpu_offload_targets
+        if isinstance(device_map, dict):
+            return any(
+                isinstance(target, str) and target.strip().lower() in cpu_offload_targets
+                for target in device_map.values()
+            )
+        return False
+
+    def prepare_loading(self, model_name: str, model_kwargs: dict) -> None:
+        """Prepare BD3LM's config and dynamic class before from_pretrained runs.
+
+        The remote DITBackbone constructs its attention mask inside __init__.
+        On CPU, attn_backend must therefore be set to sdpa on the HF config
+        before construction; changing block attributes in prepare_model happens
+        too late to prevent the initial flex mask from touching CUDA.
+
+        Modeling code also has a custom __getattr__ that fails to delegate back
         to PreTrainedModel, raising AttributeError on all_tied_weights_keys.
         """
         # The backbone builds its flex mask in __init__ on torch's compiled accelerator, which a
@@ -188,7 +212,7 @@ class BD3LMArchitectureAdapter(ArchitectureAdapter):
 
         # Fix attention backend for CPU and ensure mask is on a real device
         if hasattr(hf_model, "backbone"):
-            if not torch.cuda.is_available():
+            if self._requires_cpu_safe_attention_backend():
                 backend = "sdpa"
                 setattr(self.cfg, "attn_backend", "sdpa")
                 # forward() asserts on the config's backend before sampling.

@@ -66,6 +66,14 @@ class TestBD3LMBridgeCreation:
     def test_adapter_type(self, bd3lm_bridge: TransformerBridge) -> None:
         assert isinstance(bd3lm_bridge.adapter, BD3LMArchitectureAdapter)
 
+    def test_sdpa_was_selected_in_hf_config_before_model_construction(
+        self, bd3lm_bridge: TransformerBridge
+    ) -> None:
+        # prepare_model changes block attributes after construction; the HF config
+        # must independently retain this value to prove the constructor saw SDPA.
+        expected_backend = "sdpa" if _device() == "cpu" else "flex"
+        assert bd3lm_bridge.original_model.config.attn_backend == expected_backend
+
 
 class TestBD3LMForwardPass:
     """Bridge logits must match HF logits exactly."""

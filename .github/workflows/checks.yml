@@ -49,6 +49,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Retry HF 429s in non-pytest invocations; pytest enables via tests/conftest.py.
+# HF_TOKEN is consumed directly from the environment; avoid per-job login()/whoami calls.
 env:
   TRANSFORMERLENS_HF_RETRY: "1"
   # A native dep leaves non-daemon threads alive that hang the process at
@@ -62,6 +63,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         python-version:
           - "3.10"
@@ -72,6 +74,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
+          version: "0.9.18"
           python-version: ${{ matrix.python-version }}
           activate-environment: true
           enable-cache: true
@@ -118,11 +121,6 @@ jobs:
         run: |
           uv lock --check
           uv sync --extra inspect
-      - name: Authenticate HuggingFace
-        if: env.HF_TOKEN != ''
-        run: uv run python -c "import os; from huggingface_hub import login; login(token=os.environ['HF_TOKEN'])"
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
       - name: Unit Test
         run: make unit-test
         env:
@@ -146,6 +144,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
+          version: "0.9.18"
           python-version: "3.11"
           activate-environment: true
           enable-cache: true
@@ -226,6 +225,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
+          version: "0.9.18"
           python-version: "3.12"
           activate-environment: true
           enable-cache: true
@@ -245,6 +245,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
+          version: "0.9.18"
           python-version: "3.12"
           activate-environment: true
           enable-cache: true
@@ -264,6 +265,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
+          version: "0.9.18"
           python-version: "3.12"
           activate-environment: true
           enable-cache: true
@@ -302,6 +304,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
+          version: "0.9.18"
           python-version: "3.12"
           activate-environment: true
           enable-cache: true
@@ -349,11 +352,6 @@ jobs:
         run: |
           uv lock --check
           uv sync --extra inspect
-      - name: Authenticate HuggingFace
-        if: env.HF_TOKEN != ''
-        run: uv run python -c "import os; from huggingface_hub import login; login(token=os.environ['HF_TOKEN'])"
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
       - name: Test Suite with Coverage Report
         run: make coverage-report-test
         env:
@@ -391,6 +389,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
+          version: "0.9.18"
           python-version: "3.12"
           activate-environment: true
           enable-cache: true
@@ -407,11 +406,6 @@ jobs:
         run: |
           uv lock --check
           uv sync
-      - name: Authenticate HuggingFace
-        if: env.HF_TOKEN != ''
-        run: uv run python -c "import os; from huggingface_hub import login; login(token=os.environ['HF_TOKEN'])"
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
       - name: Benchmark Test
         run: make benchmark-test
         env:
@@ -419,12 +413,24 @@ jobs:
 
   notebook-checks:
     name: Notebook Checks
+    # Wait until shared model-cache producers finish; still run if tests fail,
+    # but never race them or start the full notebook matrix at once.
+    needs:
+      - compatibility-checks
+      - coverage-test
+      - benchmark-checks
+    if: >-
+      always() &&
+      needs.compatibility-checks.result != 'cancelled' &&
+      needs.coverage-test.result != 'cancelled' &&
+      needs.benchmark-checks.result != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       HAS_HF_TOKEN: ${{ secrets.HF_TOKEN != '' }}
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         notebook:
           - "Attribution_Patching_Demo"
@@ -449,12 +455,11 @@ jobs:
           - "SwiGLU_Gate_Sign_Demo"
           - "Weight_Edit_Audit_Demo"
           - "T5"
+          - "Qwen"
         requires_hf_token: [false]
-        include:
-          - notebook: "LLaMA"
-            requires_hf_token: true
-          - notebook: "LLaMA_GPU_Quantized"
-            requires_hf_token: true
+        # LLaMA is intentionally excluded from automatic notebook CI:
+        # HF_TOKEN presence does not establish approval for the gated meta-llama repo.
+        # Keep this notebook as an explicitly user-authorized/manual demo.
     steps:
       - uses: actions/checkout@v4
       - name: Add swap space
@@ -468,14 +473,49 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
+          version: "0.9.18"
           python-version: "3.11"
           activate-environment: true
           enable-cache: true
       - name: Re-use HuggingFace models cache
         uses: actions/cache/restore@v4
         with:
-          path: ~/.cache/huggingface/hub
-          key: ${{ runner.os }}-huggingface-models
+          path: |
+            ~/.cache/huggingface/hub/models--gpt2
+            ~/.cache/huggingface/hub/models--gpt2-xl
+            ~/.cache/huggingface/hub/models--distilgpt2
+            ~/.cache/huggingface/hub/models--EleutherAI--pythia-70m
+            ~/.cache/huggingface/hub/models--EleutherAI--gpt-neo-125M
+            ~/.cache/huggingface/hub/models--google--gemma-2-2b-it
+            ~/.cache/huggingface/hub/models--bigscience--bloom-560m
+            ~/.cache/huggingface/hub/models--Qwen--Qwen2-0.5B
+            ~/.cache/huggingface/hub/models--bert-base-cased
+            ~/.cache/huggingface/hub/models--NeelNanda--Attn_Only*
+            ~/.cache/huggingface/hub/models--roneneldan--TinyStories-1M*
+            ~/.cache/huggingface/hub/models--NeelNanda--SoLU*
+            ~/.cache/huggingface/hub/models--ArthurConmy--redwood_attn_2l
+            ~/.cache/huggingface/hub/models--stas--tiny-random-llama-2
+            ~/.cache/huggingface/hub/models--microsoft--DialoGPT-medium
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-gpt2
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-Olmo2ForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-MptForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-Gemma2ForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-Gemma3ForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-GraniteForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-OlmoForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-OlmoeForCausalLM
+            ~/.cache/huggingface/hub/models--hf-internal-testing--tiny-random-DeepseekV3ForCausalLM
+            ~/.cache/huggingface/hub/models--katuni4ka--tiny-random-deepseek-v3
+            ~/.cache/huggingface/hub/models--trl-internal-testing--tiny-MistralForCausalLM-0.2
+            ~/.cache/huggingface/hub/models--trl-internal-testing--tiny-BloomForCausalLM
+            ~/.cache/huggingface/hub/models--trl-internal-testing--tiny-Qwen2ForCausalLM-2.5
+          key: ${{ runner.os }}-huggingface-models-v6
+          restore-keys: |
+            ${{ runner.os }}-huggingface-models-v5
+            ${{ runner.os }}-huggingface-models-v4
+            ${{ runner.os }}-huggingface-models-v2
+            ${{ runner.os }}-huggingface-models-v1
+            ${{ runner.os }}-huggingface-models
       - name: Install dependencies
         run: |
           uv lock --check
@@ -485,11 +525,6 @@ jobs:
         with:
           packages: pandoc
           version: 1.0
-      - name: Authenticate HuggingFace
-        if: env.HF_TOKEN != ''
-        run: uv run python -c "import os; from huggingface_hub import login; login(token=os.environ['HF_TOKEN'])"
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
       - name: Check Notebook Output Consistency
         if: ${{ !matrix.requires_hf_token || env.HAS_HF_TOKEN == 'true' }}
         run: pytest --nbval-sanitize-with demos/doc_sanitize.cfg demos/${{ matrix.notebook }}.ipynb
@@ -512,6 +547,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
+          version: "0.9.18"
           python-version: "3.11"
           activate-environment: true
           enable-cache: true
@@ -529,11 +565,6 @@ jobs:
         with:
           name: test-coverage
           path: docs/source/_static/coverage
-      - name: Authenticate HuggingFace
-        if: env.HF_TOKEN != ''
-        run: uv run python -c "import os; from huggingface_hub import login; login(token=os.environ['HF_TOKEN'])"
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
       - name: Build Docs
         run: make build-docs
         env:

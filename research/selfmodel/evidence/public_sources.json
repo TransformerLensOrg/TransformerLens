@@ -1,0 +1,84 @@
+{
+  "schema": "are-selfmodel-public-sources-1",
+  "recorded_date": "2026-12-14",
+  "evidence_state": "public_literature_index_only; methods integrated in isolated branch; no independent reproduction or new model runs",
+  "sources": [
+    {
+      "id": "binder-2024-looking-inward",
+      "title": "Looking Inward: Language Models Can Learn About Themselves by Introspection",
+      "url": "https://arxiv.org/abs/2410.13787",
+      "scope": "Behavioral self-prediction advantage in constrained experimental tasks",
+      "limitation": "Does not establish consciousness or unrestricted privileged introspective access"
+    },
+    {
+      "id": "lindsey-2026-emergent",
+      "title": "Emergent Introspective Awareness in Large Language Models",
+      "url": "https://arxiv.org/abs/2601.01828",
+      "scope": "Activation-injection reports under selected experimental conditions",
+      "limitation": "Reports were unreliable, sensitive to interventions, and not evidence of subjective experience"
+    },
+    {
+      "id": "singh-2026-reality-check",
+      "title": "Can LLMs Introspect? A Reality Check",
+      "url": "https://arxiv.org/abs/2605.26242",
+      "scope": "Adversarial and input-only control evidence for putative introspection",
+      "limitation": "Challenges a strong privileged-access interpretation; settings differ from positive studies"
+    },
+    {
+      "id": "zou-2026-mechanistic",
+      "title": "A mechanistic study of language model introspection",
+      "url": "https://arxiv.org/abs/2609.35108",
+      "scope": "Mechanistic causal analysis of restricted model reporting tasks",
+      "limitation": "Task-specific preprint results cannot be generalized to all architectures or human consciousness"
+    },
+    {
+      "id": "atkinson-2026-inside",
+      "title": "Identifying Introspection From the Inside",
+      "url": "https://arxiv.org/abs/2610.07186",
+      "scope": "Causal attribution patterns for learned artificial preference self-reports",
+      "limitation": "Artificial preference setup and constrained adapters are not a general awareness assay"
+    },
+    {
+      "id": "hahami-2026-detecting-disturbance",
+      "title": "Detecting the Disturbance: A Nuanced View of Introspective Abilities in LLMs",
+      "url": "https://arxiv.org/abs/2512.12411",
+      "scope": "Binary self-report logit shift confound, localization and relative-strength detection",
+      "limitation": "Task- and early-layer-specific preprint results; not independently replicated by ARE SelfModel Lab"
+    },
+    {
+      "id": "tang-2026-causal-bypass",
+      "title": "Interventional Training Reduces Causal Bypass in In-Context Introspection",
+      "url": "https://arxiv.org/abs/2610.38911",
+      "scope": "Intervention-based tests for causal access to internal signals; distinguishes genuine target-signal use from correlated cues",
+      "limitation": "Does not establish subjective experience; results are task- and model-specific and not independently reproduced by ARE SelfModel Lab"
+    },
+    {
+      "id": "liu-2026-metacognition",
+      "title": "Metacognition in LLMs: Foundations, Progress, and Opportunities",
+      "url": "https://arxiv.org/abs/2607.11881",
+      "scope": "Separates metacognitive monitoring from control; discusses calibration and evaluation",
+      "limitation": "Review of LLM metacognition, not direct evidence about the ARE agent architecture"
+    },
+    {
+      "id": "meinert-2026-continual-rl",
+      "title": "Continual Reinforcement Learning Is an Integration Problem",
+      "url": "https://arxiv.org/abs/2610.41809",
+      "scope": "Ten desiderata for continual reinforcement learning across protocol, system resources, and behavior",
+      "limitation": "Desiderata are a research framework; ARE has not demonstrated integrated lifelong continual RL"
+    },
+    {
+      "id": "causal-rl-2026-introduction",
+      "title": "An Introduction to Causal Reinforcement Learning",
+      "url": "https://arxiv.org/abs/2606.24160",
+      "scope": "Causal models, interventions, counterfactuals, and identification assumptions in RL",
+      "limitation": "Methodological overview; causal assumptions must be validated for each ARE experiment"
+    },
+    {
+      "id": "li-2026-long-horizon-agent-evaluation",
+      "title": "Beyond Final Scores: A Systematic Evaluation of Agents for Long-Horizon AI Research and Development",
+      "url": "https://arxiv.org/abs/2608.13417",
+      "scope": "Process-level evaluation of long-horizon agent work beyond final scores",
+      "limitation": "Benchmark setting differs from ARE's toy-agent and self-model experiments"
+    }
+  ]
+}
